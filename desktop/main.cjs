@@ -1113,6 +1113,31 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle('desktop:reveal-local-file', (event, rawPath) => {
+    assertTrustedIpcSender(event);
+    const cleaned = String(rawPath ?? '').trim();
+    if (!cleaned || /[\x00-\x1f\x7f]/.test(cleaned)) {
+      return { ok: false, reason: 'invalid_path' };
+    }
+    // Reject UNC network paths (\\server\share or //server/share) and Windows device prefixes.
+    if (/^\\\\|^\/\//.test(cleaned)) {
+      return { ok: false, reason: 'unc_blocked' };
+    }
+    if (!path.isAbsolute(cleaned)) {
+      return { ok: false, reason: 'not_absolute' };
+    }
+    const resolved = path.resolve(cleaned);
+    if (/^\\\\|^\/\//.test(resolved)) {
+      return { ok: false, reason: 'unc_blocked' };
+    }
+    if (!fs.existsSync(resolved)) {
+      return { ok: false, reason: 'not_found', path: resolved };
+    }
+    // Highlights file/folder in Explorer without executing it.
+    shell.showItemInFolder(resolved);
+    return { ok: true, path: resolved };
+  });
+
   ipcMain.handle('desktop:open-sessions-folder', () => openSessionsFolder());
 
   ipcMain.handle('desktop:select-workspace', (event) => {

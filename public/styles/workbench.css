@@ -564,6 +564,41 @@
   color: var(--accent-hover);
 }
 
+.md-local-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--accent-text);
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  line-height: 1.5;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.md-local-file-link:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.md-local-file-link[data-feedback]::after {
+  content: attr(data-feedback);
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  text-decoration: none;
+}
+
 /* Rich Markdown Tables */
 .md-table-wrap,
 .table-wrap {

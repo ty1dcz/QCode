@@ -62,6 +62,27 @@ function safeHref(rawUrl) {
   return escapeHtml(cleaned);
 }
 
+// 仅解析本机 file:/// 或 file://localhost/ 路径（拒绝 UNC 远端主机以防 Windows NTLM 凭据泄露），
+// 渲染为“定位/复制路径”按钮，绝不直接调用 openExternal 执行本地文件。
+export function parseSafeFileUrl(rawUrl) {
+  const cleaned = String(rawUrl ?? '').trim();
+  const match = cleaned.match(/^file:\/\/(?:localhost)?(\/(?!\/)[^\r\n\0]*)$/i);
+  if (!match) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+  if (!decoded || /[\x00-\x1f\x7f]/.test(decoded)) return null;
+  // Reject Windows device paths or disguised UNC prefixes after decoding.
+  if (/^\/\/|^\\\\|^\/\\\\|^\/[.?]\//.test(decoded)) return null;
+  if (/^\/[A-Za-z]:(?:\/|$)/.test(decoded)) {
+    return decoded.slice(1).replace(/\//g, '\\');
+  }
+  return decoded;
+}
+
 // 对原始代码做单遍轻量分词，每个 token 先 escapeHtml 再包裹 span，彻底避免实体破坏与 XSS。
 function highlightCode(rawCode, lang) {
   const code = String(rawCode ?? '');
@@ -188,14 +209,27 @@ export function renderInlineMarkdown(text) {
     return token;
   });
 
-  // 安全链接：仅放行 http(s):// 协议，防止 javascript: / data: 注入。
+  // 安全链接：http(s):// 渲染为外链；本机 file:/// 渲染为定位/复制按钮（绝不执行）；拒绝其他协议。
   src = src.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, url) => {
     const href = safeHref(url);
-    if (!href) return escapeHtml(full);
-    const token = `\u0000LINK${linkTokens.length}\u0000`;
-    const renderedLabel = applyInlineEmphasis(escapeHtml(label));
-    linkTokens.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
-    return token;
+    if (href) {
+      const token = `\u0000LINK${linkTokens.length}\u0000`;
+      const renderedLabel = applyInlineEmphasis(escapeHtml(label));
+      linkTokens.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
+      return token;
+    }
+    const localPath = parseSafeFileUrl(url);
+    if (localPath) {
+      const token = `\u0000LINK${linkTokens.length}\u0000`;
+      const renderedLabel = applyInlineEmphasis(escapeHtml(label));
+      const safePath = escapeHtml(localPath);
+      const safeTitle = escapeHtml(`${localPath}（点击在文件夹中定位，不执行；Shift+点击复制路径）`);
+      linkTokens.push(
+        `<button type="button" class="md-local-file-link" data-file-path="${safePath}" title="${safeTitle}">${renderedLabel}</button>`
+      );
+      return token;
+    }
+    return escapeHtml(full);
   });
 
   let html = escapeHtml(src);
@@ -495,12 +529,52 @@ async function copyTextToClipboard(text) {
   if (!ok) throw new Error('Clipboard copy failed');
 }
 
-// 为容器绑定一次委托事件，处理所有代码块的一键复制按钮。
+function flashLocalFileFeedback(button, text) {
+  button.dataset.feedback = text;
+  if (button._qFeedbackTimer) clearTimeout(button._qFeedbackTimer);
+  button._qFeedbackTimer = setTimeout(() => {
+    delete button.dataset.feedback;
+    button._qFeedbackTimer = null;
+  }, 1800);
+}
+
+// 为容器绑定一次委托事件，处理代码块复制按钮与本地 file:// 定位/复制按钮。
 export function attachCopyHandler(container) {
   if (!container || attachedContainers.has(container)) return;
   attachedContainers.add(container);
 
   container.addEventListener('click', async (event) => {
+    const fileBtn = event.target.closest('.md-local-file-link');
+    if (fileBtn && container.contains(fileBtn)) {
+      const filePath = fileBtn.getAttribute('data-file-path') || '';
+      if (!filePath) return;
+      const canReveal =
+        !event.shiftKey &&
+        typeof window !== 'undefined' &&
+        typeof window.desktopAPI?.revealLocalFile === 'function';
+      if (canReveal) {
+        try {
+          const res = await window.desktopAPI.revealLocalFile(filePath);
+          if (res?.ok) {
+            flashLocalFileFeedback(fileBtn, '已定位');
+            return;
+          }
+          await copyTextToClipboard(filePath);
+          flashLocalFileFeedback(fileBtn, res?.reason === 'not_found' ? '文件不存在，已复制路径' : '无法定位，已复制路径');
+          return;
+        } catch {
+          // Fall through to copy.
+        }
+      }
+      try {
+        await copyTextToClipboard(filePath);
+        flashLocalFileFeedback(fileBtn, '已复制路径');
+      } catch {
+        flashLocalFileFeedback(fileBtn, '复制失败');
+      }
+      return;
+    }
+
     const button = event.target.closest('.copy-code-btn');
     if (!button || !container.contains(button)) return;
     const block = button.closest('.code-block');

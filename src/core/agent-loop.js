@@ -227,11 +227,20 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   }) => {
     const durationMs = Math.max(0, Math.round(endAt - startAt));
     const ttftMs = firstTokenAt !== null ? Math.max(0, Math.round(firstTokenAt - startAt)) : null;
-    const generationMs = firstTokenAt !== null ? Math.max(0, Math.round(endAt - firstTokenAt)) : durationMs;
+    const firstOutputAt = firstThinkingAt !== null && firstTokenAt !== null
+      ? Math.min(firstThinkingAt, firstTokenAt)
+      : (firstThinkingAt ?? firstTokenAt);
+    const generationMs = firstOutputAt !== null ? Math.max(0, Math.round(endAt - firstOutputAt)) : durationMs;
     const thinkingMs = firstThinkingAt !== null
       ? Math.max(0, Math.round((lastThinkingAt ?? firstTokenAt ?? endAt) - firstThinkingAt))
       : null;
-    const genSec = generationMs > 0 ? generationMs / 1000 : 0;
+    const isBurstDelivery =
+      firstOutputAt === null ||
+      generationMs < 500 ||
+      (durationMs >= 1000 && generationMs < durationMs * 0.1);
+    const effectiveMs = isBurstDelivery ? durationMs : generationMs;
+    const effectiveSec = effectiveMs > 0 ? effectiveMs / 1000 : 0;
+    const tpsMode = isBurstDelivery ? 'e2e' : 'decode';
     const outputChars = typeof content === 'string' ? content.length : 0;
     const promptTokens = u?.promptTokens ?? null;
     const completionTokens = u?.completionTokens ?? null;
@@ -242,11 +251,11 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     const cacheRate = typeof promptTokens === 'number' && promptTokens > 0 && typeof cacheReadTokens === 'number'
       ? Math.min(100, Number(((cacheReadTokens / promptTokens) * 100).toFixed(1)))
       : null;
-    const tps = typeof completionTokens === 'number' && completionTokens > 0 && genSec > 0
-      ? Number((completionTokens / genSec).toFixed(1))
+    const tps = typeof completionTokens === 'number' && completionTokens > 0 && effectiveSec > 0
+      ? Number((completionTokens / effectiveSec).toFixed(1))
       : null;
-    const charsPerSec = outputChars > 0 && genSec > 0
-      ? Number((outputChars / genSec).toFixed(1))
+    const charsPerSec = outputChars > 0 && effectiveSec > 0
+      ? Number((outputChars / effectiveSec).toFixed(1))
       : null;
     /** @type {import('../ai/types.js').AssistantMetrics} */
     const m = {
@@ -254,6 +263,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       durationMs,
       generationMs,
       tps,
+      tpsMode,
       outputChars,
       charsPerSec,
       promptTokens,

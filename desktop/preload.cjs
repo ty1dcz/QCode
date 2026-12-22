@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('desktopAPI', Object.freeze({
   getInfo: () => ipcRenderer.invoke('desktop:get-info'),
   getServerUrl: () => ipcRenderer.invoke('desktop:get-server-url'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', String(url ?? '')),
+  revealLocalFile: (filePath) => ipcRenderer.invoke('desktop:reveal-local-file', String(filePath ?? '')),
   openSessionsFolder: () => ipcRenderer.invoke('desktop:open-sessions-folder'),
   selectWorkspace: () => ipcRenderer.invoke('desktop:select-workspace'),
   pickFolder: () => ipcRenderer.invoke('desktop:pick-folder'),

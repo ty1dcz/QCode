@@ -424,9 +424,11 @@ function buildMetricsSnapshot({ backendMetrics, usage, cacheHit, toolRounds, cli
 
   const generationMs = Number.isFinite(bm.generationMs)
     ? bm.generationMs
-    : (clientTiming?.finishedAt != null && clientTiming?.firstTokenAt != null
-      ? Math.max(0, clientTiming.finishedAt - clientTiming.firstTokenAt)
-      : durationMs);
+    : (Number.isFinite(durationMs) && Number.isFinite(ttftMs)
+      ? Math.max(0, durationMs - ttftMs)
+      : (clientTiming?.finishedAt != null && clientTiming?.firstTokenAt != null
+        ? Math.max(0, clientTiming.finishedAt - clientTiming.firstTokenAt)
+        : durationMs));
 
   const promptTokens = bm.promptTokens ?? u.promptTokens ?? null;
   const completionTokens = bm.completionTokens ?? u.completionTokens ?? null;
@@ -436,25 +438,38 @@ function buildMetricsSnapshot({ backendMetrics, usage, cacheHit, toolRounds, cli
   const cacheCreationTokens = bm.cacheCreationTokens ?? u.cacheCreationTokens ?? null;
   const outputChars = bm.outputChars ?? clientTiming?.outputChars ?? 0;
 
-  let tps = Number.isFinite(bm.tps) ? bm.tps : null;
+  const isBurstDelivery =
+    bm.tpsMode === 'e2e' ||
+    (
+      Number.isFinite(durationMs) &&
+      durationMs > 0 &&
+      Number.isFinite(generationMs) &&
+      (generationMs < 500 || (durationMs >= 1000 && generationMs < durationMs * 0.1))
+    );
+  const tpsMode = isBurstDelivery ? 'e2e' : 'decode';
+  const effectiveSpeedMs = isBurstDelivery && Number.isFinite(durationMs) && durationMs > 0
+    ? durationMs
+    : generationMs;
+
+  let tps = (!isBurstDelivery && Number.isFinite(bm.tps)) ? bm.tps : null;
   if (
     tps === null &&
     Number.isFinite(completionTokens) &&
     completionTokens > 0 &&
-    Number.isFinite(generationMs) &&
-    generationMs > 0
+    Number.isFinite(effectiveSpeedMs) &&
+    effectiveSpeedMs > 0
   ) {
-    tps = Number((completionTokens / (generationMs / 1000)).toFixed(1));
+    tps = Number((completionTokens / (effectiveSpeedMs / 1000)).toFixed(1));
   }
 
-  let charsPerSec = Number.isFinite(bm.charsPerSec) ? bm.charsPerSec : null;
+  let charsPerSec = (!isBurstDelivery && Number.isFinite(bm.charsPerSec)) ? bm.charsPerSec : null;
   if (
     charsPerSec === null &&
     outputChars > 0 &&
-    Number.isFinite(generationMs) &&
-    generationMs > 0
+    Number.isFinite(effectiveSpeedMs) &&
+    effectiveSpeedMs > 0
   ) {
-    charsPerSec = Number((outputChars / (generationMs / 1000)).toFixed(1));
+    charsPerSec = Number((outputChars / (effectiveSpeedMs / 1000)).toFixed(1));
   }
 
   const effectiveCacheHit = Boolean(cacheHit ?? bm.cacheHit);
@@ -478,7 +493,9 @@ function buildMetricsSnapshot({ backendMetrics, usage, cacheHit, toolRounds, cli
   return {
     ttftMs,
     durationMs,
+    generationMs,
     tps,
+    tpsMode,
     charsPerSec,
     promptTokens,
     completionTokens,
@@ -500,13 +517,25 @@ function renderMessageMetrics(metricsEl, data = {}) {
   const ttftText = formatMetricDuration(snap.ttftMs);
   if (ttftText) items.push({ text: `TTFT ${ttftText}`, className: '' });
 
+  const isE2eSpeed = snap.tpsMode === 'e2e';
   if (Number.isFinite(snap.tps) && snap.tps > 0) {
-    items.push({ text: `TPS ${snap.tps.toFixed(1)} tok/s`, className: '' });
+    items.push({
+      text: isE2eSpeed ? `均速 ${snap.tps.toFixed(1)} tok/s` : `TPS ${snap.tps.toFixed(1)} tok/s`,
+      className: '',
+      title: isE2eSpeed
+        ? '检测到流式突发或思考缓冲，已按总耗时计算端到端平均吞吐'
+        : '按生成阶段（含思考时间）计算的流式输出速度'
+    });
   } else if (Number.isFinite(snap.charsPerSec) && snap.charsPerSec > 0) {
-    items.push({ text: `速度 ${snap.charsPerSec.toFixed(1)} char/s`, className: '' });
+    items.push({
+      text: isE2eSpeed ? `均速 ${snap.charsPerSec.toFixed(1)} char/s` : `速度 ${snap.charsPerSec.toFixed(1)} char/s`,
+      className: '',
+      title: isE2eSpeed ? '已按总耗时计算平均字符输出速度' : ''
+    });
   }
 
-  const readCache = Number(snap.cachedTokens ?? snap.cacheReadTokens ?? 0);
+  const hasReadCacheField = snap.cachedTokens !== null || snap.cacheReadTokens !== null;
+  const readCache = hasReadCacheField ? Number(snap.cachedTokens ?? snap.cacheReadTokens ?? 0) : 0;
   const writeCache = Number(snap.cacheCreationTokens || 0);
   const formatPct = (pct) => (pct === 0 || pct === 100 ? `${pct}%` : `${Number(pct).toFixed(1)}%`);
 
@@ -522,14 +551,25 @@ function renderMessageMetrics(metricsEl, data = {}) {
     } else if (writeCache > 0) {
       items.push({ text: `缓存 0% · 写入 ${formatMetricNumber(writeCache)} tok`, className: 'is-cache-write' });
     } else {
-      items.push({ text: '缓存 0%', className: '' });
+      const lowPromptHint = Number(snap.promptTokens) > 0 && Number(snap.promptTokens) < 1024;
+      items.push({
+        text: '缓存 0%',
+        className: '',
+        title: lowPromptHint
+          ? `输入仅 ${formatMetricNumber(snap.promptTokens)} tokens，低于常见自动前缀缓存阈值（1,024 tokens）`
+          : '上游接口返回 cached_tokens = 0'
+      });
     }
-  } else if (readCache > 0) {
+  } else if (hasReadCacheField && readCache > 0) {
     items.push({ text: `缓存命中 ${formatMetricNumber(readCache)} tok`, className: 'is-cache-hit' });
   } else if (writeCache > 0) {
     items.push({ text: `缓存 0% · 写入 ${formatMetricNumber(writeCache)} tok`, className: 'is-cache-write' });
   } else {
-    items.push({ text: '缓存 0%', className: '' });
+    items.push({
+      text: '缓存 未返回',
+      className: '',
+      title: '上游接口未在 usage 中返回 cached_tokens / cache_read_input_tokens 字段'
+    });
   }
 
   if (snap.promptTokens != null || snap.completionTokens != null) {
@@ -562,6 +602,7 @@ function renderMessageMetrics(metricsEl, data = {}) {
     const span = document.createElement('span');
     span.className = `metric-item${item.className ? ` ${item.className}` : ''}`;
     span.textContent = item.text;
+    if (item.title) span.title = item.title;
     metricsEl.appendChild(span);
   });
   metricsEl.hidden = false;

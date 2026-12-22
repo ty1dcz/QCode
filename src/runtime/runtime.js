@@ -2370,6 +2370,7 @@ export class AgentRuntime {
           durationMs: baseMetrics?.durationMs ?? totalDurationMs,
           generationMs: baseMetrics?.generationMs ?? null,
           tps: baseMetrics?.tps ?? null,
+          tpsMode: baseMetrics?.tpsMode ?? null,
           outputChars: baseMetrics?.outputChars ?? String(answer).length,
           charsPerSec: baseMetrics?.charsPerSec ?? null,
           cacheHit: false,
