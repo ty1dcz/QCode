@@ -1,0 +1,7 @@
+/* Pi Desktop Workbench v2 — Stylesheet Manifest */
+@import url('/public/styles/tokens.css');
+@import url('/public/styles/shell.css');
+@import url('/public/styles/panels.css');
+@import url('/public/styles/workbench.css');
+@import url('/public/styles/overlays.css');
+@import url('/public/styles/cs-demo.css');

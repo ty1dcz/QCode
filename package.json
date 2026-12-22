@@ -1,0 +1,20 @@
+{
+  "name": "js-agent-starter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A JavaScript agent starter framework with local tools and browser rendering",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "cli": "node src/cli.js",
+    "cs-demo": "node scripts/cs-demo.js",
+    "test": "node --test test/*.test.js",
+    "smoke": "node scripts/smoke-check.js",
+    "build:installer": "node scripts/prepare-installer.mjs && npm --prefix desktop run dist"
+  },
+  "dependencies": {
+    "@laihoe/demoparser2": "^0.42.3",
+    "playwright-core": "^1.66.1"
+  }
+}

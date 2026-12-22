@@ -1,0 +1,1030 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { loadConfig } from '../src/config.js';
+import { createAgentRuntime } from '../src/runtime/runtime.js';
+import { createAppServer } from '../src/server.js';
+import { createMockModel } from './mock-model.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_DIR = path.join(REPO_ROOT, 'public');
+
+function findChromeExecutable() {
+  const localChrome = process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe')
+    : null;
+  const candidates = [
+    process.env.CHROME_PATH,
+    localChrome,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+const CHROME_PATH = findChromeExecutable();
+
+async function waitForReadyStatus(page) {
+  await page.waitForFunction(
+    () => {
+      const statusEl = document.getElementById('status');
+      return statusEl && statusEl.textContent?.trim() === '就绪';
+    },
+    null,
+    { timeout: 10_000 }
+  );
+}
+
+/**
+ * Wait until the workbench initial boot fetch has settled (`#status` shows "就绪").
+ * @param {import('playwright-core').Page} page
+ */
+async function waitForAppReady(page) {
+  await page.waitForSelector('#topbar-cdp-chip', { state: 'visible', timeout: 10_000 });
+  await page.waitForSelector('#topbar-mode-badge', { state: 'visible', timeout: 10_000 });
+  await waitForReadyStatus(page);
+}
+
+/**
+ * Create an isolated temporary server/runtime backed by a fresh temp SQLite DB & workspace,
+ * plus a headless Chrome page wired to collect console/page errors.
+ */
+async function createIsolatedE2E(options = {}) {
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'q-e2e-ui-'));
+  const workspaceDir = path.join(tempRoot, 'workspace');
+  const dataDir = path.join(tempRoot, 'data');
+  const sessionDir = path.join(tempRoot, 'sessions');
+  const sqliteDbPath = path.join(dataDir, 'q.db');
+
+  await mkdir(workspaceDir, { recursive: true });
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(sessionDir, { recursive: true });
+
+  const model = options.model ?? createMockModel(options.scriptedTurns ?? ['E2E mock reply']);
+  const config = loadConfig({
+    port: 0,
+    sessionStore: 'sqlite',
+    sqliteDbPath,
+    sessionDir,
+    workspaceRoot: workspaceDir,
+    openAiModel: 'mock-e2e-model',
+    openAiBaseUrl: 'http://127.0.0.1:1/v1',
+    openAiApiKey: '',
+    contextWindowTokens: 128000,
+    permissionMode: 'ask',
+    enabledToolPacks: ['files', 'data'],
+  });
+
+  const runtime = createAgentRuntime({
+    config,
+    model,
+    appRoot: workspaceDir,
+    workspaceRoot: workspaceDir,
+    enabledPacks: ['files', 'data'],
+  });
+  await runtime.init();
+
+  const app = createAppServer({ runtime, config, publicDir: PUBLIC_DIR });
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const addr = app.server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const browser = await chromium.launch({
+    executablePath: CHROME_PATH,
+    headless: true,
+    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+  });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const failedResponses = [];
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message || String(err));
+  });
+  page.on('response', (res) => {
+    if (res.status() >= 400) {
+      failedResponses.push(`${res.status()} ${res.url()}`);
+    }
+  });
+
+  const cleanup = async () => {
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+    await app.close().catch(() => {});
+    await rm(tempRoot, { recursive: true, force: true });
+  };
+
+  return {
+    tempRoot,
+    workspaceDir,
+    sqliteDbPath,
+    baseUrl,
+    model,
+    runtime,
+    app,
+    browser,
+    context,
+    page,
+    consoleErrors,
+    pageErrors,
+    failedResponses,
+    cleanup,
+  };
+}
+
+function assertCleanPage(ctx) {
+  assert.deepEqual(ctx.consoleErrors, [], `Unexpected console.error messages: ${JSON.stringify(ctx.consoleErrors)}`);
+  assert.deepEqual(ctx.pageErrors, [], `Unexpected pageerror messages: ${JSON.stringify(ctx.pageErrors)}`);
+  assert.deepEqual(ctx.failedResponses, [], `Unexpected HTTP >=400 responses: ${JSON.stringify(ctx.failedResponses)}`);
+}
+
+async function openSettingsModal(page) {
+  await page.click('#open-settings');
+  await page.waitForSelector('#settings-overlay:not([hidden])', { state: 'visible', timeout: 5_000 });
+  await page.waitForFunction(
+    () => {
+      const body = document.getElementById('settings-body');
+      return body && body.textContent?.includes('SQLite') && !body.textContent?.includes('刷新中');
+    },
+    null,
+    { timeout: 5_000 }
+  );
+}
+
+async function readSettingsToolCount(page) {
+  const text = await page.locator('#settings-body').evaluate((body) => {
+    for (const row of body.querySelectorAll('.settings-kv')) {
+      const k = row.querySelector('.settings-k')?.textContent?.trim();
+      if (k === '已加载工具数') {
+        return row.querySelector('.settings-v')?.textContent?.trim() || '';
+      }
+    }
+    return '';
+  });
+  const match = /^(\d+)\s*个$/.exec(text);
+  assert.ok(match, `Expected "已加载工具数" matching "<N> 个", got: ${JSON.stringify(text)}`);
+  return Number(match[1]);
+}
+
+async function startMockHttpMcpServer() {
+  const seenMethods = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenMethods.push(rpc.method);
+
+    if (rpc.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
+    let result;
+    if (rpc.method === 'initialize') {
+      result = {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mock-e2e-mcp', version: '1.0.0' },
+      };
+    } else if (rpc.method === 'tools/list') {
+      result = {
+        tools: [
+          {
+            name: 'ping_e2e',
+            description: 'Harmless E2E ping tool',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                message: { type: 'string' },
+              },
+            },
+          },
+        ],
+      };
+    } else if (rpc.method === 'tools/call') {
+      result = {
+        content: [{ type: 'text', text: 'pong_e2e' }],
+        isError: false,
+      };
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'Method not found' } }));
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Mcp-Session-Id': 'e2e-mcp-session-1',
+    });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  return {
+    url: `http://127.0.0.1:${addr.port}/mcp`,
+    seenMethods,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+describe('E2E UI regression (headless Chrome)', () => {
+  let ctx = null;
+
+  afterEach(async () => {
+    if (ctx) {
+      const toClose = ctx;
+      ctx = null;
+      await toClose.cleanup();
+    }
+  });
+
+  it('loads cleanly with zero console/page errors, expected chrome labels, and no stale text', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Ensure isolated SQLite DB is used (never live .agent-data/q.db)
+    const health = await ctx.page.evaluate(() => fetch('/api/health').then((r) => r.json()));
+    assert.equal(health.sessionStore, 'sqlite');
+    assert.equal(path.resolve(health.sqliteDbPath), path.resolve(ctx.sqliteDbPath));
+    assert.equal(health.permissionMode, 'ask');
+
+    // Fresh launch defaults to 聊天 mode (no implicit project workspace)
+    assert.equal((await ctx.page.locator('#new-project-btn').innerText()).trim(), '+ 项目');
+    assert.equal(await ctx.page.locator('#topbar-cdp-chip').isVisible(), true);
+    assert.equal((await ctx.page.locator('#topbar-mode-badge').innerText()).trim(), '聊天');
+    assert.equal(await ctx.page.locator('.topbar-agent-controls').isHidden(), true);
+
+    // Switching to 项目对话 reveals project topbar controls
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await ctx.page.locator('#topbar-permission-chip').innerText()).trim(), '询问');
+    assert.equal((await ctx.page.locator('#topbar-workmode-chip').innerText()).trim(), '执行');
+    assert.match((await ctx.page.locator('#topbar-tasks-chip').innerText()).trim(), /^任务\s+\d+$/);
+    assert.equal((await ctx.page.locator('#topbar-checkpoints-chip').innerText()).trim(), '快照');
+
+    // Sidebar session creation buttons (rendered with SVG plus icon + label span)
+    const newChatBtn = ctx.page.locator('.session-create-btn.is-chat');
+    const newProjectBtn = ctx.page.locator('.session-create-btn.is-project');
+    assert.equal(await newChatBtn.isVisible(), true);
+    assert.equal(await newChatBtn.locator('svg').count(), 1);
+    assert.equal((await newChatBtn.innerText()).trim(), '聊天');
+    assert.equal(await newProjectBtn.isVisible(), true);
+    assert.equal(await newProjectBtn.locator('svg').count(), 1);
+    assert.equal((await newProjectBtn.innerText()).trim(), '项目对话');
+
+    // Sidebar filter strip
+    const filterTexts = (await ctx.page.locator('.session-filter-strip .session-filter-btn').allInnerTexts())
+      .map((s) => s.trim());
+    assert.deepEqual(filterTexts, ['全部', '聊天', '当前项目']);
+
+    // Initial dynamic context window label
+    assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/128k');
+
+    // Zero stale text anywhere in visible UI
+    const visibleText = await ctx.page.evaluate(() => document.body.innerText);
+    assert.ok(!visibleText.includes('纯聊天'), 'Visible UI must not contain stale text "纯聊天"');
+    assert.ok(!visibleText.includes('JSONL 会话树'), 'Visible UI must not contain stale text "JSONL 会话树"');
+
+    assertCleanPage(ctx);
+  });
+
+  it('opens workspace popover from "+ 项目", shows Q 工作区 (本体), and closes on Escape', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await ctx.page.click('#new-project-btn');
+    const popover = ctx.page.locator('.workspace-popover');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => {
+        const pop = document.querySelector('.workspace-popover');
+        return pop && pop.textContent?.includes('Q 工作区 (本体)');
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    const popText = await popover.innerText();
+    assert.ok(popText.includes('Q 工作区 (本体)'), `Expected "Q 工作区 (本体)" in popover, got: ${popText}`);
+
+    await ctx.page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+    assertCleanPage(ctx);
+  });
+
+  it('switches between chat and project sessions, toggling mode badge and topbar chips', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Click "+ 聊天" button
+    await ctx.page.click('.session-create-btn.is-chat');
+    const modeBadge = ctx.page.locator('#topbar-mode-badge');
+    await modeBadge.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await modeBadge.innerText()).trim(), '聊天');
+
+    // Execution and Ask chips are hidden in chat mode
+    assert.equal(await ctx.page.locator('#topbar-workmode-chip').isHidden(), true);
+    assert.equal(await ctx.page.locator('#topbar-permission-chip').isHidden(), true);
+    assert.equal(await ctx.page.locator('.topbar-agent-controls').isHidden(), true);
+
+    // Ensure no stale "纯聊天" text appears in chat mode either
+    const chatVisibleText = await ctx.page.evaluate(() => document.body.innerText);
+    assert.ok(!chatVisibleText.includes('纯聊天'), 'Chat mode visible UI must not contain stale text "纯聊天"');
+
+    // Click "+ 项目对话" button to return chips and hide mode badge
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-workmode-chip').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await ctx.page.locator('#topbar-permission-chip').isVisible(), true);
+    assert.equal(await modeBadge.isHidden(), true);
+
+    assertCleanPage(ctx);
+  });
+
+  it('switches permission mode from 询问 to 只读 and back to 询问', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    const permChip = ctx.page.locator('#topbar-permission-chip');
+    assert.equal((await permChip.innerText()).trim(), '询问');
+
+    // Open permission popover and select 只读
+    await permChip.click();
+    const popover = ctx.page.locator('.permission-popover');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    await popover.locator('.permission-popover-option', { hasText: '只读' }).click();
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => document.getElementById('topbar-permission-chip')?.textContent?.trim() === '只读',
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Switch back to 询问
+    await permChip.click();
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    await popover.locator('.permission-popover-option', { hasText: '询问' }).click();
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => document.getElementById('topbar-permission-chip')?.textContent?.trim() === '询问',
+      null,
+      { timeout: 5_000 }
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('toggles work mode from 执行 to 计划 and back to 执行', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-workmode-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    const workChip = ctx.page.locator('#topbar-workmode-chip');
+    assert.equal((await workChip.innerText()).trim(), '执行');
+
+    await workChip.click();
+    await ctx.page.waitForFunction(
+      () => document.getElementById('topbar-workmode-chip')?.textContent?.trim() === '计划',
+      null,
+      { timeout: 5_000 }
+    );
+
+    await workChip.click();
+    await ctx.page.waitForFunction(
+      () => document.getElementById('topbar-workmode-chip')?.textContent?.trim() === '执行',
+      null,
+      { timeout: 5_000 }
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('renders SQLite/context/search rows in Settings and toggles MCP transport stdio <-> http', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await openSettingsModal(ctx.page);
+    const settingsText = await ctx.page.locator('#settings-body').innerText();
+    assert.ok(settingsText.includes('SQLite'), 'Settings must show SQLite session store');
+    assert.ok(!settingsText.includes('JSONL 会话树'), 'Settings must not show stale "JSONL 会话树"');
+    assert.ok(!settingsText.includes('纯聊天'), 'Settings must not show stale "纯聊天"');
+    assert.ok(settingsText.includes('上下文窗口'), 'Settings must show 上下文窗口 row');
+    assert.ok(settingsText.includes('128k (128,000 tokens)'), `Expected 128k context window in Settings, got: ${settingsText}`);
+    assert.ok(settingsText.includes('联网搜索提供方'), 'Settings must show 联网搜索提供方 row');
+
+    // Open MCP 服务器管理 modal from Settings
+    await ctx.page.locator('#settings-body button', { hasText: 'MCP 服务器管理' }).click();
+    const mcpOverlay = ctx.page.locator('#mcp-modal-overlay');
+    await mcpOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
+
+    const transportSelect = mcpOverlay.locator('select.agent-select');
+    const cmdField = mcpOverlay.locator('label.agent-form-field', { hasText: '命令 *' });
+    const urlField = mcpOverlay.locator('label.agent-form-field', { hasText: 'URL *' });
+
+    // Default stdio
+    assert.equal(await transportSelect.inputValue(), 'stdio');
+    assert.equal(await cmdField.isVisible(), true);
+    assert.equal(await urlField.isHidden(), true);
+
+    // Switch stdio -> http
+    await transportSelect.selectOption('http');
+    assert.equal(await urlField.isVisible(), true);
+    assert.equal(await cmdField.isHidden(), true);
+
+    // Switch http -> stdio
+    await transportSelect.selectOption('stdio');
+    assert.equal(await cmdField.isVisible(), true);
+    assert.equal(await urlField.isHidden(), true);
+
+    // Escape closes cleanly
+    await ctx.page.keyboard.press('Escape');
+    await mcpOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+    assertCleanPage(ctx);
+  });
+
+  it('updates context window label dynamically when model meta is overridden', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/128k');
+
+    // Override model meta via Usage modal UI
+    await openSettingsModal(ctx.page);
+    await ctx.page.locator('#settings-body button', { hasText: '用量与费用' }).click();
+    const usageOverlay = ctx.page.locator('#usage-modal-overlay');
+    await usageOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => {
+        const el = document.querySelector('#usage-modal-overlay .agent-modal-meta');
+        return el && !el.textContent?.includes('正在加载');
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    const ctxInput = usageOverlay.locator('label.agent-form-field', { hasText: '上下文窗口 (Tokens)' }).locator('input');
+    await ctxInput.fill('200000');
+    await usageOverlay.locator('button[type="submit"]', { hasText: '保存' }).click();
+
+    await ctx.page.waitForFunction(
+      () => document.getElementById('context-usage-label')?.textContent?.trim() === '0%/200k',
+      null,
+      { timeout: 5_000 }
+    );
+
+    await ctx.page.keyboard.press('Escape');
+    await usageOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+
+    // Settings reflects updated dynamic context window
+    await openSettingsModal(ctx.page);
+    const settingsText = await ctx.page.locator('#settings-body').innerText();
+    assert.ok(settingsText.includes('200k (200,000 tokens)'), `Expected updated 200k in Settings, got: ${settingsText}`);
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
+
+    // Also verify override via API updates UI after reload
+    const apiRes = await ctx.page.evaluate(async () => {
+      const res = await fetch('/api/models/meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'mock-e2e-model', contextWindowTokens: 1000000 }),
+      });
+      return { status: res.status, json: await res.json() };
+    });
+    assert.equal(apiRes.status, 200);
+    assert.equal(apiRes.json.ok, true);
+
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/1M');
+
+    assertCleanPage(ctx);
+  });
+
+  it('opens Usage, Search Config, Automation, Processes, and Checkpoints modals and closes each on Escape', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    const checkModal = async (overlaySelector, expectedTexts, openFn) => {
+      await openFn();
+      const overlay = ctx.page.locator(overlaySelector);
+      await overlay.waitFor({ state: 'visible', timeout: 5_000 });
+      await ctx.page.waitForFunction(
+        (sel) => {
+          const el = document.querySelector(`${sel} .agent-modal-meta`);
+          return el && !el.textContent?.includes('正在加载') && !el.textContent?.includes('正在读取');
+        },
+        overlaySelector,
+        { timeout: 5_000 }
+      );
+      const text = await overlay.innerText();
+      for (const snippet of expectedTexts) {
+        assert.ok(text.includes(snippet), `Expected "${snippet}" in ${overlaySelector}, got:\n${text}`);
+      }
+      assert.ok(!text.includes('加载失败'), `Modal ${overlaySelector} reported load failure:\n${text}`);
+      assert.ok(!text.includes('纯聊天'), `Modal ${overlaySelector} contains stale text "纯聊天"`);
+
+      await ctx.page.keyboard.press('Escape');
+      await overlay.waitFor({ state: 'detached', timeout: 5_000 });
+    };
+
+    // 1. Usage modal via Settings
+    await checkModal('#usage-modal-overlay', ['用量与模型配置', '按模型统计', '按日趋势'], async () => {
+      await openSettingsModal(ctx.page);
+      await ctx.page.locator('#settings-body button', { hasText: '用量与费用' }).click();
+    });
+
+    // 2. Search Config modal via Settings
+    await checkModal('#search-config-modal-overlay', ['联网搜索配置', '搜索提供方', 'Tavily API Key', 'SearXNG Base URL'], async () => {
+      await openSettingsModal(ctx.page);
+      await ctx.page.locator('#settings-body button', { hasText: '联网搜索配置' }).click();
+    });
+
+    // 3. Automation modal via Settings
+    await checkModal('#automation-modal-overlay', ['自动化与故障转移', '改后 Hooks', '定时任务', '模型故障转移链'], async () => {
+      await openSettingsModal(ctx.page);
+      await ctx.page.locator('#settings-body button', { hasText: '自动化 / Hooks' }).click();
+    });
+
+    // 4. Processes modal via topbar chip (project mode)
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-tasks-chip').waitFor({ state: 'visible', timeout: 5_000 });
+    await checkModal('#processes-modal-overlay', ['后台进程', '暂无后台进程记录'], async () => {
+      await ctx.page.click('#topbar-tasks-chip');
+    });
+
+    // 5. Checkpoints modal via topbar chip
+    await checkModal('#checkpoints-modal-overlay', ['文件快照与回滚', '当前会话尚无文件修改快照'], async () => {
+      await ctx.page.click('#topbar-checkpoints-chip');
+    });
+
+    // 6. CDP Browser modal via topbar chip
+    await checkModal('#cdp-modal-overlay', ['CDP', '127.0.0.1:9222', '在聊天模式中允许使用 CDP 工具'], async () => {
+      await ctx.page.click('#topbar-cdp-chip');
+    });
+
+    assertCleanPage(ctx);
+  });
+
+  it('surfaces 用量与模型窗口, 联网搜索配置, and 自动化 in Ctrl+K palette', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await ctx.page.keyboard.press('Control+k');
+    const paletteOverlay = ctx.page.locator('#palette-overlay');
+    await paletteOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+
+    const listText = await ctx.page.locator('#palette-list').innerText();
+    assert.ok(listText.includes('用量与模型窗口'), `Palette missing "用量与模型窗口":\n${listText}`);
+    assert.ok(listText.includes('联网搜索配置'), `Palette missing "联网搜索配置":\n${listText}`);
+    assert.ok(listText.includes('自动化'), `Palette missing "自动化":\n${listText}`);
+    assert.ok(listText.includes('CDP'), `Palette missing "CDP":\n${listText}`);
+    assert.ok(!listText.includes('纯聊天'), 'Palette must not contain stale text "纯聊天"');
+
+    // Escape closes palette cleanly
+    await ctx.page.keyboard.press('Escape');
+    await paletteOverlay.waitFor({ state: 'hidden', timeout: 5_000 });
+    assertCleanPage(ctx);
+  });
+
+  it('streams chat reply with TTFT/耗时 metrics and persists messages across reload', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const userText = 'E2E stream persistence prompt';
+    const assistantChunks = ['Hello ', 'from ', 'streamed ', 'mock!'];
+    const assistantText = assistantChunks.join('');
+
+    ctx = await createIsolatedE2E({
+      scriptedTurns: [
+        {
+          chunks: assistantChunks,
+          delayMs: 25,
+          usage: { promptTokens: 42, completionTokens: 12, totalTokens: 54 },
+        },
+      ],
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Default mode is 聊天
+    assert.equal((await ctx.page.locator('#topbar-mode-badge').innerText()).trim(), '聊天');
+
+    // Type message and submit via Enter
+    const input = ctx.page.locator('#input');
+    await input.fill(userText);
+    await input.press('Enter');
+
+    // Wait for streamed assistant message + visible metrics line containing TTFT and 耗时
+    await ctx.page.waitForFunction(
+      (expected) => {
+        const messagesEl = document.getElementById('messages');
+        const metricsEl = messagesEl?.querySelector('.message-metrics:not([hidden])');
+        return Boolean(
+          messagesEl?.innerText?.includes(expected) &&
+          metricsEl &&
+          metricsEl.textContent?.includes('TTFT') &&
+          metricsEl.textContent?.includes('耗时')
+        );
+      },
+      assistantText,
+      { timeout: 10_000 }
+    );
+
+    const metricsText = await ctx.page.locator('#messages .message-metrics:not([hidden])').last().innerText();
+    assert.ok(metricsText.includes('TTFT'), `Expected TTFT in metrics line, got: ${metricsText}`);
+    assert.ok(metricsText.includes('耗时'), `Expected 耗时 in metrics line, got: ${metricsText}`);
+
+    // Wait for run to finish cleanly before reloading
+    await waitForReadyStatus(ctx.page);
+
+    // Reload page and re-open the persisted session from the sidebar
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForReadyStatus(ctx.page);
+
+    const sessionRow = ctx.page.locator('.session-item', { hasText: userText }).first();
+    await sessionRow.waitFor({ state: 'visible', timeout: 5_000 });
+    await sessionRow.locator('.session-item-main').click();
+
+    await ctx.page.waitForFunction(
+      ({ uText, aText }) => {
+        const text = document.getElementById('messages')?.innerText || '';
+        return text.includes(uText) && text.includes(aText);
+      },
+      { uText: userText, aText: assistantText },
+      { timeout: 5_000 }
+    );
+
+    // Persisted session created from default 聊天 mode must remain 聊天 after reload
+    const modeBadgeVisible = await ctx.page.locator('#topbar-mode-badge').isVisible();
+    assert.equal(modeBadgeVisible, true, 'Expected persisted default 聊天 session to keep #topbar-mode-badge visible after reload');
+    assert.equal((await ctx.page.locator('#topbar-mode-badge').innerText()).trim(), '聊天');
+
+    assertCleanPage(ctx);
+  });
+
+  it('handles HITL approval card deny and allow-once flows for write tool calls', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const deniedRel = 'denied-e2e.txt';
+    const allowedRel = 'allowed-e2e.txt';
+    const allowedContent = 'approved content\nline two\n';
+
+    ctx = await createIsolatedE2E({
+      scriptedTurns: [
+        {
+          toolCalls: [
+            {
+              id: 'call_write_deny',
+              name: 'write',
+              arguments: { path: deniedRel, content: 'should not be created\n' },
+            },
+          ],
+        },
+        { content: 'Write denied as requested.' },
+        {
+          toolCalls: [
+            {
+              id: 'call_write_allow',
+              name: 'write',
+              arguments: { path: allowedRel, content: allowedContent },
+            },
+          ],
+        },
+        { content: 'Write allowed and completed.' },
+      ],
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Switch to 项目对话 (ask mode)
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await ctx.page.locator('#topbar-permission-chip').innerText()).trim(), '询问');
+
+    // --- Sub-flow 1: 拒绝 ---
+    await ctx.page.locator('#input').fill('Create denied file');
+    await ctx.page.click('#send-button');
+
+    const denyCard = ctx.page.locator('.approval-card.is-pending');
+    await denyCard.waitFor({ state: 'visible', timeout: 10_000 });
+    await denyCard.locator('button', { hasText: '拒绝' }).click();
+
+    await ctx.page.locator('.approval-card.is-resolved.is-denied').waitFor({ state: 'visible', timeout: 10_000 });
+    const denyBadge = (await ctx.page.locator('.approval-card.is-denied .approval-status-badge').innerText()).trim();
+    assert.equal(denyBadge, '已拒绝');
+
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Write denied as requested.'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+    assert.equal(existsSync(path.join(ctx.workspaceDir, deniedRel)), false, 'Denied file must not exist on disk');
+
+    // --- Sub-flow 2: 允许一次 ---
+    await ctx.page.locator('#input').fill('Create allowed file');
+    await ctx.page.click('#send-button');
+
+    const allowCard = ctx.page.locator('.approval-card.is-pending');
+    await allowCard.waitFor({ state: 'visible', timeout: 10_000 });
+    await allowCard.locator('button', { hasText: '允许一次' }).click();
+
+    await ctx.page.locator('.approval-card.is-resolved.is-allowed').waitFor({ state: 'visible', timeout: 10_000 });
+    const allowBadge = (await ctx.page.locator('.approval-card.is-allowed .approval-status-badge').innerText()).trim();
+    assert.equal(allowBadge, '已允许一次');
+
+    const diffCard = ctx.page.locator(`.inline-diff-card[data-rel-path="${allowedRel}"]`);
+    await diffCard.waitFor({ state: 'visible', timeout: 10_000 });
+
+    const checkpointBar = ctx.page.locator('.checkpoint-bar');
+    await checkpointBar.waitFor({ state: 'visible', timeout: 10_000 });
+
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Write allowed and completed.'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    const allowedAbs = path.join(ctx.workspaceDir, allowedRel);
+    assert.equal(existsSync(allowedAbs), true, 'Allowed file must be created on disk');
+    assert.equal(await readFile(allowedAbs, 'utf8'), allowedContent);
+
+    assertCleanPage(ctx);
+  });
+
+  it('reverts a single inline diff hunk (撤销此块) and restores only that hunk on disk', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const relFile = 'multi-hunk.txt';
+    const originalContent = [
+      'line 1',
+      'line 2 ORIGINAL',
+      'line 3',
+      'line 4',
+      'line 5',
+      'line 6',
+      'line 7',
+      'line 8',
+      'line 9',
+      'line 10',
+      'line 11',
+      'line 12 ORIGINAL',
+      'line 13',
+      'line 14',
+    ].join('\n') + '\n';
+
+    ctx = await createIsolatedE2E({
+      scriptedTurns: [
+        {
+          toolCalls: [
+            {
+              id: 'call_edit_two_hunks',
+              name: 'edit',
+              arguments: {
+                path: relFile,
+                edits: [
+                  { oldText: 'line 2 ORIGINAL', newText: 'line 2 UPDATED' },
+                  { oldText: 'line 12 ORIGINAL', newText: 'line 12 UPDATED' },
+                ],
+              },
+            },
+          ],
+        },
+        { content: 'Edited multi-hunk.txt successfully.' },
+      ],
+    });
+
+    const absFile = path.join(ctx.workspaceDir, relFile);
+    await writeFile(absFile, originalContent, 'utf8');
+
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.locator('#input').fill('Apply two edits to multi-hunk.txt');
+    await ctx.page.click('#send-button');
+
+    const pendingCard = ctx.page.locator('.approval-card.is-pending');
+    await pendingCard.waitFor({ state: 'visible', timeout: 10_000 });
+    await pendingCard.locator('button', { hasText: '允许一次' }).click();
+
+    const diffCard = ctx.page.locator(`.inline-diff-card[data-rel-path="${relFile}"]`);
+    await diffCard.waitFor({ state: 'visible', timeout: 10_000 });
+    await ctx.page.locator('.checkpoint-bar').waitFor({ state: 'visible', timeout: 10_000 });
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Edited multi-hunk.txt successfully.'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    const editedOnDisk = await readFile(absFile, 'utf8');
+    assert.ok(editedOnDisk.includes('line 2 UPDATED'), 'Expected first hunk edit on disk');
+    assert.ok(editedOnDisk.includes('line 12 UPDATED'), 'Expected second hunk edit on disk');
+
+    // Expand inline diff card and revert only the first hunk
+    await diffCard.locator('summary.inline-diff-summary').click();
+    const hunkBtns = diffCard.locator('.inline-diff-hunk-btn');
+    await hunkBtns.first().waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await hunkBtns.count(), 2, 'Expected 2 separate diff hunks');
+
+    const firstBtn = hunkBtns.nth(0);
+    const secondBtn = hunkBtns.nth(1);
+    assert.equal((await firstBtn.innerText()).trim(), '撤销此块');
+    assert.equal((await secondBtn.innerText()).trim(), '撤销此块');
+
+    await firstBtn.click();
+    await ctx.page.waitForFunction(
+      (sel) => {
+        const btns = document.querySelectorAll(`${sel} .inline-diff-hunk-btn`);
+        return btns.length >= 2 && btns[0].textContent?.trim() === '已撤销' && btns[0].disabled;
+      },
+      `.inline-diff-card[data-rel-path="${relFile}"]`,
+      { timeout: 5_000 }
+    );
+
+    assert.equal((await firstBtn.innerText()).trim(), '已撤销');
+    assert.equal(await firstBtn.isDisabled(), true);
+    assert.equal((await secondBtn.innerText()).trim(), '撤销此块');
+    assert.equal(await secondBtn.isDisabled(), false);
+
+    const revertedOnDisk = await readFile(absFile, 'utf8');
+    assert.ok(revertedOnDisk.includes('line 2 ORIGINAL'), 'First hunk must be reverted on disk');
+    assert.ok(!revertedOnDisk.includes('line 2 UPDATED'), 'First hunk updated line must be removed');
+    assert.ok(revertedOnDisk.includes('line 12 UPDATED'), 'Second hunk must remain applied on disk');
+
+    assertCleanPage(ctx);
+  });
+
+  it('connects a remote Streamable HTTP MCP server and increments live tool count in Settings', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const mockMcp = await startMockHttpMcpServer();
+    try {
+      ctx = await createIsolatedE2E();
+      await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+      await waitForAppReady(ctx.page);
+
+      // Capture baseline tool count in Settings
+      await openSettingsModal(ctx.page);
+      const beforeToolCount = await readSettingsToolCount(ctx.page);
+
+      // Navigate to MCP 服务器管理 modal
+      await ctx.page.locator('#settings-body button', { hasText: 'MCP 服务器管理' }).click();
+      const mcpOverlay = ctx.page.locator('#mcp-modal-overlay');
+      await mcpOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+
+      // Configure remote HTTP MCP server
+      await mcpOverlay.locator('select.agent-select').selectOption('http');
+      await mcpOverlay.locator('label.agent-form-field', { hasText: '名称 *' }).locator('input').fill('E2E Mock HTTP');
+      await mcpOverlay.locator('label.agent-form-field', { hasText: 'URL *' }).locator('input').fill(mockMcp.url);
+      await mcpOverlay.locator('button[type="submit"]', { hasText: '保存' }).click();
+
+      const serverCard = mcpOverlay.locator('.agent-modal-card', { hasText: 'E2E Mock HTTP' });
+      await serverCard.waitFor({ state: 'visible', timeout: 5_000 });
+      assert.ok((await serverCard.innerText()).includes('未连接'));
+
+      // Connect and verify 已连接 + 1 工具
+      await serverCard.locator('button', { hasText: '连接' }).click();
+      await ctx.page.waitForFunction(
+        () => {
+          const cards = Array.from(document.querySelectorAll('#mcp-modal-overlay .agent-modal-card'));
+          const target = cards.find((c) => c.textContent?.includes('E2E Mock HTTP'));
+          return Boolean(target && target.textContent?.includes('已连接') && target.textContent?.includes('1 工具'));
+        },
+        null,
+        { timeout: 10_000 }
+      );
+      const connectedText = await serverCard.innerText();
+      assert.ok(connectedText.includes('已连接'), `Expected 已连接 status, got: ${connectedText}`);
+      assert.ok(connectedText.includes('1 工具'), `Expected 1 工具 status, got: ${connectedText}`);
+      assert.ok(mockMcp.seenMethods.includes('initialize'), 'Mock MCP server should receive initialize');
+      assert.ok(mockMcp.seenMethods.includes('tools/list'), 'Mock MCP server should receive tools/list');
+
+      // Close MCP modal and verify Settings tool count increased by 1
+      await ctx.page.keyboard.press('Escape');
+      await mcpOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+
+      await openSettingsModal(ctx.page);
+      const afterToolCount = await readSettingsToolCount(ctx.page);
+      assert.equal(afterToolCount, beforeToolCount + 1, `Expected tool count to increase from ${beforeToolCount} to ${beforeToolCount + 1}, got ${afterToolCount}`);
+
+      const settingsText = await ctx.page.locator('#settings-body').innerText();
+      assert.ok(settingsText.includes('已连接 1 · 1 个工具'), `Expected MCP summary pill in Settings, got: ${settingsText}`);
+
+      assertCleanPage(ctx);
+    } finally {
+      if (ctx) {
+        const toClose = ctx;
+        ctx = null;
+        await toClose.cleanup();
+      }
+      await mockMcp.close();
+    }
+  });
+});

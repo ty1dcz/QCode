@@ -1,0 +1,476 @@
+// Integrated bottom terminal drawer controller (strictly XSS-safe DOM rendering).
+import { execTerminal } from './api.js';
+import { formatMs, getState, setState, showToast, subscribe } from './state.js';
+
+const HISTORY_STORAGE_KEY = 'js-agent-terminal-history';
+const MAX_HISTORY_ITEMS = 50;
+const MAX_DOM_ENTRIES = 100;
+const MAX_STORE_LOGS = 100;
+
+/**
+ * Strip ANSI/VT escape sequences and unsafe control characters while preserving
+ * printable text, tabs, and newlines.
+ * @param {unknown} input
+ * @returns {string}
+ */
+export function stripAnsi(input) {
+  let text = String(input ?? '');
+  // Normalize CRLF first, then collapse carriage-return overwrites per line.
+  text = text.replace(/\r\n/g, '\n');
+  // OSC sequences: ESC ] ... BEL or ST
+  text = text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+  // DCS / SOS / PM / APC sequences: ESC P/X/^/_ ... ST
+  text = text.replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, '');
+  // CSI sequences: ESC [ ... final byte
+  text = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  // Single-character ESC sequences
+  text = text.replace(/\x1b[@-Z\\-_]/g, '');
+  // Drop remaining non-printable control chars (keep \n and \t and \r temporarily)
+  text = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+  // For lines containing bare \r (progress bars), keep the last overwritten segment.
+  if (text.includes('\r')) {
+    text = text
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('\r')) return line;
+        const parts = line.split('\r');
+        for (let i = parts.length - 1; i >= 0; i -= 1) {
+          if (parts[i].length > 0) return parts[i];
+        }
+        return '';
+      })
+      .join('\n');
+  }
+  return text;
+}
+
+function loadHistory() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => typeof item === 'string' && item.trim().length > 0)
+      .slice(-MAX_HISTORY_ITEMS);
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(items) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(-MAX_HISTORY_ITEMS)));
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+function createEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+
+/**
+ * Initialize the bottom terminal drawer.
+ * @returns {{ toggle: () => boolean, open: () => void, close: () => void, runCommand: (command: string, opts?: { cwdRel?: string }) => Promise<any> }}
+ */
+export function initTerminal() {
+  const drawer = document.getElementById('terminal-drawer');
+  const gutterBottom = document.getElementById('gutter-bottom');
+  const toggleBtn = document.getElementById('toggle-terminal');
+  const closeBtn = document.getElementById('close-terminal');
+  const clearBtn = document.getElementById('terminal-clear');
+  const abortBtn = document.getElementById('terminal-abort');
+  const outputEl = document.getElementById('terminal-output');
+  const formEl = document.getElementById('terminal-form');
+  const inputEl = document.getElementById('terminal-input');
+  const presetButtons = drawer
+    ? Array.from(drawer.querySelectorAll('.terminal-preset-btn[data-cmd]'))
+    : [];
+
+  let history = loadHistory();
+  let historyCursor = -1; // -1 means editing current draft
+  let historyDraft = '';
+  let activeController = null;
+  let running = false;
+
+  function scrollToBottom() {
+    if (!outputEl) return;
+    outputEl.scrollTop = outputEl.scrollHeight;
+  }
+
+  function renderWelcomeIfEmpty() {
+    if (!outputEl || outputEl.children.length > 0) return;
+    const hint = createEl(
+      'div',
+      'term-meta',
+      '集成终端已就绪 · 支持 ↑/↓ 历史记录 · 点击上方快捷命令或输入 clear 清屏'
+    );
+    hint.setAttribute('data-term-welcome', '1');
+    outputEl.appendChild(hint);
+  }
+
+  function clearWelcome() {
+    if (!outputEl) return;
+    const welcome = outputEl.querySelector('[data-term-welcome="1"]');
+    if (welcome) welcome.remove();
+  }
+
+  function trimDomEntries() {
+    if (!outputEl) return;
+    while (outputEl.children.length > MAX_DOM_ENTRIES) {
+      outputEl.firstElementChild?.remove();
+    }
+  }
+
+  function applyOpenState(isOpen, shouldFocus = false) {
+    if (drawer) drawer.hidden = !isOpen;
+    if (gutterBottom) gutterBottom.hidden = !isOpen;
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('is-active', Boolean(isOpen));
+      toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    }
+    if (isOpen) {
+      renderWelcomeIfEmpty();
+      scrollToBottom();
+      if (shouldFocus && inputEl) {
+        requestAnimationFrame(() => {
+          inputEl.focus();
+        });
+      }
+    }
+  }
+
+  function setRunningState(isRunning) {
+    running = isRunning;
+    setState({ terminalRunning: isRunning });
+    if (abortBtn) abortBtn.hidden = !isRunning;
+    if (inputEl) {
+      inputEl.setAttribute('aria-busy', isRunning ? 'true' : 'false');
+    }
+    for (const btn of presetButtons) {
+      btn.disabled = isRunning;
+    }
+  }
+
+  function pushHistory(command) {
+    const clean = command.trim();
+    if (!clean) return;
+    if (history[history.length - 1] !== clean) {
+      history.push(clean);
+      if (history.length > MAX_HISTORY_ITEMS) {
+        history = history.slice(-MAX_HISTORY_ITEMS);
+      }
+      saveHistory(history);
+    }
+    historyCursor = -1;
+    historyDraft = '';
+  }
+
+  function appendLogToStore(entry) {
+    const current = getState('terminalLogs') || [];
+    const next = [...current.slice(-(MAX_STORE_LOGS - 1)), entry];
+    setState({ terminalLogs: next });
+  }
+
+  function clearOutput() {
+    if (outputEl) {
+      outputEl.textContent = '';
+    }
+    setState({ terminalLogs: [] });
+    renderWelcomeIfEmpty();
+  }
+
+  function open() {
+    const wasOpen = Boolean(getState('terminalOpen'));
+    setState({ terminalOpen: true });
+    applyOpenState(true, true);
+    if (wasOpen && inputEl) {
+      inputEl.focus();
+    }
+  }
+
+  function close() {
+    setState({ terminalOpen: false });
+    applyOpenState(false, false);
+  }
+
+  function toggle() {
+    const next = !getState('terminalOpen');
+    setState({ terminalOpen: next });
+    applyOpenState(next, next);
+    return next;
+  }
+
+  function createRunningEntry(command) {
+    clearWelcome();
+    const entry = createEl('div', 'term-entry terminal-entry is-running');
+
+    const header = createEl('div', 'term-header terminal-entry-header');
+    const cmdLine = createEl('div', 'term-cmd terminal-entry-cmd', `> ${command}`);
+    header.appendChild(cmdLine);
+
+    const body = createEl('div', 'term-body');
+    const pendingLine = createEl('div', 'term-meta', '正在执行命令…');
+    body.appendChild(pendingLine);
+
+    const meta = createEl('div', 'term-meta');
+    entry.append(header, body, meta);
+    if (outputEl) {
+      outputEl.appendChild(entry);
+      trimDomEntries();
+      scrollToBottom();
+    }
+
+    return { entry, header, cmdLine, meta, body };
+  }
+
+  function finalizeEntry(refs, result, elapsedMs) {
+    const { entry, header, meta, body } = refs;
+    body.textContent = '';
+    meta.textContent = '';
+
+    const stdout = stripAnsi(result.stdout || '');
+    const stderr = stripAnsi(result.stderr || '');
+    const durationText = formatMs(result.durationMs ?? elapsedMs) || '0ms';
+    const exitCode = result.exitCode;
+    const aborted = Boolean(result.aborted);
+    const timedOut = Boolean(result.timedOut);
+
+    entry.classList.remove('is-running', 'is-ok', 'is-error', 'is-aborted');
+
+    let statusText = '';
+    let statusClass = '';
+    if (aborted) {
+      entry.classList.add('is-aborted');
+      statusText = '已中止';
+      statusClass = 'term-exit-err';
+    } else if (timedOut) {
+      entry.classList.add('is-error');
+      statusText = '超时';
+      statusClass = 'term-exit-err';
+    } else if (exitCode === 0) {
+      entry.classList.add('is-ok');
+      statusText = 'exit 0';
+      statusClass = 'term-exit-ok';
+    } else {
+      entry.classList.add('is-error');
+      statusText = exitCode !== null && exitCode !== undefined ? `exit ${exitCode}` : '错误';
+      statusClass = 'term-exit-err';
+    }
+
+    if (result.cwd) {
+      header.appendChild(createEl('span', 'term-meta', `  [${result.cwd}]`));
+    }
+
+    if (stdout) {
+      body.appendChild(createEl('div', 'term-stdout', stdout));
+    }
+    if (stderr) {
+      body.appendChild(createEl('div', 'term-stderr', stderr));
+    }
+    if (!stdout && !stderr && !aborted) {
+      body.appendChild(createEl('div', 'term-meta', '(无输出)'));
+    }
+
+    meta.appendChild(createEl('span', statusClass, statusText));
+    meta.appendChild(document.createTextNode(` · ${durationText}`));
+
+    scrollToBottom();
+  }
+
+  async function runCommand(rawCommand, opts = {}) {
+    const command = String(rawCommand ?? '').trim();
+    if (!command) return null;
+
+    if (!getState('terminalOpen')) {
+      open();
+    }
+
+    if (/^(clear|cls)$/i.test(command)) {
+      pushHistory(command);
+      clearOutput();
+      return { command, exitCode: 0, stdout: '', stderr: '', durationMs: 0, cleared: true };
+    }
+
+    if (running) {
+      showToast('已有命令正在执行，请先中止或等待完成', 'warning');
+      abortBtn?.focus();
+      return null;
+    }
+
+    pushHistory(command);
+
+    const refs = createRunningEntry(command);
+    const controller = new AbortController();
+    activeController = controller;
+    setRunningState(true);
+
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let elapsedTimer = null;
+    refs.meta.textContent = '运行中 · 0ms';
+
+    elapsedTimer = setInterval(() => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      refs.meta.textContent = `运行中 · ${formatMs(now - startedAt) || '0ms'}`;
+    }, 200);
+
+    try {
+      const data = await execTerminal(command, {
+        cwdRel: opts.cwdRel || '',
+        signal: controller.signal,
+        timeoutMs: opts.timeoutMs,
+      });
+
+      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+      const normalized = {
+        command: data?.command || command,
+        cwd: data?.cwd || '',
+        exitCode: data?.exitCode ?? (data?.aborted ? null : 0),
+        stdout: data?.stdout || '',
+        stderr: data?.stderr || '',
+        durationMs: data?.durationMs ?? Math.round(elapsedMs),
+        timedOut: Boolean(data?.timedOut),
+        aborted: Boolean(data?.aborted),
+      };
+
+      finalizeEntry(refs, normalized, elapsedMs);
+      appendLogToStore({
+        command: normalized.command,
+        exitCode: normalized.exitCode,
+        durationMs: normalized.durationMs,
+        aborted: normalized.aborted,
+        timedOut: normalized.timedOut,
+        ts: Date.now(),
+      });
+      return normalized;
+    } catch (error) {
+      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+      const isAbort = error?.name === 'AbortError' || controller.signal.aborted;
+      const failed = {
+        command,
+        cwd: '',
+        exitCode: isAbort ? null : 1,
+        stdout: '',
+        stderr: isAbort ? '' : error?.message || '命令执行失败',
+        durationMs: Math.round(elapsedMs),
+        timedOut: false,
+        aborted: isAbort,
+      };
+      finalizeEntry(refs, failed, elapsedMs);
+      appendLogToStore({
+        command: failed.command,
+        exitCode: failed.exitCode,
+        durationMs: failed.durationMs,
+        aborted: failed.aborted,
+        timedOut: false,
+        ts: Date.now(),
+      });
+      if (!isAbort) {
+        showToast(`终端命令执行失败: ${failed.stderr}`, 'error');
+      }
+      return failed;
+    } finally {
+      if (elapsedTimer) clearInterval(elapsedTimer);
+      if (activeController === controller) {
+        activeController = null;
+      }
+      setRunningState(false);
+    }
+  }
+
+  function abortActiveCommand() {
+    if (activeController && !activeController.signal.aborted) {
+      activeController.abort();
+      showToast('已发送中止信号', 'info', 1800);
+    }
+  }
+
+  // --- Event wiring ---
+
+  closeBtn?.addEventListener('click', () => close());
+  clearBtn?.addEventListener('click', () => clearOutput());
+  abortBtn?.addEventListener('click', () => abortActiveCommand());
+
+  for (const btn of presetButtons) {
+    btn.addEventListener('click', () => {
+      const cmd = btn.getAttribute('data-cmd') || '';
+      if (cmd) runCommand(cmd);
+    });
+  }
+
+  formEl?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!inputEl) return;
+    const cmd = inputEl.value.trim();
+    if (!cmd) return;
+    if (!running) {
+      inputEl.value = '';
+    }
+    runCommand(cmd);
+  });
+
+  inputEl?.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+
+    if (event.key === 'ArrowUp') {
+      if (!history.length) return;
+      event.preventDefault();
+      if (historyCursor === -1) {
+        historyDraft = inputEl.value;
+        historyCursor = history.length - 1;
+      } else if (historyCursor > 0) {
+        historyCursor -= 1;
+      }
+      inputEl.value = history[historyCursor] || '';
+      const len = inputEl.value.length;
+      inputEl.setSelectionRange(len, len);
+      return;
+    }
+
+    if (event.key === 'ArrowDown') {
+      if (historyCursor === -1) return;
+      event.preventDefault();
+      if (historyCursor < history.length - 1) {
+        historyCursor += 1;
+        inputEl.value = history[historyCursor] || '';
+      } else {
+        historyCursor = -1;
+        inputEl.value = historyDraft;
+        historyDraft = '';
+      }
+      const len = inputEl.value.length;
+      inputEl.setSelectionRange(len, len);
+      return;
+    }
+
+    if (event.key === 'c' && event.ctrlKey && !event.shiftKey && !event.metaKey) {
+      if (running && window.getSelection()?.toString() === '') {
+        event.preventDefault();
+        abortActiveCommand();
+      }
+      return;
+    }
+
+    if (event.key === 'l' && event.ctrlKey && !event.shiftKey && !event.metaKey) {
+      event.preventDefault();
+      clearOutput();
+    }
+  });
+
+  // Sync visibility reactively with store changes initiated elsewhere (e.g. main.js, palette).
+  subscribe('terminalOpen', (isOpen) => {
+    applyOpenState(Boolean(isOpen), Boolean(isOpen));
+  });
+
+  // Initial DOM sync.
+  applyOpenState(Boolean(getState('terminalOpen')), false);
+  renderWelcomeIfEmpty();
+
+  return { toggle, open, close, runCommand };
+}

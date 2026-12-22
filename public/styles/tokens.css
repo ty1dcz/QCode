@@ -1,0 +1,409 @@
+/* Pi Desktop Workbench v2 — Official Pi Web UI Warm-Minimal Design Tokens */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Official earendil-works/pi Web UI (apps/p2/src/web/style.css) — Flat Single-Surface Warm Dark */
+  --bg: #151413;
+  --bg-canvas: #151413;
+  --bg-sidebar: #151413;
+  --bg-activity: #151413;
+  --bg-surface: #151413;
+  --bg-elevated: #1c1b19;
+  --bg-hover: #22201e;
+  --bg-active: #22201e;
+  --bg-selected: #252321;
+  --bg-user-bubble: #252321;
+  --bg-code: #1a1918;
+  --bg-code-header: #1a1918;
+  --bg-terminal: #151413;
+  --bg-topbar: #151413;
+  --bg-input: #151413;
+
+  /* 1px Hairlines */
+  --line: #2c2a27;
+  --border: #2c2a27;
+  --border-subtle: #23211e;
+  --border-strong: #3b3834;
+  --border-focus: #5b9cf0;
+
+  /* Warm Editorial Typography Ramp */
+  --text: #ecebe8;
+  --text-secondary: #c4bfb7;
+  --muted: #9b958d;
+  --text-muted: #9b958d;
+  --faint: #6c6761;
+  --text-dim: #6c6761;
+
+  /* Status & Accents (reserved strictly for identity, status, diffs, code) */
+  --ok: #5cc493;
+  --unread: #5b9cf0;
+  --working: #f59e42;
+  --bad: #f07a72;
+
+  --accent: #5b9cf0;
+  --accent-hover: #74acf4;
+  --accent-soft: rgba(91, 156, 240, 0.13);
+  --accent-border: rgba(91, 156, 240, 0.34);
+  --accent-text: #8bbcf7;
+
+  --steer: #4bb8a8;
+  --steer-soft: rgba(75, 184, 168, 0.12);
+  --steer-border: rgba(75, 184, 168, 0.34);
+
+  --followup: #a78bfa;
+  --followup-soft: rgba(167, 139, 250, 0.12);
+  --followup-border: rgba(167, 139, 250, 0.34);
+
+  --success: #5cc493;
+  --success-soft: rgba(92, 196, 147, 0.12);
+  --success-border: rgba(92, 196, 147, 0.32);
+
+  --error: #f07a72;
+  --danger: #f07a72;
+  --danger-soft: rgba(240, 122, 114, 0.12);
+  --danger-border: rgba(240, 122, 114, 0.34);
+
+  --warning: #f59e42;
+  --warning-soft: rgba(245, 158, 66, 0.12);
+  --warning-border: rgba(245, 158, 66, 0.34);
+
+  --info: #5b9cf0;
+  --info-soft: rgba(91, 156, 240, 0.12);
+
+  /* Official Pi Diff Colors */
+  --diff-add-bg: #17301f;
+  --diff-add-bar: #5cc493;
+  --diff-add-text: #7fd8a3;
+  --diff-del-bg: #3a1d1b;
+  --diff-del-bar: #f07a72;
+  --diff-del-text: #f4a19a;
+  --diff-hunk-bg: rgba(91, 156, 240, 0.10);
+  --diff-hunk-text: #8bbcf7;
+  --diff-meta-text: #9b958d;
+
+  /* Warm Code Syntax Palette */
+  --code-ink: #ecebe8;
+  --code-gutter: #6c6761;
+  --tok-kw: #f0958e;
+  --tok-str: #9ed4b6;
+  --tok-com: #7a746c;
+  --tok-num: #f5b971;
+  --tok-fn: #8bbcf7;
+  --tok-type: #c5a6f9;
+  --tok-op: #9b958d;
+  --tok-attr: #f2be83;
+  --tok-keyword: var(--tok-kw);
+  --tok-string: var(--tok-str);
+  --tok-comment: var(--tok-com);
+  --tok-number: var(--tok-num);
+  --tok-add: #7fd8a3;
+  --tok-del: #f4a19a;
+  --tok-hunk: #8bbcf7;
+
+  /* Inline Code */
+  --inline-code-bg: #22201e;
+  --inline-code-text: #ecebe8;
+
+  /* Telemetry Accents */
+  --usage-input: #5b9cf0;
+  --usage-output: #a78bfa;
+
+  /* Zero Drop Shadows (official Pi: flat 1px solid --line hairlines only) */
+  --shadow-sm: none;
+  --shadow-composer: none;
+  --shadow-popover: none;
+  --shadow-modal: none;
+  --backdrop: rgb(0 0 0 / 0.45);
+
+  /* Thin Quiet Scrollbars */
+  --scrollbar-thumb: #3f3c38;
+  --scrollbar-thumb-hover: #595550;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Official earendil-works/pi Web UI — Flat Single-Surface Warm Paper Light */
+  --bg: #fbfaf8;
+  --bg-canvas: #fbfaf8;
+  --bg-sidebar: #fbfaf8;
+  --bg-activity: #fbfaf8;
+  --bg-surface: #fbfaf8;
+  --bg-elevated: #f5f3f0;
+  --bg-hover: #f1eee9;
+  --bg-active: #f1eee9;
+  --bg-selected: #f0ede8;
+  --bg-user-bubble: #f0ede8;
+  --bg-code: #f5f3f0;
+  --bg-code-header: #f5f3f0;
+  --bg-terminal: #151413;
+  --bg-topbar: #fbfaf8;
+  --bg-input: #fbfaf8;
+
+  /* 1px Hairlines */
+  --line: #e7e4df;
+  --border: #e7e4df;
+  --border-subtle: #efece6;
+  --border-strong: #d4cfc7;
+  --border-focus: #2f7de1;
+
+  /* Warm Editorial Typography Ramp */
+  --text: #1d1b19;
+  --text-secondary: #49443e;
+  --muted: #77716a;
+  --text-muted: #77716a;
+  --faint: #938d86;
+  --text-dim: #938d86;
+
+  /* Status & Accents */
+  --ok: #2f9e6a;
+  --unread: #2f7de1;
+  --working: #e8820c;
+  --bad: #c8433d;
+
+  --accent: #2f7de1;
+  --accent-hover: #216ac8;
+  --accent-soft: rgba(47, 125, 225, 0.10);
+  --accent-border: rgba(47, 125, 225, 0.30);
+  --accent-text: #1f5fb4;
+
+  --steer: #147a6c;
+  --steer-soft: rgba(20, 122, 108, 0.10);
+  --steer-border: rgba(20, 122, 108, 0.30);
+
+  --followup: #6d28d9;
+  --followup-soft: rgba(109, 40, 217, 0.09);
+  --followup-border: rgba(109, 40, 217, 0.28);
+
+  --success: #2f9e6a;
+  --success-soft: rgba(47, 158, 106, 0.10);
+  --success-border: rgba(47, 158, 106, 0.28);
+
+  --error: #c8433d;
+  --danger: #c8433d;
+  --danger-soft: rgba(200, 67, 61, 0.09);
+  --danger-border: rgba(200, 67, 61, 0.28);
+
+  --warning: #e8820c;
+  --warning-soft: rgba(232, 130, 12, 0.10);
+  --warning-border: rgba(232, 130, 12, 0.28);
+
+  --info: #2f7de1;
+  --info-soft: rgba(47, 125, 225, 0.10);
+
+  /* Official Pi Diff Colors */
+  --diff-add-bg: #e3f6ea;
+  --diff-add-bar: #2f9e6a;
+  --diff-add-text: #1f7a4b;
+  --diff-del-bg: #fde7e6;
+  --diff-del-bar: #c8433d;
+  --diff-del-text: #b03a35;
+  --diff-hunk-bg: rgba(47, 125, 225, 0.08);
+  --diff-hunk-text: #1f5fb4;
+  --diff-meta-text: #77716a;
+
+  /* Light Warm Code Syntax Palette */
+  --code-ink: #1d1b19;
+  --code-gutter: #938d86;
+  --tok-kw: #b33832;
+  --tok-str: #1f7a4b;
+  --tok-com: #8c867e;
+  --tok-num: #b25e00;
+  --tok-fn: #1f5fb4;
+  --tok-type: #6d28d9;
+  --tok-op: #77716a;
+  --tok-attr: #9a5200;
+  --tok-keyword: var(--tok-kw);
+  --tok-string: var(--tok-str);
+  --tok-comment: var(--tok-com);
+  --tok-number: var(--tok-num);
+  --tok-add: #1f7a4b;
+  --tok-del: #b03a35;
+  --tok-hunk: #1f5fb4;
+
+  --inline-code-bg: #f0ede8;
+  --inline-code-text: #1d1b19;
+
+  --usage-input: #2f7de1;
+  --usage-output: #6d28d9;
+
+  --shadow-sm: none;
+  --shadow-composer: none;
+  --shadow-popover: none;
+  --shadow-modal: none;
+  --backdrop: rgb(29 27 25 / 0.2);
+
+  --scrollbar-thumb: #cdc7be;
+  --scrollbar-thumb-hover: #b8b2aa;
+}
+
+/* Shared Layout, Typography & Crisp Flat Radii */
+:root {
+  --font-sans: "Segoe UI Variable Text", "Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", Menlo, Consolas, monospace;
+
+  --activity-w: 48px;
+  --left-w: 280px;
+  --right-w: 392px;
+  --bottom-h: 220px;
+  --topbar-h: 52px;
+  --gutter-size: 5px;
+
+  --transcript-measure: 760px;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
+  --radius-xl: 4px;
+
+  /* Official Pi 7-step Thinking Intensity dot colors */
+  --think-off: var(--faint);
+  --think-minimal: #5b9cf0;
+  --think-low: #38bdf8;
+  --think-medium: #6366f1;
+  --think-high: #a78bfa;
+  --think-xhigh: #e879f9;
+  --think-max: #f59e42;
+
+  --z-base: 1;
+  --z-gutter: 12;
+  --z-dock-overlay: 40;
+  --z-popover: 60;
+  --z-modal: 100;
+  --z-toast: 140;
+}
+
+/* Reset & Base */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Thin Quiet 4px Scrollbars (official Pi) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+*::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+button, input, textarea, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 1.5px solid var(--border-focus);
+  outline-offset: 1px;
+}
+
+a {
+  color: var(--accent-text);
+}
+
+code, pre, kbd {
+  font-family: var(--font-mono);
+}
+
+pre, code {
+  tab-size: 3;
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Keyframes (incl. Official Pi pulse + shimmer) */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@keyframes text-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}

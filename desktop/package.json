@@ -1,0 +1,80 @@
+{
+  "name": "agent-practice-desktop",
+  "productName": "Q",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Q Desktop Agent Workbench",
+  "author": "Q",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "smoke-test": "electron . --smoke-test",
+    "dist": "electron-builder --win nsis --publish never"
+  },
+  "build": {
+    "appId": "com.q.agentdesktop",
+    "productName": "Q",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "ty1dcz",
+        "repo": "QCode",
+        "private": true
+      }
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "."
+    },
+    "afterPack": "./after-pack.cjs",
+    "asar": true,
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "updater.cjs",
+      "launcher.html",
+      "icon.png",
+      "package.json",
+      "!**/.pack-stage/**",
+      "!**/dist/**",
+      "!**/README.md"
+    ],
+    "extraResources": [
+      {
+        "from": ".pack-stage/app-server",
+        "to": "app-server",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "icon.png",
+      "artifactName": "Q-Setup-${version}-x64.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Q",
+      "deleteAppDataOnUninstall": false
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

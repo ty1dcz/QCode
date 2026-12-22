@@ -1,0 +1,814 @@
+// Clean fetch & SSE client wrappers for all existing and Pi Desktop Workbench v2 endpoints.
+
+export class ApiError extends Error {
+  /**
+   * @param {string} message
+   * @param {number} status
+   * @param {any} [data]
+   */
+  constructor(message, status, data = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = data?.code || null;
+    this.data = data;
+  }
+}
+
+async function requestJson(url, options = {}) {
+  const { body, headers, signal, method = 'GET' } = options;
+  const fetchOptions = {
+    method,
+    signal,
+    headers: {
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(headers || {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  };
+
+  const response = await fetch(url, fetchOptions);
+  const contentType = response.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await response.json().catch(() => null) : null;
+
+  if (!response.ok) {
+    const message =
+      data?.error || data?.message || response.statusText || `HTTP ${response.status}`;
+    throw new ApiError(message, response.status, data);
+  }
+
+  return data;
+}
+
+function encodeId(id) {
+  return encodeURIComponent(String(id ?? ''));
+}
+
+function buildQuery(params) {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      qs.set(key, String(value));
+    }
+  }
+  const str = qs.toString();
+  return str ? `?${str}` : '';
+}
+
+// --- Existing Core Agent API ---
+
+export function getHealth() {
+  return requestJson('/api/health');
+}
+
+export function listWorkspaces() {
+  return requestJson('/api/workspaces');
+}
+
+export function createWorkspace({ name, parentDir, activate = true } = {}) {
+  const body = { name, activate };
+  if (parentDir !== undefined && String(parentDir).trim() !== '') {
+    body.parentDir = String(parentDir).trim();
+  }
+  return requestJson('/api/workspaces/create', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function openWorkspace({ path, name, activate = true } = {}) {
+  const body = { path, activate };
+  if (name !== undefined && String(name).trim() !== '') {
+    body.name = String(name).trim();
+  }
+  return requestJson('/api/workspaces/open', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function activateWorkspace(id) {
+  return requestJson(`/api/workspaces/${encodeId(id)}/activate`, {
+    method: 'POST',
+  });
+}
+
+export function deleteWorkspace(id) {
+  return requestJson(`/api/workspaces/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getModels() {
+  return requestJson('/api/models');
+}
+
+export function updateModels({ model, thinkingLevel, baseUrl, apiKey, clearApiKey, useCurrentKey } = {}) {
+  const body = {};
+  if (model !== undefined) body.model = model;
+  if (thinkingLevel !== undefined) body.thinkingLevel = thinkingLevel;
+  if (baseUrl !== undefined) body.baseUrl = baseUrl;
+  if (apiKey !== undefined) body.apiKey = apiKey;
+  if (clearApiKey === true) body.clearApiKey = true;
+  if (useCurrentKey === true) body.useCurrentKey = true;
+  return requestJson('/api/models', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function testModelConnection({ baseUrl, apiKey, useCurrentKey } = {}) {
+  const body = {};
+  if (baseUrl !== undefined) body.baseUrl = baseUrl;
+  if (apiKey !== undefined) body.apiKey = apiKey;
+  if (useCurrentKey === true) body.useCurrentKey = true;
+  return requestJson('/api/models/test', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function saveModelProfile({ id, name, baseUrl, model, apiKey, clearApiKey, useCurrentKey, activate = true } = {}) {
+  const body = { baseUrl, model, activate };
+  if (id !== undefined) body.id = id;
+  if (name !== undefined) body.name = name;
+  if (apiKey !== undefined) body.apiKey = apiKey;
+  if (clearApiKey === true) body.clearApiKey = true;
+  if (useCurrentKey === true) body.useCurrentKey = true;
+  return requestJson('/api/models/profiles', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function activateModelProfile(id) {
+  return requestJson(`/api/models/profiles/${encodeId(id)}/activate`, {
+    method: 'POST',
+  });
+}
+
+export function deleteModelProfile(id) {
+  return requestJson(`/api/models/profiles/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getTools() {
+  return requestJson('/api/tools');
+}
+
+export function listSessions(limit = 50, filter = {}) {
+  const opts = filter && typeof filter === 'object' ? filter : {};
+  return requestJson(`/api/sessions${buildQuery({
+    limit,
+    mode: opts.mode,
+    workspaceId: opts.workspaceId,
+  })}`);
+}
+
+export function createSession(opts) {
+  let body = {};
+  if (typeof opts === 'string') {
+    if (opts) body = { cwd: opts };
+  } else if (opts && typeof opts === 'object') {
+    if (opts.mode === 'chat' || opts.mode === 'project') body.mode = opts.mode;
+    if (opts.workspaceId !== undefined) body.workspaceId = opts.workspaceId;
+    if (opts.cwd) body.cwd = opts.cwd;
+  }
+  return requestJson('/api/sessions', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function getHistory(sessionId) {
+  return requestJson(`/api/history${buildQuery({ sessionId })}`);
+}
+
+export function resetSession(sessionId) {
+  return requestJson('/api/reset', {
+    method: 'POST',
+    body: { sessionId },
+  });
+}
+
+export function getTree(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/tree`);
+}
+
+export function branchSession(sessionId, leafId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/branch`, {
+    method: 'POST',
+    body: { leafId },
+  });
+}
+
+export function forkSession(sessionId, entryId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/fork`, {
+    method: 'POST',
+    body: { entryId },
+  });
+}
+
+export function compactSession(sessionId, opts = {}) {
+  const body = opts && typeof opts === 'object' ? { ...opts } : {};
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/compact`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function queueChat(sessionId, message, attachments, mode = 'auto') {
+  const body = { sessionId, message, mode };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    body.attachments = attachments;
+  }
+  return requestJson('/api/chat/queue', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function switchQueuedMode(sessionId, from, to) {
+  return requestJson('/api/chat/queue/switch', {
+    method: 'POST',
+    body: { sessionId, from, to },
+  });
+}
+
+export function steerChat(sessionId, message, attachments) {
+  const body = { sessionId, message };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    body.attachments = attachments;
+  }
+  return requestJson('/api/chat/steer', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function followUpChat(sessionId, message, attachments) {
+  const body = { sessionId, message };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    body.attachments = attachments;
+  }
+  return requestJson('/api/chat/followup', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function abortChat(sessionId) {
+  return requestJson('/api/chat/abort', {
+    method: 'POST',
+    body: { sessionId },
+  });
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (!file) {
+      reject(new ApiError('请选择要上传的文件', 400));
+      return;
+    }
+    if (typeof FileReader === 'undefined') {
+      reject(new ApiError('当前环境不支持 FileReader', 0));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new ApiError(reader.error?.message || '读取文件失败', 0));
+    reader.onabort = () => reject(new ApiError('文件读取已取消', 0));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Upload an image or file attachment via `POST /api/uploads`.
+ * @param {File | Blob & { name?: string }} file
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ id: string, name: string, mimeType: string, kind: 'image'|'file', size: number, url: string, textContent?: string, truncated?: boolean }>}
+ */
+export async function uploadFile(file, options = {}) {
+  const dataUrl = await readFileAsDataUrl(file);
+  const name = (file && typeof file.name === 'string' && file.name.trim()) ? file.name.trim() : 'upload';
+  const mimeType = (file && typeof file.type === 'string' && file.type.trim()) ? file.type.trim() : 'application/octet-stream';
+  return requestJson('/api/uploads', {
+    method: 'POST',
+    signal: options.signal,
+    body: {
+      name,
+      mimeType,
+      dataUrl,
+    },
+  });
+}
+
+/**
+ * List CS2 `.dem` replays discovered in workspace `demos/` and Steam `replays/`.
+ * @returns {Promise<{ demos: Array<{ id: string, name: string, path: string, size: number, mtimeMs: number, source: string }> }>}
+ */
+export async function listCsDemos() {
+  return requestJson('/api/cs-demo/demos');
+}
+
+/**
+ * Stream a raw binary CS2 `.dem` file directly into workspace `demos/` (no base64 inflation).
+ * @param {File | Blob & { name?: string }} file
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ ok: boolean, demo: { id: string, name: string, path: string, size: number, mtimeMs: number, source: string } }>}
+ */
+export async function uploadCsDemo(file, options = {}) {
+  const name = (file && typeof file.name === 'string' && file.name.trim()) ? file.name.trim() : 'demo.dem';
+  const response = await fetch(`/api/cs-demo/demos/upload?fileName=${encodeURIComponent(name)}`, {
+    method: 'POST',
+    signal: options.signal,
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(name),
+    },
+    body: file,
+  });
+  const contentType = response.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
+  if (!response.ok) {
+    const message = data?.error || data?.message || response.statusText || `HTTP ${response.status}`;
+    throw new ApiError(message, response.status, data);
+  }
+  return data;
+}
+
+/**
+ * Parse a single SSE block into a JSON payload object, or null if empty/comment/invalid.
+ * @param {string} rawBlock
+ * @returns {any | null}
+ */
+function parseSseBlock(rawBlock) {
+  const lines = rawBlock.split(/\r?\n/);
+  const dataLines = [];
+  let eventName = '';
+
+  for (const line of lines) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      let value = line.slice(5);
+      if (value.startsWith(' ')) value = value.slice(1);
+      dataLines.push(value);
+    }
+  }
+
+  if (!dataLines.length) return null;
+  const rawData = dataLines.join('\n').trim();
+  if (!rawData || rawData === '[DONE]') return null;
+
+  try {
+    const parsed = JSON.parse(rawData);
+    if (eventName && parsed && typeof parsed === 'object' && !parsed.type) {
+      return { type: eventName, ...parsed };
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stream chat responses over SSE with robust chunk boundary and EOF flushing.
+ * @param {{ sessionId: string, message: string, attachments?: any[], mode?: 'chat' | 'project', signal?: AbortSignal, onEvent?: (event: any) => void }} params
+ * @returns {Promise<any | null>} Returns the final `done` event payload if received.
+ */
+export async function streamChat({ sessionId, message, attachments, mode, signal, onEvent }) {
+  const body = { sessionId, message };
+  if (mode === 'chat' || mode === 'project') {
+    body.mode = mode;
+  }
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    body.attachments = attachments;
+  }
+  const response = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok) {
+    const errData = await response.json().catch(() => null);
+    throw new ApiError(
+      errData?.error || errData?.message || response.statusText || '请求失败',
+      response.status,
+      errData
+    );
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    throw new ApiError('浏览器不支持流式响应读取', 0);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let lastDone = null;
+
+  const dispatchBlock = (block) => {
+    const event = parseSseBlock(block);
+    if (!event) return;
+    if (event.type === 'done') lastDone = event;
+    if (typeof onEvent === 'function') onEvent(event);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        buffer += decoder.decode();
+      }
+
+      // Split on complete SSE blank-line delimiters (CRLF or LF), keeping trailing fragment.
+      const boundary = /\r?\n\r?\n/;
+      let match = boundary.exec(buffer);
+      while (match) {
+        const block = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        dispatchBlock(block);
+        match = boundary.exec(buffer);
+      }
+
+      if (done) {
+        if (buffer.trim()) {
+          dispatchBlock(buffer);
+          buffer = '';
+        }
+        break;
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already released.
+    }
+  }
+
+  return lastDone;
+}
+
+// --- New Pi Desktop Workbench v2 API ---
+
+export function getWorkspaceTree(path = '', depth) {
+  return requestJson(`/api/workspace/tree${buildQuery({ path, depth })}`);
+}
+
+export function getWorkspaceFile(path) {
+  return requestJson(`/api/workspace/file${buildQuery({ path })}`);
+}
+
+export function searchWorkspace(query, limit) {
+  return requestJson(`/api/workspace/search${buildQuery({ q: query, limit })}`);
+}
+
+export function getGitOverview() {
+  return requestJson('/api/workspace/git');
+}
+
+export function getGitDiff(path = '') {
+  return requestJson(`/api/workspace/git/diff${buildQuery({ path })}`);
+}
+
+export function getWorkspaceSkills() {
+  return requestJson('/api/workspace/skills');
+}
+
+export function getWorkspaceContext() {
+  return requestJson('/api/workspace/context');
+}
+
+export function getSessionStats(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/stats`);
+}
+
+export function execTerminal(command, { cwdRel = '', signal, timeoutMs } = {}) {
+  const body = { command, cwdRel };
+  if (timeoutMs !== undefined) body.timeoutMs = timeoutMs;
+  return requestJson('/api/terminal/exec', {
+    method: 'POST',
+    body,
+    signal,
+  });
+}
+
+// --- SQLite FTS5 Session Search, Long-Term Memory & CS Demo Job Recovery API ---
+
+export function searchSessions(query, { limit = 20, sessionId, mode, workspaceId, signal } = {}) {
+  const safeMode = mode === 'chat' || mode === 'project' ? mode : undefined;
+  return requestJson(`/api/sessions/search${buildQuery({ q: query, limit, sessionId, mode: safeMode, workspaceId })}`, {
+    signal,
+  });
+}
+
+export function listMemories({ category, limit = 50, signal } = {}) {
+  return requestJson(`/api/memories${buildQuery({ category, limit })}`, {
+    signal,
+  });
+}
+
+export function searchMemories(query, { category, limit = 20, signal } = {}) {
+  return requestJson(`/api/memories/search${buildQuery({ q: query, category, limit })}`, {
+    signal,
+  });
+}
+
+export function saveMemory({ key, content, category = 'general', tags = [] } = {}) {
+  const body = { content, category, tags };
+  if (key !== undefined && key !== null && String(key).trim() !== '') {
+    body.key = String(key).trim();
+  }
+  return requestJson('/api/memories', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function deleteMemory(idOrKey) {
+  return requestJson(`/api/memories/${encodeId(idOrKey)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function resumeCsDemoJob(jobId) {
+  return requestJson(`/api/cs-demo/jobs/${encodeId(jobId)}/resume`, {
+    method: 'POST',
+  });
+}
+
+export function clearCsDemoJobs() {
+  return requestJson('/api/cs-demo/jobs', {
+    method: 'DELETE',
+  });
+}
+
+// --- Coding-Agent Permissions, Plan/Todo, Checkpoints, Processes & MCP API ---
+
+export function getPermissions() {
+  return requestJson('/api/permissions');
+}
+
+export function setPermissionMode(mode) {
+  return requestJson('/api/permissions', {
+    method: 'POST',
+    body: { mode },
+  });
+}
+
+export function resolveApproval(requestId, decision) {
+  return requestJson(`/api/approvals/${encodeId(requestId)}`, {
+    method: 'POST',
+    body: { decision },
+  });
+}
+
+export function getWorkMode(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/work-mode`);
+}
+
+export function setWorkMode(sessionId, mode) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/work-mode`, {
+    method: 'POST',
+    body: { mode },
+  });
+}
+
+export function getSessionTodos(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/todos`);
+}
+
+export function resolvePlan(planId, decision) {
+  return requestJson(`/api/plans/${encodeId(planId)}/resolve`, {
+    method: 'POST',
+    body: { decision },
+  });
+}
+
+export function listCheckpoints(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/checkpoints`);
+}
+
+export function getCheckpointDetail(checkpointId) {
+  return requestJson(`/api/checkpoints/${encodeId(checkpointId)}`);
+}
+
+export function rollbackCheckpoint(checkpointId) {
+  return requestJson(`/api/checkpoints/${encodeId(checkpointId)}/rollback`, {
+    method: 'POST',
+  });
+}
+
+export function listProcesses() {
+  return requestJson('/api/processes');
+}
+
+export function getProcessDetail(id) {
+  return requestJson(`/api/processes/${encodeId(id)}`);
+}
+
+export function sendProcessInput(id, text, appendNewline = true) {
+  return requestJson(`/api/processes/${encodeId(id)}/input`, {
+    method: 'POST',
+    body: { text, appendNewline },
+  });
+}
+
+export function killProcess(id) {
+  return requestJson(`/api/processes/${encodeId(id)}/kill`, {
+    method: 'POST',
+  });
+}
+
+export function listMcpServers() {
+  return requestJson('/api/mcp/servers');
+}
+
+export function saveMcpServer(cfg) {
+  return requestJson('/api/mcp/servers', {
+    method: 'POST',
+    body: cfg,
+  });
+}
+
+export function connectMcpServer(id) {
+  return requestJson(`/api/mcp/servers/${encodeId(id)}/connect`, {
+    method: 'POST',
+  });
+}
+
+export function disconnectMcpServer(id) {
+  return requestJson(`/api/mcp/servers/${encodeId(id)}/disconnect`, {
+    method: 'POST',
+  });
+}
+
+export function deleteMcpServer(id) {
+  return requestJson(`/api/mcp/servers/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+// --- Wave-2: Web Search Config, Usage/Model Meta, Fallback, LSP, Hunk Revert & Automation API ---
+
+export function getSearchConfig() {
+  return requestJson('/api/search/config');
+}
+
+export function saveSearchConfig(cfg = {}) {
+  const body = {};
+  if (cfg.provider !== undefined) body.provider = cfg.provider;
+  if (cfg.tavilyApiKey !== undefined) body.tavilyApiKey = cfg.tavilyApiKey;
+  if (cfg.braveApiKey !== undefined) body.braveApiKey = cfg.braveApiKey;
+  if (cfg.serperApiKey !== undefined) body.serperApiKey = cfg.serperApiKey;
+  if (cfg.searxngUrl !== undefined) body.searxngUrl = cfg.searxngUrl;
+  if (cfg.clearTavilyApiKey === true) body.clearTavilyApiKey = true;
+  if (cfg.clearBraveApiKey === true) body.clearBraveApiKey = true;
+  if (cfg.clearSerperApiKey === true) body.clearSerperApiKey = true;
+  return requestJson('/api/search/config', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function getUsage({ days = 30, sessionId } = {}) {
+  return requestJson(`/api/usage${buildQuery({ days, sessionId })}`);
+}
+
+export function getModelsMeta() {
+  return requestJson('/api/models/meta');
+}
+
+export function saveModelMeta(payload = {}) {
+  const body = { model: payload.model };
+  if (payload.contextWindowTokens !== undefined) {
+    body.contextWindowTokens = payload.contextWindowTokens;
+  }
+  if (payload.supportsVision !== undefined) {
+    body.supportsVision = payload.supportsVision;
+  }
+  if (payload.supportsThinking !== undefined) {
+    body.supportsThinking = payload.supportsThinking;
+  }
+  if (payload.inputPricePer1M !== undefined) {
+    body.inputPricePer1M = payload.inputPricePer1M;
+  }
+  if (payload.outputPricePer1M !== undefined) {
+    body.outputPricePer1M = payload.outputPricePer1M;
+  }
+  if (payload.cachedPricePer1M !== undefined) {
+    body.cachedPricePer1M = payload.cachedPricePer1M;
+  }
+  if (payload.cacheCreationPricePer1M !== undefined) {
+    body.cacheCreationPricePer1M = payload.cacheCreationPricePer1M;
+  }
+  return requestJson('/api/models/meta', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function setModelFallback(profileIds) {
+  return requestJson('/api/models/fallback', {
+    method: 'POST',
+    body: { profileIds: Array.isArray(profileIds) ? profileIds : [] },
+  });
+}
+
+export function getLspStatus() {
+  return requestJson('/api/lsp/status');
+}
+
+export function revertCheckpointHunk(checkpointId, { relPath, hunkIndex }) {
+  return requestJson(`/api/checkpoints/${encodeId(checkpointId)}/hunk-revert`, {
+    method: 'POST',
+    body: { relPath, hunkIndex },
+  });
+}
+
+export function getAutomation() {
+  return requestJson('/api/automation');
+}
+
+export function saveAutomationHook(hook) {
+  return requestJson('/api/automation/hooks', {
+    method: 'POST',
+    body: hook,
+  });
+}
+
+export function deleteAutomationHook(id) {
+  return requestJson(`/api/automation/hooks/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function saveAutomationTask(task) {
+  return requestJson('/api/automation/tasks', {
+    method: 'POST',
+    body: task,
+  });
+}
+
+export function deleteAutomationTask(id) {
+  return requestJson(`/api/automation/tasks/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function runAutomationTask(id) {
+  return requestJson(`/api/automation/tasks/${encodeId(id)}/run`, {
+    method: 'POST',
+  });
+}
+
+// --- CDP Browser Control API ---
+
+export function getCdpStatus() {
+  return requestJson('/api/cdp/status');
+}
+
+export function saveCdpConfig({ endpoint, allowInChat, allowNonLoopback } = {}) {
+  const body = {};
+  if (endpoint !== undefined) body.endpoint = String(endpoint).trim();
+  if (allowInChat !== undefined) body.allowInChat = Boolean(allowInChat);
+  if (allowNonLoopback !== undefined) body.allowNonLoopback = Boolean(allowNonLoopback);
+  return requestJson('/api/cdp/config', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function connectCdp(endpoint) {
+  const body = {};
+  if (endpoint !== undefined && String(endpoint).trim() !== '') {
+    body.endpoint = String(endpoint).trim();
+  }
+  return requestJson('/api/cdp/connect', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function disconnectCdp() {
+  return requestJson('/api/cdp/disconnect', {
+    method: 'POST',
+  });
+}
+
+export function selectCdpTab(tabIndex) {
+  return requestJson('/api/cdp/tabs/select', {
+    method: 'POST',
+    body: { tabIndex },
+  });
+}

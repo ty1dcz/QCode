@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>Q</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable Text", "Inter", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      --bg: #151413;
+      --surface: #1b1918;
+      --elevated: #22201e;
+      --hover: #2a2725;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: #eeece8;
+      --text-secondary: #c2bdb6;
+      --muted: #938c84;
+      --muted-soft: #6f6962;
+      --accent: #2dd4bf;
+      --accent-hover: #5eead4;
+      --accent-soft: rgba(45, 212, 191, 0.12);
+      --accent-border: rgba(45, 212, 191, 0.28);
+      --success: #22c55e;
+      --success-soft: rgba(34, 197, 94, 0.12);
+      --success-border: rgba(34, 197, 94, 0.28);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.12);
+      --danger-border: rgba(239, 68, 68, 0.30);
+      --console-bg: #100f0e;
+      --console-text: #d6d2cc;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+      padding: 28px;
+      position: relative;
+      overflow-x: hidden;
+      background-image:
+        radial-gradient(640px 320px at 50% -10%, rgba(245, 240, 232, 0.06), transparent 70%),
+        radial-gradient(500px 260px at 85% 110%, rgba(45, 212, 191, 0.07), transparent 70%);
+    }
+
+    /* Subtle thin scrollbar matching dark workbench */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.22);
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+
+    .card {
+      width: min(600px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      box-shadow:
+        0 24px 64px rgba(0, 0, 0, 0.55),
+        0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+      padding: 28px 28px 22px;
+      animation: fadeUp 0.28s ease-out both;
+    }
+
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+
+    .logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(145deg, #22201e 0%, #121110 100%);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      display: grid;
+      place-items: center;
+      flex: 0 0 auto;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    .logo svg {
+      width: 22px;
+      height: 22px;
+    }
+
+    .eyebrow {
+      margin: 0 0 3px;
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      color: var(--accent);
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.25;
+      color: var(--text);
+    }
+
+    .status-banner {
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      gap: 13px;
+      padding: 13px 15px;
+      border-radius: 12px;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+
+    .status-banner::after {
+      content: '';
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%);
+      background-size: 60% 100%;
+      background-repeat: no-repeat;
+      animation: shimmer 1.5s ease-in-out infinite;
+    }
+
+    .status-banner.error {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+    }
+
+    .status-banner.error::after {
+      animation: none;
+      background: var(--danger);
+      opacity: 0.65;
+    }
+
+    .status-banner.ready {
+      background: var(--success-soft);
+      border-color: var(--success-border);
+    }
+
+    .status-banner.ready::after {
+      animation: none;
+      background: var(--success);
+      opacity: 0.7;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: -60% 0; }
+      100% { background-position: 160% 0; }
+    }
+
+    .spinner {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 2px solid rgba(45, 212, 191, 0.22);
+      border-top-color: var(--accent);
+      animation: spin 0.75s linear infinite;
+      flex: 0 0 auto;
+    }
+
+    .status-banner.error .spinner,
+    .status-banner.ready .spinner {
+      animation: none;
+      border: 0;
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .status-banner.error .spinner {
+      background: rgba(239, 68, 68, 0.2);
+      color: #fca5a5;
+    }
+    .status-banner.error .spinner::before { content: '!'; }
+
+    .status-banner.ready .spinner {
+      background: rgba(34, 197, 94, 0.2);
+      color: #86efac;
+    }
+    .status-banner.ready .spinner::before { content: '✓'; }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .status-text {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .status-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      margin: 0;
+      color: var(--text);
+    }
+
+    .status-banner.error .status-title { color: #fecaca; }
+    .status-banner.ready .status-title { color: #bbf7d0; }
+
+    .status-detail {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 3px 0 0;
+      overflow-wrap: anywhere;
+      line-height: 1.45;
+    }
+
+    .status-banner.error .status-detail { color: #fca5a5; }
+    .status-banner.ready .status-detail { color: #86efac; }
+
+    .steps {
+      list-style: none;
+      padding: 0;
+      margin: 0 0 18px;
+      display: grid;
+      gap: 4px;
+    }
+
+    .step {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 13px;
+      color: var(--muted-soft);
+      padding: 7px 10px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+    }
+
+    .step code {
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.05);
+      color: inherit;
+    }
+
+    .step-dot {
+      width: 19px;
+      height: 19px;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.14);
+      display: grid;
+      place-items: center;
+      font-size: 10.5px;
+      font-weight: 700;
+      flex: 0 0 auto;
+      transition: all 0.16s ease;
+    }
+
+    .step.active {
+      color: var(--text);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      font-weight: 500;
+    }
+
+    .step.active .step-dot {
+      border-color: var(--accent);
+      background: rgba(45, 212, 191, 0.20);
+      color: #ccfbf1;
+      box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.12);
+    }
+
+    .step.done {
+      color: var(--text-secondary);
+    }
+
+    .step.done .step-dot {
+      border-color: var(--success);
+      background: var(--success);
+      color: #052e16;
+    }
+
+    .step.error {
+      color: #fecaca;
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+    }
+
+    .step.error .step-dot {
+      border-color: var(--danger);
+      background: var(--danger);
+      color: #fff;
+    }
+
+    .meta {
+      display: grid;
+      gap: 7px;
+      padding: 11px 13px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      margin-bottom: 16px;
+    }
+
+    .meta-row {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .meta-label {
+      color: var(--muted-soft);
+      font-weight: 500;
+      flex: 0 0 76px;
+      font-size: 11.5px;
+    }
+
+    .meta-value {
+      color: var(--text-secondary);
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 11.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    details {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      margin-bottom: 20px;
+      background: var(--console-bg);
+    }
+
+    summary {
+      cursor: pointer;
+      padding: 9px 13px;
+      background: var(--elevated);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    summary:hover {
+      background: var(--hover);
+      color: var(--text);
+    }
+
+    summary::-webkit-details-marker { display: none; }
+    summary::after {
+      content: '展开';
+      color: var(--muted-soft);
+      font-size: 11.5px;
+    }
+    details[open] summary {
+      border-bottom: 1px solid var(--border);
+    }
+    details[open] summary::after { content: '收起'; }
+
+    .log-box {
+      background: var(--console-bg);
+      color: var(--console-text);
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.55;
+      padding: 12px 13px;
+      margin: 0;
+      max-height: 200px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .log-line-stderr { color: #fca5a5; }
+    .log-line-system { color: #93c5fd; }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      padding-top: 2px;
+    }
+
+    button {
+      border: 1px solid transparent;
+      border-radius: 9px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #0e1413;
+      font-weight: 600;
+      box-shadow: 0 2px 10px rgba(45, 212, 191, 0.24);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: var(--border);
+      color: var(--text-secondary);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--hover);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <circle cx="11.5" cy="11.5" r="6" stroke="url(#q-grad)" stroke-width="2.2"/>
+          <path d="M14.2 14.2l4.2 4.2" stroke="url(#q-grad)" stroke-width="2.2" stroke-linecap="round"/>
+          <circle cx="19" cy="5.5" r="1.5" fill="#2dd4bf"/>
+          <defs>
+            <linearGradient id="q-grad" x1="5.5" y1="5.5" x2="18.4" y2="18.4" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#f7f4ee"/>
+              <stop offset="1" stop-color="#c9e6e2"/>
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
+      <div>
+        <p class="eyebrow">Q Desktop</p>
+        <h1>正在启动 Q</h1>
+      </div>
+    </div>
+
+    <div id="status-banner" class="status-banner">
+      <div class="spinner" aria-hidden="true"></div>
+      <div class="status-text">
+        <p id="status-title" class="status-title">准备启动后端进程…</p>
+        <p id="status-detail" class="status-detail">将使用系统 Node.js 在空闲本地端口启动服务。</p>
+      </div>
+    </div>
+
+    <ul class="steps" id="steps">
+      <li class="step active" data-step="port">
+        <span class="step-dot">1</span>
+        <span>分配空闲本地端口并检测 Node 运行时</span>
+      </li>
+      <li class="step" data-step="spawn">
+        <span class="step-dot">2</span>
+        <span>启动 Agent 后端服务 (<code>src/server.js</code>)</span>
+      </li>
+      <li class="step" data-step="health">
+        <span class="step-dot">3</span>
+        <span>等待健康检查 <code>/api/health</code> 就绪</span>
+      </li>
+      <li class="step" data-step="load">
+        <span class="step-dot">4</span>
+        <span>加载工作台界面</span>
+      </li>
+    </ul>
+
+    <section class="meta" aria-label="Runtime Info">
+      <div class="meta-row">
+        <span class="meta-label">Workspace</span>
+        <span id="meta-workspace" class="meta-value">-</span>
+      </div>
+      <div class="meta-row">
+        <span class="meta-label">Runtime</span>
+        <span id="meta-runtime" class="meta-value">-</span>
+      </div>
+      <div class="meta-row">
+        <span class="meta-label">Endpoint</span>
+        <span id="meta-endpoint" class="meta-value">待分配</span>
+      </div>
+    </section>
+
+    <details id="log-details">
+      <summary><span>启动日志 (<span id="log-count">0</span>)</span></summary>
+      <pre id="log-box" class="log-box">等待后端输出…</pre>
+    </details>
+
+    <div class="actions">
+      <button id="btn-workspace" class="btn-secondary" type="button">切换工作区</button>
+      <button id="btn-sessions" class="btn-secondary" type="button">打开会话目录</button>
+      <button id="btn-retry" class="btn-primary" type="button">重试启动</button>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const api = window.desktopAPI;
+      const statusBanner = document.getElementById('status-banner');
+      const statusTitle = document.getElementById('status-title');
+      const statusDetail = document.getElementById('status-detail');
+      const metaWorkspace = document.getElementById('meta-workspace');
+      const metaRuntime = document.getElementById('meta-runtime');
+      const metaEndpoint = document.getElementById('meta-endpoint');
+      const logDetails = document.getElementById('log-details');
+      const logBox = document.getElementById('log-box');
+      const logCount = document.getElementById('log-count');
+      const btnRetry = document.getElementById('btn-retry');
+      const btnSessions = document.getElementById('btn-sessions');
+      const btnWorkspace = document.getElementById('btn-workspace');
+
+      const stepOrder = ['port', 'spawn', 'health', 'load'];
+      let logsRendered = 0;
+
+      function setSteps(activeStep, failed = false) {
+        const activeIndex = stepOrder.indexOf(activeStep);
+        for (const el of document.querySelectorAll('.step')) {
+          const step = el.dataset.step;
+          const idx = stepOrder.indexOf(step);
+          const dot = el.querySelector('.step-dot');
+          el.classList.remove('active', 'done', 'error');
+          if (failed && idx === activeIndex) {
+            el.classList.add('error');
+            dot.textContent = '!';
+          } else if (idx < activeIndex) {
+            el.classList.add('done');
+            dot.textContent = '✓';
+          } else if (idx === activeIndex) {
+            el.classList.add('active');
+            dot.textContent = String(idx + 1);
+          } else {
+            dot.textContent = String(idx + 1);
+          }
+        }
+      }
+
+      function applyStatus(status) {
+        if (!status) return;
+        statusBanner.classList.remove('error', 'ready');
+        if (status.phase === 'error') {
+          statusBanner.classList.add('error');
+          logDetails.open = true;
+          btnRetry.disabled = false;
+        } else if (status.phase === 'ready') {
+          statusBanner.classList.add('ready');
+          btnRetry.disabled = true;
+        } else {
+          btnRetry.disabled = false;
+        }
+
+        if (status.title) statusTitle.textContent = status.title;
+        if (status.detail !== undefined) statusDetail.textContent = status.detail;
+        if (status.step) setSteps(status.step, status.phase === 'error');
+        if (status.workspaceRoot) metaWorkspace.textContent = status.workspaceRoot;
+        if (status.nodeBinary) metaRuntime.textContent = status.nodeBinary;
+        if (status.serverUrl) metaEndpoint.textContent = status.serverUrl;
+      }
+
+      function appendLog(entry) {
+        if (!entry) return;
+        if (logsRendered === 0) logBox.textContent = '';
+        logsRendered += 1;
+        logCount.textContent = String(logsRendered);
+
+        const line = document.createElement('div');
+        if (entry.stream === 'stderr') line.className = 'log-line-stderr';
+        else if (entry.stream === 'system') line.className = 'log-line-system';
+        const tag = entry.stream ? `[${entry.stream}] ` : '';
+        line.textContent = `${tag}${entry.text}`;
+        logBox.appendChild(line);
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+
+      function resetLogs() {
+        logsRendered = 0;
+        logCount.textContent = '0';
+        logBox.textContent = '等待后端输出…';
+      }
+
+      async function hydrate() {
+        if (!api) return;
+        try {
+          const info = await api.getInfo();
+          if (info.workspaceRoot) metaWorkspace.textContent = info.workspaceRoot;
+          if (info.nodeBinary) metaRuntime.textContent = info.nodeBinary;
+          if (info.serverUrl) metaEndpoint.textContent = info.serverUrl;
+          if (info.lastStatus) applyStatus(info.lastStatus);
+        } catch (err) {
+          applyStatus({
+            phase: 'error',
+            step: 'port',
+            title: '读取桌面端状态失败',
+            detail: String(err?.message || err)
+          });
+        }
+
+        try {
+          const logs = await api.getLogs();
+          if (Array.isArray(logs) && logs.length > 0) {
+            resetLogs();
+            for (const entry of logs) appendLog(entry);
+          }
+        } catch {
+          // Ignore initial log fetch failure.
+        }
+      }
+
+      btnRetry.addEventListener('click', async () => {
+        if (!api) return;
+        btnRetry.disabled = true;
+        resetLogs();
+        logDetails.open = false;
+        applyStatus({
+          phase: 'starting',
+          step: 'port',
+          title: '正在重新启动后端服务…',
+          detail: '正在清理旧进程并重新分配端口。'
+        });
+        try {
+          await api.restartServer();
+        } catch (err) {
+          applyStatus({
+            phase: 'error',
+            step: 'spawn',
+            title: '重启失败',
+            detail: String(err?.message || err)
+          });
+        } finally {
+          btnRetry.disabled = false;
+        }
+      });
+
+      btnSessions.addEventListener('click', async () => {
+        if (!api) return;
+        await api.openSessionsFolder();
+      });
+
+      btnWorkspace.addEventListener('click', async () => {
+        if (!api) return;
+        await api.selectWorkspace();
+      });
+
+      if (api) {
+        api.onStatus(applyStatus);
+        api.onLog(appendLog);
+        api.onServerError((err) => {
+          applyStatus({
+            phase: 'error',
+            step: err?.step || 'health',
+            title: err?.title || '后端服务启动失败',
+            detail: err?.message || '请展开启动日志排查原因。'
+          });
+        });
+        api.onServerReady((payload) => {
+          applyStatus({
+            phase: 'ready',
+            step: 'load',
+            title: '服务已就绪，正在进入工作台…',
+            detail: payload?.serverUrl || '',
+            serverUrl: payload?.serverUrl || ''
+          });
+        });
+      }
+
+      hydrate();
+    })();
+  </script>
+</body>
+</html>

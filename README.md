@@ -1,0 +1,301 @@
+# Q
+
+**Q** 是一个基于 **Node.js ESM + JSDoc** 的轻量级编码 Agent 工作台，架构与交互灵感参考 [pi-mono](https://github.com/badlogic/pi-mono) 官方 `pi-web` 单侧栏极简工作台。采用严格 3 层架构，零构建步骤，运行依赖 `playwright-core` 与 `@laihoe/demoparser2`（桌面端另含 `electron-updater`），默认使用 Node 内置 **SQLite**（`.agent-data/q.db`）持久化会话树（也支持切换为本地 `.agent-sessions/` JSONL 文件）——零外部数据库依赖，开箱即用。
+
+> 深入架构原理与 Mermaid 时序图请阅读 [DESIGN.md](DESIGN.md)；仓库级 Agent 指令示例见 [AGENTS.md](AGENTS.md)。
+
+---
+
+## 1. 快速开始
+
+```powershell
+cd d:\code\agent-practice-swarm
+npm.cmd install
+Copy-Item .env.example .env
+notepad .env
+npm.cmd start
+```
+
+> 若 Windows PowerShell 执行策略未阻止 `npm.ps1`，也可以直接使用 `npm`。
+
+在 `.env` 中填入 `OPENAI_API_KEY`（会话自动保存为本地 `.agent-sessions/*.jsonl`），然后打开 <http://localhost:3000>。
+
+开发热重载模式：
+
+```powershell
+npm.cmd run dev
+```
+
+交互式终端 CLI 模式：
+
+```powershell
+npm.cmd run cli
+```
+
+> 网页 JavaScript 渲染（`web_fetch` 默认模式）需要本机安装 Google Chrome。如果不需要动态网页渲染，也可以将 `renderJavaScript: false` 或通过 `ENABLED_TOOL_PACKS=files,data` 关闭网页扩展包。
+
+---
+
+## 2. 本地 JSONL 树形会话持久化
+
+**Q** 使用 pi v3 只追加 JSONL 树形会话模型，所有会话、分支、压缩摘要与每条回复的遥测指标（`TTFT`、`TPS`、`cacheRate`、`usage`）都直接保存在本地 `.agent-sessions/<safeId>.jsonl`：
+
+- 无需安装或启动任何外部数据库。
+- 每条记录通过 `parentId` 串联，切换分支（`branch`）或分叉新会话（`fork`）不会丢失任何历史。
+- 上下文压缩（`compact`）严格在工具配对安全边界进行，绝不拆散 `assistant.toolCalls` 与 `toolResult`。
+- 模型供应商返回的 Prompt Cache 统计（`prompt_tokens_details.cached_tokens`、`cache_read_input_tokens`、`cache_read_tokens`）自动计算命中率 `%` 并随回复持久化。
+
+---
+
+## 3. 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `OPENAI_API_KEY` | — | OpenAI 兼容 API 密钥（必需用于真实模型调用） |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址 |
+| `OPENAI_MODEL` | `gpt-4o-mini` | 默认模型名称 |
+| `PORT` | `3000` | HTTP 服务端口 |
+| `SESSION_DIR` | `.agent-sessions` | 本地 JSONL 会话文件目录 |
+| `ENABLED_TOOL_PACKS` | `all` | 启用的扩展包：`all` 或逗号分隔（`files,web,data,cs-demo`） |
+| `MAX_TOOL_ROUNDS` | `8` | 单次请求允许的最大工具调用轮次 |
+| `MAX_CONTEXT_MESSAGES` | `40` | 触发按轮次安全裁剪的上下文消息阈值 |
+| `KEEP_RECENT_MESSAGES` | `20` | 裁剪时保留的最近消息目标数量（不拆散工具配对） |
+| `AGENT_SYSTEM_PROMPT` | 内置提示词 | 可选覆盖基础系统提示词（仍会自动附加 `AGENTS.md`） |
+| `GIT_PATH` | 自动检测 | Git 可执行文件路径（Windows 常见路径自动探测） |
+| `CHROME_PATH` | 自动检测 | Google Chrome 可执行文件路径 |
+
+---
+
+## 4. 目录结构（3 层架构）
+
+```text
+src/
+  config.js                 # .env 加载与配置对象
+  ai/                       # Layer 1: 统一模型接口与消息类型
+    types.js                #   AgentMessage 构造器、metrics 与 normalizeUsage()
+    model-client.js         #   OpenAI SSE 流式客户端 + 工具增量拼装
+  core/                     # Layer 2: 纯 Agent 核心循环
+    context.js              #   transformContext / convertToLlm / 工具配对保护
+    agent-loop.js           #   单一循环 + 事件流 + steering/followUp 双队列
+    agent.js                #   有状态 Agent 封装（订阅、中断、排队）
+  runtime/                  # Layer 3: 运行时、树形会话与扩展机制
+    session-tree.js         #   pi v3 只追加树模型（分支 / fork / 压缩 / 迁移）
+    session-store.js        #   JsonlSessionStore 与路径安全清洗
+    prompt-loader.js        #   AGENTS.md / .pi/AGENTS.md 自动发现与拼装
+    skills.js               #   SKILL.md 自动发现与 load_skill 扩展
+    extensions.js           #   ToolRegistry 与 ExtensionHost 生命周期钩子
+    workbench-api.js        #   工作台文件树 / 搜索 / Git / 终端 / 统计 API
+    runtime.js              #   AgentRuntime 总协调器
+  cs-demo/                  # CS2 Demo 双引擎高光剪辑管线（radar / hlae / HTTP 路由）
+    index.js                #   统一导出（env / list / parse / highlights / render / probe）
+    http-routes.js          #   /api/cs-demo/* 路由与 HTTP 206 Range 媒体流
+    radar-renderer.js       #   2D 战术雷达广播级渲染器（官方 PNG + libass 中文字幕）
+    hlae-renderer.js        #   真实 CS2 + HLAE 3D 录制计划与 -insecure 沙箱
+    video-pipeline.js       #   任务队列、取消、NVENC/x264 编码与 ffprobe
+  tools/                    # 模块化核心工具与扩展包（共 28 个，含 load_skill 共 29 个）
+    core.js                 #   read / write / edit / run_command
+    pack-files.js           #   文件检索、信息、追加、Git 状态/差异
+    pack-web.js             #   网页抓取/搜索、天气
+    pack-data.js            #   时间、计算器、JSON、CSV、只读 SQLite
+    pack-cs-demo.js         #   7 个 cs_demo_* 高光解析与渲染工具
+    index.js                #   AVAILABLE_PACKS 与 createTools()
+  server.js                 # HTTP/SSE 服务（createAppServer + 安全静态文件托管）
+  cli.js                    # 交互式终端 REPL 与 --print 单次模式
+public/                     # Q 单侧栏工作台 Web UI（对齐官方 pi-web 风格）
+  index.html                #   单侧栏 + 顶部工作区栏 + 右侧 6 标签检视器 + 底部终端
+  style.css                 #   CSS 清单入口（@import 6 个模块化样式文件）
+  styles/                   #   tokens / shell / panels / workbench / overlays / cs-demo
+  js/                       #   state / api / sidebar / markdown / chat / composer / inspector / cs-demo-studio / terminal / palette / main
+desktop/                    # 独立 Electron 桌面客户端（详见 desktop/README.md）
+extensions/                 # 示例扩展（safety-guard, audit-logger）
+skills/                     # 示例技能（code-review, repo-tour, cs-demo-editor）
+scripts/                    # cs-demo.js / smoke-check.js / bench.js / check-env.js
+test/                       # node --test 单元与集成测试
+```
+
+---
+
+## 5. 工具与扩展包
+
+4 个核心工具**始终启用**；4 个扩展包通过 `ENABLED_TOOL_PACKS` 按需开关（运行时自动挂载 `skills` 扩展后共 **29** 个工具：4 core + 24 pack + `load_skill`）：
+
+| 分组 | 工具名称 | 说明 |
+| --- | --- | --- |
+| **Core（始终启用，4）** | `read`, `write`, `edit`, `run_command` | 精准读取（`offset`/`limit`、50 KB 截断提示）、写入（自动建父目录、200 KB 上限）、原子唯一匹配编辑（支持 `edits[]`）、PowerShell/sh 命令执行（支持 `AbortSignal` 与流式输出） |
+| **files（6 + 2 别名）** | `list_files`, `search_files`, `append_text_file`, `get_file_info`, `git_status`, `git_diff`（含兼容别名 `read_text_file`, `write_text_file`） | 目录浏览、内容搜索、追加文本、元信息、Git 状态与差异 |
+| **web（3）** | `web_fetch`, `web_search`, `get_weather` | Playwright 无头 Chrome 渲染（可设 `renderJavaScript: false`）、DuckDuckGo 搜索、`wttr.in` 天气 |
+| **data（6）** | `get_current_time`, `calculator`, `read_json_file`, `write_json_file`, `read_csv_file`, `sqlite_query` | 时间、表达式计算、JSON/CSV 读写、`node:sqlite` 严格单语句只读查询（`SELECT`/`WITH`/`PRAGMA`） |
+| **cs-demo（7）** | `cs_demo_env`, `cs_demo_list`, `cs_demo_analyze`, `cs_demo_highlights`, `cs_demo_render_plan`, `cs_demo_render`, `cs_demo_probe` | CS2 `.dem` 环境检测、列表、解析、高光检测、安全录制计划、双引擎渲染与 `ffprobe` 校验 |
+| **Skills（自动挂载，1）** | `load_skill` | 按需加载 `skills/*/SKILL.md`（内置 `code-review`、`repo-tour`、`cs-demo-editor`） |
+
+### 扩展自定义工具与钩子
+
+- 使用 `createTools({ extensions: [(api) => { ... }] })` 通过 `ExtensionHost` 注册工具（`api.registerTool`）、监听生命周期钩子（`api.on('before_agent_start' | 'tool_call' | 'tool_result' | 'session_compact', fn)`）或注入系统提示词片段（`api.addPromptSection`）。示例见 [extensions/README.md](extensions/README.md)。
+- 仓库根目录或上级目录的 `AGENTS.md` / `.pi/AGENTS.md` 会被自动发现并注入系统提示词（按根到叶顺序叠加）。
+- `skills/*/SKILL.md` 支持按需发现与加载（见 `src/runtime/skills.js`）。
+
+---
+
+## 6. HTTP 与 SSE API
+
+| 方法与路径 | 说明 | 典型响应 |
+| --- | --- | --- |
+| `GET /api/health` | 运行状态（模型、工作区路径、存储模式、工具数、上下文文件） | `200` 状态对象 |
+| `GET /api/tools` | 当前启用的工具与扩展包 | `200 { tools, enabledPacks }` |
+| `GET /api/sessions` | 会话列表 | `200 { sessions }` |
+| `POST /api/sessions` | 新建会话 | `201 { sessionId }` |
+| `GET /api/history?sessionId=` | 当前分支历史消息（含 `usage`/`metrics`） | `200 { history, leafId }` |
+| `POST /api/reset` | 清空指定会话 | `200 { ok: true }` |
+| `POST /api/chat` | 非流式对话 | `200 { answer, toolRounds, usage, metrics, sessionId, leafId }` |
+| `POST /api/chat/stream` | SSE 流式对话（发送 pi 类型事件） | `text/event-stream` |
+| `POST /api/chat/steer` | 运行中注入 **Steering**（跳过剩余工具立即转向） | `202 { queued: "steering", counts }` / 空闲 `409` |
+| `POST /api/chat/followup` | 运行中排入 **Follow-up**（当前轮结束后自动续跑） | `202 { queued: "followUp", counts }` / 空闲 `409` |
+| `POST /api/chat/abort` | 中断当前运行 | `200 { ok }` |
+| `GET /api/sessions/:id/tree` | 获取完整会话树与 `leafId` | `200 { sessionId, header, leafId, entries }` |
+| `POST /api/sessions/:id/branch` | 切换活动叶子节点 `{ leafId }` | `200 { sessionId, history, leafId }` |
+| `POST /api/sessions/:id/fork` | 从 `{ entryId }` 分叉为新会话 | `201 { sessionId, history, leafId }` |
+| `POST /api/sessions/:id/compact` | 按工具配对安全边界压缩上下文 `{ keepRecent? }` | `200 { compacted, entry, history, leafId }` |
+| `GET /api/sessions/:id/stats` | 会话遥测统计与曲线数据 | `200` stats 对象 |
+| `GET /api/workspace/tree` | 工作区文件树（路径安全限制） | `200` tree 对象 |
+| `GET /api/workspace/file` | 读取工作区文本文件预览 | `200` file 对象 |
+| `GET /api/workspace/search` | 工作区子串搜索 | `200` matches 对象 |
+| `GET /api/workspace/git` | Git 分支与变更概览 | `200` git 对象 |
+| `GET /api/workspace/git/diff` | 单文件或全量 Git Diff | `200` diff 对象 |
+| `GET /api/workspace/skills` | 发现的 `SKILL.md` 列表 | `200` skills 对象 |
+| `GET /api/workspace/context` | 发现的 `AGENTS.md` 上下文文件 | `200` context 对象 |
+| `POST /api/terminal/exec` | 在工作区执行终端命令 | `200` exec 结果 |
+
+`POST /api/chat/stream` 使用 `data: <JSON>\n\n` 发送以下事件：`agent_start`、`turn_start`、`message_start`、`message_update`（含 `assistantMessageEvent: { type: "text_delta", delta }`）、`message_end`、`tool_execution_start` / `update` / `end`、`turn_end`、`agent_end`、`queue_update`、`done`、`error`。
+
+**Q** Web UI（对齐官方 `pi-web` 单侧栏极简布局）：
+- 单一左侧栏集成 **Sessions / Explorer / Git / Tools / Search** 顶部图标切换，支持折叠与拖拽分栏；顶部栏展示会话标题、工作区路径与 5 个图标操作按钮。
+- 底部 Composer 支持多行输入、`@file` 与 `/` 补全、流式 **Steer / Follow-up / Stop**、左下角向上弹出模型选择器、右下角上下文占用百分比进度条（`%/128k`）。
+- 每条回复下方展示 `TTFT`、`TPS`、供应商缓存命中率 `%`、Token 数、耗时与工具轮次。
+- 右侧多标签检视器集成代码预览、彩色 Git Diff、会话树分支/分叉、遥测曲线看板及上下文/技能预览；底部支持可折叠终端抽屉与 `Ctrl+K` 命令面板。
+
+---
+
+## 7. 终端 CLI 用法
+
+```powershell
+# 启动交互式 REPL
+npm.cmd run cli
+
+# 指定会话与工具包
+node src/cli.js --session my-session --packs files,data
+
+# 单次非交互执行（也支持 -p 简写；-h/--help 查看完整帮助）
+node src/cli.js --print "列出当前目录的 src/ 文件结构"
+```
+
+REPL 内置斜杠命令：
+
+| 命令 | 说明 |
+| --- | --- |
+| `/help` | 查看帮助 |
+| `/new` | 新建会话 |
+| `/sessions` | 列出历史会话 |
+| `/tree` | 打印当前会话树 |
+| `/branch <entryId>` | 切换活动分支叶子节点 |
+| `/fork <entryId>` | 从指定节点分叉新会话 |
+| `/compact` | 压缩当前分支上下文 |
+| `/tools` | 查看已启用工具 |
+| `/status` | 查看运行时状态 |
+| `/exit` | 退出 CLI |
+
+按一次 `Ctrl+C`（`SIGINT`）会中断当前运行；空闲时再按一次或输入 `/exit` 安全退出。
+
+---
+
+## 8. CS2 Demo 高光剪辑 Agent
+
+**Q** 内置端到端 **CS2 `.dem` 高光解析与视频剪辑管线**（`src/cs-demo/`），既可通过对话中的 Agent（`cs_demo_*` 工具 + `skills/cs-demo-editor/SKILL.md`）调用，也可在右侧检视器 **Demo** 标签页或独立 CLI 直接使用。
+
+### Demo 文件来源
+
+- 将 `.dem` 文件放入项目根目录的 `demos/`。
+- 同时自动发现本机 Steam 的 `game/csgo/replays/*.dem`（只读扫描，去重后按最新排序）。
+- **提示**：HLTV 等第三方站点有反爬/人机验证保护，不提供自动抓取；请从自己的 CS2/Steam、5E、完美世界或 FACEIT 下载 `.dem` 后使用。
+
+### 双渲染引擎
+
+| 引擎 | `engine` | 特点 |
+| --- | --- | --- |
+| **2D 战术雷达（默认推荐）** | `radar` | 无需启动 CS2，无头极速渲染广播级雷达回放：官方雷达 PNG、动态 `LIVE KILLFEED` 进度（`shown / roundTotal`）、大写武器名高光卡片、`libass` 中文字幕与 `h264_nvenc`/`libx264` 编码 |
+| **真实 CS2 + HLAE 3D** | `hlae` | 生成并驱动 HLAE + CS2 3D 录制计划（`mirv_cmd` XML + 隔离 `.cfg`），**强制附加 `-insecure` 与独立 `USRLOCALCSGO` 沙箱**，防止误触 VAC |
+
+### CS Demo Studio（Web UI）
+
+- 点击右侧检视器 **`Demo`** 标签页、在输入框执行 `/demo`，或通过 `Ctrl+K` 搜索「打开 CS2 Demo 高光剪辑」即可按需挂载。
+- 内置任务队列、进度轮询、取消按钮以及基于 **HTTP `206 Partial Content`** Range 流的 `<video>` 播放器，可直接在界面回看 `renders/` 成片与缩略图。
+
+### 独立 CLI 用法
+
+```powershell
+npm.cmd run cs-demo -- env
+npm.cmd run cs-demo -- list
+npm.cmd run cs-demo -- analyze demos/match.dem
+npm.cmd run cs-demo -- highlights demos/match.dem --player <player> --min-kills 3
+npm.cmd run cs-demo -- plan demos/match.dem --engine hlae --player <player>
+npm.cmd run cs-demo -- render demos/match.dem --engine radar --player <player> --out highlight.mp4
+npm.cmd run cs-demo -- probe renders/highlight.mp4
+```
+
+### `/api/cs-demo/*` 接口
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/cs-demo/env` | 检测 FFmpeg/ffprobe、NVENC/x264、CS2、HLAE、`demoparser2` 与 `cs2Running` |
+| `GET /api/cs-demo/demos` | 列出 `demos/` 与 Steam `replays/` 中可用的 `.dem` 文件 |
+| `POST /api/cs-demo/analyze` | 解析比赛头部、战绩、计分板与回合摘要（带 LRU/TTL 缓存） |
+| `POST /api/cs-demo/highlights` | 按选手/击杀数/残局类型筛选高光片段与分镜 |
+| `POST /api/cs-demo/plan` | 干运行生成分镜与 HLAE `-insecure` 安全录制计划 |
+| `POST /api/cs-demo/render` | 提交异步渲染任务（`202 { job }`） |
+| `GET /api/cs-demo/jobs` / `GET /api/cs-demo/jobs/:id` | 查询任务队列与单任务进度 |
+| `POST /api/cs-demo/jobs/:id/cancel` | 取消运行中的渲染任务 |
+| `GET /api/cs-demo/outputs` | 列出 `renders/` 成片、缩略图与分镜 JSON |
+| `GET\|HEAD /api/cs-demo/media/:file` | HTTP `206` Range 流式播放（严格限制在 `renders/` 内） |
+
+---
+
+## 9. 桌面客户端（Electron）
+
+仓库内置独立的 Electron 桌面客户端 **Q Desktop**（`desktop/`，`electron@^45.8.2`），通过系统 `node` 子进程在随机空闲端口启动后端（完整支持 Node v26 `node:sqlite`、零端口冲突、退出自动回收进程树），并在 `/api/health` 就绪前显示启动器界面。
+
+```powershell
+cd desktop
+npm.cmd install
+npm.cmd start
+```
+
+或直接双击根目录的 [start-desktop.bat](start-desktop.bat)。支持无头自检：`npm.cmd run smoke-test`。完整说明（工作区切换、IPC 安全边界、`electron-builder` 打包）见 [desktop/README.md](desktop/README.md)。
+
+### 应用内更新（Private GitHub Releases）
+
+桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入私有 GitHub Releases，默认更新源指向 <https://github.com/ty1dcz/QCode>（仅安装后的桌面版启用检查、下载与覆盖安装）。
+
+1. **构建安装包与更新清单**（仓库根目录执行；先经 `scripts/prepare-installer.mjs` 按白名单暂存，再以 `--publish never` 打包）：
+   ```powershell
+   npm.cmd run build:installer
+   ```
+   产物输出至 `desktop/dist/`，包含以下 3 个文件：
+   - `Q-Setup-x.y.z-x64.exe`
+   - `Q-Setup-x.y.z-x64.exe.blockmap`
+   - `latest.yml`
+2. **发布 GitHub Release**：在仓库新建与 `desktop/package.json` 版本号对应的标签（如 `v1.0.0`），将上述 **3 个文件全部作为 Release 附件上传**并发布为正式（非草稿）Release。
+3. **客户端配置**：打开 **设置 → 软件更新**，填入具备 `Contents: Read` 权限的 Fine-grained 只读 GitHub PAT（或改用提供 `latest.yml` 的 Generic HTTPS 更新源；也可通过 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量提供）。
+4. **凭据安全**：保存的 Token 经 **Windows DPAPI**（Electron `safeStorage`）加密写入本地 `.agent-data/updater-token.dpapi`，绝不会写入仓库或打入安装包。
+
+---
+
+## 10. 测试与验证
+
+测试套件基于 Node 内置 `node:test` 与确定性 Mock 模型，**无需 API Key，也无任何外部数据库依赖**：
+
+```powershell
+# 运行全部单元测试与集成测试
+npm.cmd test
+
+# 运行端到端自检（临时端口 + 临时 JSONL 目录 + 路径穿越安全检查）
+npm.cmd run smoke
+```
