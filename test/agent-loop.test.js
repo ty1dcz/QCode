@@ -88,6 +88,12 @@ describe('agentLoop', () => {
     assert.equal(result.usage.promptTokens, 30);
     assert.equal(result.usage.completionTokens, 11);
     assert.equal(result.usage.totalTokens, 41);
+    assert.equal(result.metrics.promptTokens, 30);
+    assert.equal(result.metrics.completionTokens, 11);
+    assert.equal(result.metrics.totalTokens, 41);
+    assert.equal(result.metrics.lastPromptTokens, 20);
+    assert.equal(result.metrics.contextTokens, 26);
+    assert.equal(result.limitReached, false);
   });
 
   test('captures multi-round tool calls and feeds tool errors (isError: true) back to model', async () => {
@@ -142,13 +148,28 @@ describe('agentLoop', () => {
     );
     assert.equal(result.toolRounds, 2);
     assert.equal(result.lastAssistantMessage.content, 'Recovered from both errors.');
+    assert.equal(result.metrics.lastPromptTokens, null);
+    assert.equal(result.metrics.contextTokens, null);
   });
 
-  test('maxToolRounds guard stops cleanly and emits turn_end + agent_end', async () => {
+  test('maxToolRounds guard wraps up gracefully with tools: [] and tracks single-round context tokens', async () => {
     const model = createMockModel([
-      { toolCalls: [{ id: 'r1', name: 'noop', arguments: {} }] },
-      { toolCalls: [{ id: 'r2', name: 'noop', arguments: {} }] },
-      { toolCalls: [{ id: 'r3', name: 'noop', arguments: {} }] }
+      {
+        toolCalls: [{ id: 'r1', name: 'noop', arguments: {} }],
+        usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+      },
+      {
+        toolCalls: [{ id: 'r2', name: 'noop', arguments: {} }],
+        usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 }
+      },
+      {
+        toolCalls: [{ id: 'r3', name: 'noop', arguments: {} }],
+        usage: { prompt_tokens: 300, completion_tokens: 30, total_tokens: 330 }
+      },
+      {
+        content: 'Summary of findings. Next step: update Service.java. Reply "继续" to continue.',
+        usage: { prompt_tokens: 350, completion_tokens: 40, total_tokens: 390 }
+      }
     ]);
 
     let toolRuns = 0;
@@ -165,18 +186,91 @@ describe('agentLoop', () => {
     ];
 
     const events = [];
-    await assert.rejects(
-      () => agentLoop(
-        [createUserMessage('loop')],
-        { messages: [], tools },
-        { model, maxToolRounds: 2 },
-        undefined,
-        (evt) => events.push(evt)
-      ),
-      /tool-call limit/i
+    const result = await agentLoop(
+      [createUserMessage('loop')],
+      { messages: [], tools },
+      { model, maxToolRounds: 2 },
+      undefined,
+      (evt) => events.push(evt)
     );
 
     assert.equal(toolRuns, 2);
+    assert.equal(result.toolRounds, 2);
+    assert.equal(result.aborted, false);
+    assert.equal(result.limitReached, true);
+    assert.equal(result.metrics.limitReached, true);
+    assert.equal(result.metrics.durationMs >= 0, true);
+    assert.equal(model.getCallCount(), 4);
+    assert.deepEqual(model.calls[3].tools, []);
+    assert.equal(model.calls[3].messages.at(-1).role, 'user');
+    assert.match(model.calls[3].messages.at(-1).content, /Do NOT call any tools/);
+
+    // Internal wrap-up instruction must not be persisted into messages / newMessages.
+    assert.equal(result.messages.some((m) => typeof m.content === 'string' && m.content.includes('Do NOT call any tools')), false);
+    assert.equal(result.newMessages.some((m) => typeof m.content === 'string' && m.content.includes('Do NOT call any tools')), false);
+
+    assert.equal(
+      result.lastAssistantMessage.content,
+      'Summary of findings. Next step: update Service.java. Reply "继续" to continue.'
+    );
+    assert.deepEqual(result.lastAssistantMessage.toolCalls, []);
+
+    // Cumulative usage stays intact while contextTokens / lastPromptTokens reflect only the latest round.
+    assert.equal(result.usage.promptTokens, 950);
+    assert.equal(result.usage.completionTokens, 100);
+    assert.equal(result.usage.totalTokens, 1050);
+    assert.equal(result.metrics.promptTokens, 950);
+    assert.equal(result.metrics.lastPromptTokens, 350);
+    assert.equal(result.metrics.contextTokens, 390);
+
+    assert.equal(events.at(-1).type, 'agent_end');
+    assert.equal(events.at(-1).metrics.limitReached, true);
+    assert.equal(events.at(-2).type, 'turn_end');
+  });
+
+  test('maxToolRounds wrap-up falls back gracefully when synthesis call throws', async () => {
+    const model = createMockModel([
+      {
+        toolCalls: [{ id: 'r1', name: 'noop', arguments: {} }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 }
+      },
+      {
+        toolCalls: [{ id: 'r2', name: 'noop', arguments: {} }]
+      },
+      {
+        error: new Error('synthesis boom')
+      }
+    ]);
+
+    const tools = [
+      {
+        name: 'noop',
+        description: 'noop',
+        parameters: { type: 'object', properties: {} },
+        async execute() {
+          return 'ok';
+        }
+      }
+    ];
+
+    const events = [];
+    const result = await agentLoop(
+      [createUserMessage('loop')],
+      { messages: [], tools },
+      { model, maxToolRounds: 1 },
+      undefined,
+      (evt) => events.push(evt)
+    );
+
+    assert.equal(result.toolRounds, 1);
+    assert.equal(result.aborted, false);
+    assert.equal(result.limitReached, true);
+    assert.equal(result.metrics.limitReached, true);
+    assert.deepEqual(result.lastAssistantMessage.toolCalls, []);
+    assert.match(result.lastAssistantMessage.content, /1/);
+    assert.match(result.lastAssistantMessage.content, /继续/);
+    assert.equal(result.metrics.lastPromptTokens, 120);
+    assert.equal(result.metrics.contextTokens, 150);
     assert.equal(events.at(-1).type, 'agent_end');
     assert.equal(events.at(-2).type, 'turn_end');
   });

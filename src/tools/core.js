@@ -3,11 +3,14 @@ import { dirname, isAbsolute, relative as relativePath, resolve } from 'node:pat
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
-export const CORE_MAX_READ_BYTES = 50 * 1024;
-export const CORE_DEFAULT_READ_LINES = 2000;
+export const CORE_MAX_READ_BYTES = 24 * 1024;
+export const CORE_DEFAULT_READ_LINES = 400;
+export const CORE_MAX_READ_LINES = 2000;
 export const CORE_MAX_WRITE_BYTES = 200 * 1024;
 export const CORE_DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
-export const CORE_MAX_COMMAND_OUTPUT_BYTES = 200 * 1024;
+export const CORE_MAX_COMMAND_OUTPUT_BYTES = 24 * 1024;
+const CORE_COMMAND_HEAD_BYTES = 8 * 1024;
+const CORE_COMMAND_TAIL_BYTES = 16 * 1024;
 
 /**
  * Create shared workspace path helpers.
@@ -90,32 +93,148 @@ function sliceUtf8Bytes(text, maxBytes) {
 }
 
 /**
- * Append chunk to an output buffer while respecting a byte cap.
- * @param {{ text: string, bytes: number, truncated: boolean }} state
- * @param {Buffer | string} chunk
- * @param {number} maxBytes
+ * Trim any incomplete multi-byte UTF-8 sequence at the end of `buf`.
+ * @param {Buffer} buf
+ * @returns {Buffer}
+ */
+function trimIncompleteUtf8End(buf) {
+  if (!buf.length) return buf;
+  let i = buf.length - 1;
+  while (i >= 0 && (buf[i] & 0b1100_0000) === 0b1000_0000) {
+    i -= 1;
+  }
+  if (i < 0) return Buffer.alloc(0);
+  const lead = buf[i];
+  let expectedLen = 1;
+  if ((lead & 0b1000_0000) === 0) expectedLen = 1;
+  else if ((lead & 0b1110_0000) === 0b1100_0000) expectedLen = 2;
+  else if ((lead & 0b1111_0000) === 0b1110_0000) expectedLen = 3;
+  else if ((lead & 0b1111_1000) === 0b1111_0000) expectedLen = 4;
+  else return buf.subarray(0, i);
+  return buf.length - i < expectedLen ? buf.subarray(0, i) : buf;
+}
+
+/**
+ * Trim any leading UTF-8 continuation bytes at the start of `buf`.
+ * @param {Buffer} buf
+ * @returns {Buffer}
+ */
+function trimIncompleteUtf8Start(buf) {
+  let start = 0;
+  while (start < buf.length && (buf[start] & 0b1100_0000) === 0b1000_0000) {
+    start += 1;
+  }
+  return buf.subarray(start);
+}
+
+/**
+ * Decode bounded head/tail buffers into valid UTF-8, inserting an omission marker if bytes were dropped.
+ * @param {Buffer} headBuf
+ * @param {Buffer} tailBuf
+ * @param {number} totalBytes
+ * @returns {{ text: string, truncated: boolean, omittedBytes: number }}
+ */
+function formatHeadTailUtf8(headBuf, tailBuf, totalBytes) {
+  if (totalBytes <= headBuf.length + tailBuf.length) {
+    return {
+      text: Buffer.concat([headBuf, tailBuf]).toString('utf8'),
+      truncated: false,
+      omittedBytes: 0
+    };
+  }
+  const cleanHead = trimIncompleteUtf8End(headBuf);
+  const cleanTail = trimIncompleteUtf8Start(tailBuf);
+  const omittedBytes = Math.max(0, totalBytes - cleanHead.length - cleanTail.length);
+  return {
+    text: `${cleanHead.toString('utf8')}\n... [omitted ${omittedBytes} bytes] ...\n${cleanTail.toString('utf8')}`,
+    truncated: true,
+    omittedBytes
+  };
+}
+
+/**
+ * Keep the first `headBytes` and last `tailBytes` of UTF-8 text without splitting multi-byte characters.
+ * @param {string} text
+ * @param {number} [headBytes]
+ * @param {number} [tailBytes]
  * @returns {string}
  */
-function appendBounded(state, chunk, maxBytes, decoder) {
-  const text = Buffer.isBuffer(chunk)
-    ? (decoder ? decoder.write(chunk) : chunk.toString('utf8'))
-    : String(chunk);
-  if (state.bytes >= maxBytes) {
-    state.truncated = true;
-    return '';
+function sliceUtf8HeadTail(text, headBytes = CORE_COMMAND_HEAD_BYTES, tailBytes = CORE_COMMAND_TAIL_BYTES) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= headBytes + tailBytes) return text;
+  const cleanHead = trimIncompleteUtf8End(buf.subarray(0, headBytes));
+  const cleanTail = trimIncompleteUtf8Start(buf.subarray(buf.length - tailBytes));
+  const omittedBytes = Math.max(0, buf.length - cleanHead.length - cleanTail.length);
+  return `${cleanHead.toString('utf8')}\n... [omitted ${omittedBytes} bytes] ...\n${cleanTail.toString('utf8')}`;
+}
+
+/**
+ * Create a streaming buffer that retains only the first `headBytes` and last `tailBytes`.
+ * @param {number} [headBytes]
+ * @param {number} [tailBytes]
+ */
+function createHeadTailState(headBytes = CORE_COMMAND_HEAD_BYTES, tailBytes = CORE_COMMAND_TAIL_BYTES) {
+  return {
+    headBytes,
+    tailBytes,
+    headChunks: [],
+    headLen: 0,
+    tailChunks: [],
+    tailLen: 0,
+    totalBytes: 0,
+    truncated: false
+  };
+}
+
+/**
+ * Append a chunk to a head+tail streaming state without unbounded memory growth.
+ * @param {ReturnType<typeof createHeadTailState>} state
+ * @param {Buffer | string} chunk
+ */
+function appendHeadTail(state, chunk) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+  if (!buf.length) return;
+  state.totalBytes += buf.length;
+  let offset = 0;
+
+  if (state.headLen < state.headBytes) {
+    const take = Math.min(state.headBytes - state.headLen, buf.length);
+    state.headChunks.push(Buffer.from(buf.subarray(0, take)));
+    state.headLen += take;
+    offset = take;
   }
-  const chunkBytes = Buffer.byteLength(text, 'utf8');
-  if (state.bytes + chunkBytes <= maxBytes) {
-    state.text += text;
-    state.bytes += chunkBytes;
-    return text;
+
+  if (offset < buf.length && state.tailBytes > 0) {
+    const rest = buf.subarray(offset);
+    state.tailChunks.push(Buffer.from(rest));
+    state.tailLen += rest.length;
+    if (state.tailLen > state.tailBytes) {
+      state.truncated = true;
+      let excess = state.tailLen - state.tailBytes;
+      while (excess > 0 && state.tailChunks.length > 0) {
+        const first = state.tailChunks[0];
+        if (first.length <= excess) {
+          state.tailChunks.shift();
+          state.tailLen -= first.length;
+          excess -= first.length;
+        } else {
+          state.tailChunks[0] = Buffer.from(first.subarray(excess));
+          state.tailLen -= excess;
+          excess = 0;
+        }
+      }
+    }
   }
-  const remaining = maxBytes - state.bytes;
-  const sliced = sliceUtf8Bytes(text, remaining);
-  state.text += sliced;
-  state.bytes += Buffer.byteLength(sliced, 'utf8');
-  state.truncated = true;
-  return sliced;
+}
+
+/**
+ * Materialize the UTF-8 string captured in a head+tail state.
+ * @param {ReturnType<typeof createHeadTailState>} state
+ */
+function finalizeHeadTail(state) {
+  const headBuf = state.headChunks.length === 1 ? state.headChunks[0] : Buffer.concat(state.headChunks, state.headLen);
+  const tailBuf = state.tailChunks.length === 1 ? state.tailChunks[0] : Buffer.concat(state.tailChunks, state.tailLen);
+  return formatHeadTailUtf8(headBuf, tailBuf, state.totalBytes);
 }
 
 /**
@@ -162,14 +281,14 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
   const readTool = {
     name: 'read',
     label: 'Read File',
-    description: 'Read a UTF-8 text file with 1-indexed line offset and line limit (capped at 50 KB per call).',
-    promptSnippet: 'read: Read a UTF-8 file using optional 1-indexed offset and limit (50 KB cap with continuation hint).',
+    description: 'Read a UTF-8 text file with 1-indexed line offset and line limit (default 400 lines, capped at 24 KB per call).',
+    promptSnippet: 'read: Read a UTF-8 file using optional 1-indexed offset and limit (default 400 lines, 24 KB cap with continuation hint).',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'File path (relative to workspace or absolute).' },
         offset: { type: 'number', description: '1-indexed line number to start reading from (default: 1).' },
-        limit: { type: 'number', description: 'Maximum number of lines to read (default: 2000).' }
+        limit: { type: 'number', description: 'Maximum number of lines to read (default: 400, max: 2000).' }
       },
       required: ['path'],
       additionalProperties: false
@@ -199,7 +318,11 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
       }
 
       const startLine = Math.max(1, Math.floor(Number(offset) || 1));
-      const effectiveLimit = Math.max(1, Math.floor(Number(limit) || CORE_DEFAULT_READ_LINES));
+      const rawLimit = Number(limit);
+      const effectiveLimit = Math.min(
+        CORE_MAX_READ_LINES,
+        Math.max(1, Math.floor(Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : CORE_DEFAULT_READ_LINES))
+      );
 
       if (startLine > totalLines) {
         return {
@@ -518,8 +641,8 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
         : ['-c', command];
 
       return new Promise((resolvePromise) => {
-        const stdoutState = { text: '', bytes: 0, truncated: false };
-        const stderrState = { text: '', bytes: 0, truncated: false };
+        const stdoutState = createHeadTailState(CORE_COMMAND_HEAD_BYTES, CORE_COMMAND_TAIL_BYTES);
+        const stderrState = createHeadTailState(CORE_COMMAND_HEAD_BYTES, CORE_COMMAND_TAIL_BYTES);
         const stdoutDecoder = new StringDecoder('utf8');
         const stderrDecoder = new StringDecoder('utf8');
         let timedOut = false;
@@ -549,24 +672,27 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
           clearTimeout(timer);
           if (signal) signal.removeEventListener('abort', onAbort);
 
-          const stdoutTail = stdoutDecoder.end();
-          const stderrTail = stderrDecoder.end();
-          if (stdoutTail) appendBounded(stdoutState, stdoutTail, CORE_MAX_COMMAND_OUTPUT_BYTES);
-          if (stderrTail) appendBounded(stderrState, stderrTail, CORE_MAX_COMMAND_OUTPUT_BYTES);
+          const stdoutRes = finalizeHeadTail(stdoutState);
+          const stderrRes = finalizeHeadTail(stderrState);
 
-          let stderr = stderrState.text;
+          let stderr = stderrRes.text;
           if (spawnError) {
             const msg = spawnError instanceof Error ? spawnError.message : String(spawnError);
             stderr = stderr ? `${stderr}\n${msg}` : msg;
           }
-          const stdout = stdoutState.text;
+          const stdout = stdoutRes.text;
           const ok = !spawnError && !timedOut && !aborted && exitCode === 0;
-          const parts = [];
-          if (stdout) parts.push(stdout.trimEnd());
-          if (stderr) parts.push(`[stderr]\n${stderr.trimEnd()}`);
-          if (stdoutState.truncated || stderrState.truncated) {
-            parts.push(`[output truncated at ${CORE_MAX_COMMAND_OUTPUT_BYTES} bytes per stream]`);
+          const bodyParts = [];
+          if (stdout) bodyParts.push(stdout.trimEnd());
+          if (stderr) bodyParts.push(`[stderr]\n${stderr.trimEnd()}`);
+          let body = bodyParts.join('\n');
+          let combinedTruncated = false;
+          if (Buffer.byteLength(body, 'utf8') > CORE_MAX_COMMAND_OUTPUT_BYTES) {
+            body = sliceUtf8HeadTail(body, CORE_COMMAND_HEAD_BYTES, CORE_COMMAND_TAIL_BYTES);
+            combinedTruncated = true;
           }
+          const parts = [];
+          if (body) parts.push(body);
           if (aborted) parts.push(`[aborted after signal]`);
           if (timedOut) parts.push(`[timed out after ${effectiveTimeout}ms]`);
           if (exitCode !== 0 && exitCode !== null) parts.push(`[exit code: ${exitCode}]`);
@@ -580,7 +706,7 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
               stderr,
               timedOut,
               aborted,
-              truncated: stdoutState.truncated || stderrState.truncated
+              truncated: stdoutRes.truncated || stderrRes.truncated || combinedTruncated
             },
             isError: !ok
           });
@@ -599,22 +725,32 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
         child.stdout.on('data', (chunk) => {
-          const added = appendBounded(stdoutState, chunk, CORE_MAX_COMMAND_OUTPUT_BYTES, stdoutDecoder);
-          if (onUpdate && added) {
-            onUpdate({
-              content: stdoutState.text,
-              details: { stream: 'stdout', chunk: added, stdout: stdoutState.text, stderr: stderrState.text }
-            });
+          const wasTruncated = stdoutState.truncated;
+          appendHeadTail(stdoutState, chunk);
+          if (onUpdate && !wasTruncated) {
+            const added = stdoutDecoder.write(chunk);
+            if (added || stdoutState.truncated) {
+              const stdoutText = finalizeHeadTail(stdoutState).text;
+              onUpdate({
+                content: stdoutText,
+                details: { stream: 'stdout', chunk: added, stdout: stdoutText, stderr: finalizeHeadTail(stderrState).text }
+              });
+            }
           }
         });
 
         child.stderr.on('data', (chunk) => {
-          const added = appendBounded(stderrState, chunk, CORE_MAX_COMMAND_OUTPUT_BYTES, stderrDecoder);
-          if (onUpdate && added) {
-            onUpdate({
-              content: stderrState.text,
-              details: { stream: 'stderr', chunk: added, stdout: stdoutState.text, stderr: stderrState.text }
-            });
+          const wasTruncated = stderrState.truncated;
+          appendHeadTail(stderrState, chunk);
+          if (onUpdate && !wasTruncated) {
+            const added = stderrDecoder.write(chunk);
+            if (added || stderrState.truncated) {
+              const stderrText = finalizeHeadTail(stderrState).text;
+              onUpdate({
+                content: stderrText,
+                details: { stream: 'stderr', chunk: added, stdout: finalizeHeadTail(stdoutState).text, stderr: stderrText }
+              });
+            }
           }
         });
 

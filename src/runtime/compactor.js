@@ -1,11 +1,12 @@
 // Layer 3 (runtime): LLM-driven structured context compaction with deterministic fallback.
-import { estimateTokens } from '../core/context.js';
+import { estimateTokens, isSubstantiveUserMessage } from '../core/context.js';
 
-const MAX_EXTRACTIVE_CHARS = 2500;
+const MAX_EXTRACTIVE_CHARS = 3200;
+const MAX_GOAL_CHARS = 600;
 const MAX_COMPACTION_INPUT_CHARS = 24000;
 const MAX_PREVIOUS_SUMMARY_INPUT_CHARS = 3500;
 const MAX_LLM_SUMMARY_CHARS = 4000;
-const DEFAULT_TIMEOUT_MS = 15000;
+const DEFAULT_TIMEOUT_MS = 45000;
 const MISSING_KEY_NOTICE_MARKERS = ['尚未配置 API Key', '未配置 OPENAI_API_KEY'];
 
 const HEADING_GOALS = '## 目标';
@@ -27,7 +28,7 @@ const COMPACTION_SYSTEM_PROMPT = [
   HEADING_DONE,
   HEADING_DECISIONS,
   HEADING_NEXT,
-  '要求：保留具体文件路径、关键符号名、命令、报错信息、已确认约束与未完成事项；删除寒暄、重复输出和无关日志；控制在简洁要点内。'
+  '要求：在 `## 目标` 下务必原文保留用户最早且最核心的实质性任务目标（最多约 600 字符），不要因后续大量工具调用或“继续/ok”等简短追问而丢失；同时保留具体文件路径、关键符号名、命令、报错信息、已确认约束与未完成事项；删除寒暄、重复输出和无关日志；控制在简洁要点内。'
 ].join('\n');
 
 const PATH_ARG_KEYS = [
@@ -357,7 +358,14 @@ function parseStructuredSummary(raw) {
       continue;
     }
     if (current) {
-      parsed[current].push(line.replace(/^[-*]\s*/, ''));
+      const isBullet = /^[-*]\s+/.test(line);
+      const cleaned = line.replace(/^[-*]\s*/, '').trim();
+      if (!cleaned || cleaned === '无') continue;
+      if (current === 'goals' && !isBullet && parsed.goals.length > 0) {
+        parsed.goals[parsed.goals.length - 1] += `\n${cleaned}`;
+      } else {
+        parsed[current].push(cleaned);
+      }
     }
   }
 
@@ -413,7 +421,60 @@ function formatSection(heading, items, maxItems, maxChars, keepEnd = true) {
 }
 
 /**
- * 确定性抽取式摘要回退实现（有界约 2500 字符，可合并 previousSummary）。
+ * 保留用户目标原文（不压缩换行），仅在超出上限时截断。
+ * @param {any} value
+ * @param {number} [maxLen]
+ * @returns {string}
+ */
+function truncateGoalVerbatim(value, maxLen = MAX_GOAL_CHARS) {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * 格式化 `## 目标` 小节，始终原文保留最早一条实质性目标（最多 MAX_GOAL_CHARS 字符），
+ * 再补充最近的其他需求要点。
+ * @param {string[]} items
+ * @param {number} maxItems
+ * @param {number} maxChars
+ * @returns {string}
+ */
+function formatGoalsSection(items, maxItems, maxChars) {
+  const unique = [];
+  const seen = new Set();
+  for (const item of items) {
+    const clean = String(item ?? '').trim();
+    if (!clean || clean === '无') continue;
+    const key = clean.replace(/\s+/g, ' ').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(clean);
+  }
+  if (unique.length === 0) {
+    return `${HEADING_GOALS}\n- 无`;
+  }
+
+  const primaryGoal = truncateGoalVerbatim(unique[0], MAX_GOAL_CHARS);
+  const tailLimit = Math.max(0, maxItems - 1);
+  const tailItems = tailLimit > 0 ? unique.slice(1).slice(-tailLimit) : [];
+  const lines = [HEADING_GOALS, `- ${primaryGoal}`];
+  let used = HEADING_GOALS.length + 3 + primaryGoal.length;
+
+  for (const item of tailItems) {
+    const bullet = `- ${singleLineTruncate(item, 220)}`;
+    if (used + 1 + bullet.length > maxChars) {
+      break;
+    }
+    lines.push(bullet);
+    used += 1 + bullet.length;
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 确定性抽取式摘要回退实现（有界约 3200 字符，可合并 previousSummary）。
  * @param {Array<Record<string, any>>} droppedMessages
  * @param {string} [previousSummary]
  * @returns {string}
@@ -431,7 +492,7 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
 
   const prior = parseStructuredSummary(prevText);
   /** @type {string[]} */
-  const goals = [...prior.goals];
+  const goals = [];
   /** @type {string[]} */
   const done = [...prior.done];
   /** @type {string[]} */
@@ -449,6 +510,10 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
   const errors = [];
   /** @type {string[]} */
   const userRequests = [];
+  /** @type {string[]} */
+  const substantiveUserRequests = [];
+  let earliestRawUser = '';
+  let earliestSubstantiveUser = '';
   /** @type {string[]} */
   const assistantHighlights = [];
 
@@ -472,8 +537,20 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
 
     if (msg.role === 'user') {
       userCount += 1;
-      const text = singleLineTruncate(contentToSafeText(msg.content), 180);
-      if (text) userRequests.push(text);
+      const rawText = contentToSafeText(msg.content).trim();
+      if (rawText) {
+        if (!earliestRawUser) {
+          earliestRawUser = truncateGoalVerbatim(rawText, MAX_GOAL_CHARS);
+        }
+        const single = singleLineTruncate(rawText, 180);
+        if (single) userRequests.push(single);
+        if (isSubstantiveUserMessage(msg)) {
+          if (!earliestSubstantiveUser) {
+            earliestSubstantiveUser = truncateGoalVerbatim(rawText, MAX_GOAL_CHARS);
+          }
+          if (single) substantiveUserRequests.push(single);
+        }
+      }
       if (Array.isArray(msg.attachments)) {
         for (const att of msg.attachments) {
           const ref = att?.path || att?.name;
@@ -528,7 +605,18 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
     }
   }
 
-  goals.push(...userRequests.slice(-5));
+  const priorSubstantiveGoal = prior.goals.find((g) => isSubstantiveUserMessage({ role: 'user', content: g }));
+  const earliestMsgGoal = earliestSubstantiveUser || earliestRawUser;
+  const orderedGoals = [];
+  if (priorSubstantiveGoal) {
+    orderedGoals.push(priorSubstantiveGoal);
+  }
+  if (earliestMsgGoal) {
+    orderedGoals.push(earliestMsgGoal);
+  }
+  orderedGoals.push(...prior.goals, ...goals);
+  const recentGoalPool = substantiveUserRequests.length > 0 ? substantiveUserRequests : userRequests;
+  orderedGoals.push(...recentGoalPool.slice(-4));
 
   const countParts = [`压缩了 ${msgs.length} 条历史消息（用户 ${userCount}，助手 ${assistantCount}，工具结果 ${toolResultCount}${toolErrorCount ? `，错误 ${toolErrorCount}` : ''}）`];
   done.unshift(countParts[0]);
@@ -553,12 +641,15 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
   }
 
   next.push(...errors.slice(-4));
-  if (errors.length === 0 && userRequests.length > 0 && next.length === 0) {
-    next.push(`继续关注最近需求: ${userRequests[userRequests.length - 1]}`);
+  const latestFocusGoal = substantiveUserRequests[substantiveUserRequests.length - 1]
+    || userRequests[userRequests.length - 1]
+    || '';
+  if (errors.length === 0 && latestFocusGoal && next.length === 0) {
+    next.push(`继续关注最近需求: ${latestFocusGoal}`);
   }
 
   const sections = [
-    formatSection(HEADING_GOALS, goals, 6, 560, true),
+    formatGoalsSection(orderedGoals, 6, 1100),
     formatSection(HEADING_DONE, done, 8, 760, false),
     formatSection(HEADING_DECISIONS, decisions, 6, 540, true),
     formatSection(HEADING_NEXT, next, 6, 540, true)
@@ -812,10 +903,19 @@ export async function summarizeWithLlm({
   };
   controller.signal.addEventListener('abort', onControllerAbort, { once: true });
 
-  const promptInput = buildCompactionPromptInput(msgs, previousSummary);
+  const safeCloseIterator = (it) => {
+    if (!it || typeof it.return !== 'function') return;
+    try {
+      Promise.resolve(it.return()).catch(() => {});
+    } catch {
+      // 忽略迭代器清理时的同步异常，避免掩盖回退结果。
+    }
+  };
+
   let collected = '';
 
   const collectStream = async () => {
+    const promptInput = buildCompactionPromptInput(msgs, previousSummary);
     const streamOpts = {
       systemPrompt: COMPACTION_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: promptInput }],
@@ -835,6 +935,9 @@ export async function summarizeWithLlm({
         const { value: event, done } = await iterator.next();
         if (done) break;
         if (!event || typeof event !== 'object') continue;
+        if (event.type === 'error') {
+          throw new Error(event.error?.message || event.message || 'Compaction LLM stream emitted an error event.');
+        }
         if (event.type === 'text_delta' && typeof event.delta === 'string') {
           collected += event.delta;
           if (collected.length >= MAX_LLM_SUMMARY_CHARS) {
@@ -854,9 +957,7 @@ export async function summarizeWithLlm({
       throw err;
     } finally {
       activeIterator = null;
-      if (typeof iterator.return === 'function') {
-        iterator.return().catch(() => {});
-      }
+      safeCloseIterator(iterator);
     }
   };
 
@@ -901,8 +1002,8 @@ export async function summarizeWithLlm({
       signal.removeEventListener('abort', onExternalAbort);
     }
     controller.signal.removeEventListener('abort', onControllerAbort);
-    if (activeIterator && typeof activeIterator.return === 'function') {
-      activeIterator.return().catch(() => {});
+    if (activeIterator) {
+      safeCloseIterator(activeIterator);
       activeIterator = null;
     }
   }

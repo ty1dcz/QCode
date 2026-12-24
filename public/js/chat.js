@@ -2344,6 +2344,7 @@ export function initChat({
       runOutputChars: 0,
       runCacheHit: false,
       currentAssistantRenderedMetrics: false,
+      lastToolRounds: 0,
       ensureFreshAssistant() {
         if (this.renderer.hasContent()) {
           this.assistantMsg.thinking.finalize();
@@ -2471,6 +2472,9 @@ export function initChat({
             s.renderer.setFallbackText(fallbackContent);
           }
           s.renderer.finish();
+          if (Number.isFinite(data.message?.metrics?.toolRounds)) {
+            s.lastToolRounds = Math.max(s.lastToolRounds, data.message.metrics.toolRounds);
+          }
           if (data.message?.metrics || data.message?.usage || s.turnOutputChars > 0) {
             const finishedAt = performance.now();
             renderMessageMetrics(s.assistantMsg.metricsEl, {
@@ -2597,9 +2601,57 @@ export function initChat({
       case 'hooks_result':
         appendHooksResultNotice(s.assistantMsg, data);
         break;
-      case 'error':
-        setError(data.message || '服务端错误');
+      case 'error': {
+        const finishedAt = performance.now();
+        const errDurationMs = Number.isFinite(data.durationMs)
+          ? data.durationMs
+          : (Number.isFinite(data.metrics?.durationMs)
+            ? data.metrics.durationMs
+            : Math.max(0, finishedAt - s.runStartAt));
+        const errToolRounds = Number.isFinite(data.toolRounds)
+          ? data.toolRounds
+          : (Number.isFinite(data.metrics?.toolRounds)
+            ? data.metrics.toolRounds
+            : s.lastToolRounds);
+        const hasExplicitMetrics = Boolean(data.metrics);
+        const shouldRenderMetrics =
+          Number.isFinite(data.durationMs) ||
+          Number.isFinite(data.toolRounds) ||
+          hasExplicitMetrics ||
+          Boolean(data.usage) ||
+          s.currentAssistantRenderedMetrics ||
+          errToolRounds > 0;
+
+        if (shouldRenderMetrics) {
+          const baseMetrics = hasExplicitMetrics
+            ? {
+                ...data.metrics,
+                ...(Number.isFinite(data.durationMs) ? { durationMs: data.durationMs } : {}),
+                ...(Number.isFinite(data.toolRounds) ? { toolRounds: data.toolRounds } : {})
+              }
+            : {
+                durationMs: errDurationMs,
+                toolRounds: errToolRounds
+              };
+          renderMessageMetrics(s.assistantMsg.metricsEl, {
+            backendMetrics: baseMetrics,
+            usage: data.usage || undefined,
+            cacheHit: Boolean(data.cacheHit || s.runCacheHit),
+            toolRounds: errToolRounds,
+            clientTiming: {
+              startedAt: s.runStartAt,
+              firstTokenAt: s.runFirstTokenAt,
+              finishedAt,
+              outputChars: (hasExplicitMetrics || data.usage) ? s.runOutputChars : 0
+            }
+          });
+          s.currentAssistantRenderedMetrics = true;
+        }
+        setError(data.message || (data.limitReached ? '已达到工具调用轮数上限' : '服务端错误'), {
+          limitReached: Boolean(data.limitReached)
+        });
         break;
+      }
 
       // 兼容旧版 SSE 事件格式
       case 'token': {
@@ -2627,13 +2679,19 @@ export function initChat({
     }
   }
 
-  function setError(errorMessage) {
+  function setError(errorMessage, { limitReached = false } = {}) {
     const text = String(errorMessage || '请求失败');
     if (!activeStream) {
       const msg = addAssistantMessage('');
       if (msg) {
         msg.content.classList.add('is-error');
         msg.content.textContent = `请求失败：${text}`;
+        if (limitReached) {
+          const hint = document.createElement('div');
+          hint.className = 'message-error-note';
+          hint.textContent = '已达到单轮工具调用上限，可回复“继续”从当前进度续跑。';
+          msg.content.after(hint);
+        }
       }
       return;
     }
@@ -2651,6 +2709,13 @@ export function initChat({
       note.className = 'message-error-note';
       note.textContent = `出错：${text}`;
       assistantMsg.content.after(note);
+    }
+    if (limitReached) {
+      const hint = document.createElement('div');
+      hint.className = 'message-error-note';
+      hint.textContent = '已达到单轮工具调用上限，可回复“继续”从当前进度续跑。';
+      const anchor = assistantMsg.content.parentElement?.querySelector('.message-error-note') || assistantMsg.content;
+      anchor.after(hint);
     }
     scrollToBottom(false);
   }

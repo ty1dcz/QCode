@@ -38,9 +38,89 @@ import { createLspManager } from './lsp-client.js';
 import { parseUnifiedDiffHunks, applySingleHunkRevert } from './hunk-patcher.js';
 import {
   createAutomationManager,
-  isRetryableModelError,
+  isRetryableModelError as baseIsRetryableModelError,
   probeOptionalRuntimeCapabilities
 } from './automation.js';
+
+const RUNTIME_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RUNTIME_RETRYABLE_STATUS_RE = /\b(?:408|429|500|502|503|504)\b/;
+const RUNTIME_RETRYABLE_MESSAGE_RE = /terminated|fetch[\s_-]*failed|econnreset|etimedout|epipe|socket[\s_-]*hang[\s_-]*up|und_err_|other[\s_-]*side[\s_-]*closed|idle[\s_-]*timeout|rate[\s_-]*limit|overloaded|timeout|timed[\s_-]*out/i;
+const RUNTIME_RETRYABLE_CODE_RE = /^(?:ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_[A-Z0-9_]*)$/i;
+
+/**
+ * Resolve a non-zero token cap for `createCompactingTransform`, falling back to
+ * 78% of the active model's context window when `compactTokenThreshold` is 0/unset.
+ * @param {number | null | undefined} contextWindowTokens
+ * @param {number | null | undefined} compactTokenThreshold
+ * @returns {number}
+ */
+function resolveCompactMaxTokens(contextWindowTokens, compactTokenThreshold) {
+  const ctxWindow = Math.max(1, Math.floor(Number(contextWindowTokens) || 128000));
+  const rawThreshold = Number(compactTokenThreshold) || 0;
+  if (rawThreshold > 0) {
+    return Math.min(Math.floor(rawThreshold), ctxWindow);
+  }
+  return Math.max(1, Math.floor(ctxWindow * 0.78));
+}
+
+/**
+ * Classify transient provider/network errors eligible for fallback retry.
+ * Extends `automation.js`'s classifier with stream drops and HTTP 408 while walking `error.cause`.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isRetryableModelError(err) {
+  if (baseIsRetryableModelError(err)) return true;
+  if (!err) return false;
+  if (typeof err === 'string') {
+    return RUNTIME_RETRYABLE_STATUS_RE.test(err) || RUNTIME_RETRYABLE_MESSAGE_RE.test(err);
+  }
+  if (typeof err !== 'object') return false;
+  const seen = new Set();
+  let cur = /** @type {Record<string, any> | null | undefined} */ (err);
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    for (const status of [cur.status, cur.statusCode, cur.httpStatus, cur.response?.status]) {
+      const num = Number(status);
+      if (Number.isInteger(num) && RUNTIME_RETRYABLE_STATUSES.has(num)) return true;
+    }
+    for (const code of [cur.code, cur.errno]) {
+      if (typeof code === 'string' && RUNTIME_RETRYABLE_CODE_RE.test(code.trim())) return true;
+    }
+    for (const text of [cur.name, cur.message, cur.error?.message]) {
+      if (typeof text === 'string' && text && (RUNTIME_RETRYABLE_STATUS_RE.test(text) || RUNTIME_RETRYABLE_MESSAGE_RE.test(text))) {
+        return true;
+      }
+    }
+    cur = cur.cause;
+  }
+  return false;
+}
+
+/**
+ * Enrich bare `terminated` / `fetch failed` error messages with `error.cause` code/message when absent.
+ * @param {any} error
+ * @returns {string}
+ */
+function formatRuntimeErrorMessage(error) {
+  const base = String(error?.message ?? error ?? 'Unknown error').trim() || 'Unknown error';
+  const lower = base.toLowerCase();
+  if (lower === 'terminated' || lower === 'fetch failed') {
+    const causeCode = typeof error?.cause?.code === 'string' ? error.cause.code.trim() : '';
+    const causeMsg = typeof error?.cause?.message === 'string' ? error.cause.message.trim() : '';
+    const details = [];
+    if (causeCode && !lower.includes(causeCode.toLowerCase())) {
+      details.push(causeCode);
+    }
+    if (causeMsg && !lower.includes(causeMsg.toLowerCase()) && causeMsg.toLowerCase() !== causeCode.toLowerCase()) {
+      details.push(causeMsg);
+    }
+    if (details.length > 0) {
+      return `${base} (${details.join(': ')})`;
+    }
+  }
+  return base;
+}
 
 const VALID_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const META_MODEL_SETTINGS_KEY = 'model_settings';
@@ -732,7 +812,7 @@ export class AgentRuntime {
     this._compactingTransform = createCompactingTransform({
       maxMessages: this.config.maxContextMessages,
       keepRecent: this.config.keepRecentMessages,
-      maxTokens: this.config.compactTokenThreshold
+      maxTokens: resolveCompactMaxTokens(this.config.contextWindowTokens, this.config.compactTokenThreshold)
     });
 
     /** @type {Map<string, SessionState>} */
@@ -929,12 +1009,21 @@ export class AgentRuntime {
       ].join('\n'),
     };
 
+    const explorationEfficiencySection = {
+      title: 'Large Repository Exploration',
+      content: [
+        '- Prefer `search_files` / `glob` over blind recursive directory dumps to locate relevant files and symbols quickly.',
+        '- Read targeted line ranges (`offset`/`limit`) instead of loading entire large files into context.',
+        '- Batch independent read-only tool calls in parallel to minimize round trips and token growth.'
+      ].join('\n'),
+    };
+
     const systemPrompt = assembleSystemPrompt({
       basePrompt: this.config.systemPrompt,
       contextFiles,
       tools,
       cwd: resolvedRoot,
-      extraSections: [outputPolicySection, ...host.getPromptSections()]
+      extraSections: [outputPolicySection, explorationEfficiencySection, ...host.getPromptSections()]
     });
 
     const chatSystemPrompt = assembleSystemPrompt({
@@ -1908,6 +1997,8 @@ export class AgentRuntime {
     state.onEvent = emit;
 
     const runStartAt = performance.now();
+    let trackedToolRounds = 0;
+    let turnHadTool = false;
     let activeCheckpoint = null;
     let checkpointEmitted = false;
     const emitCheckpointIfCreated = () => {
@@ -1975,6 +2066,16 @@ export class AgentRuntime {
         let usedModel = this.config.openAiModel;
 
         const activeModelMeta = this.usageTracker.getModelMeta(this.config.openAiModel);
+        const runCompactMaxTokens = resolveCompactMaxTokens(
+          activeModelMeta?.contextWindowTokens ?? this.config.contextWindowTokens,
+          this.config.compactTokenThreshold
+        );
+        const runCompactingTransform = createCompactingTransform({
+          maxMessages: this.config.maxContextMessages,
+          keepRecent: this.config.keepRecentMessages,
+          maxTokens: runCompactMaxTokens
+        });
+        this._compactingTransform = runCompactingTransform;
         const autoCompactCheck = shouldAutoCompact({
           messages: existingMessages,
           systemPrompt: activeSystemPrompt,
@@ -2050,7 +2151,7 @@ export class AgentRuntime {
         // Hydrate any historical or queued user attachments right before each LLM call
         // so follow-up turns about previously uploaded images continue to include image dataUrl.
         const runTransformContext = async (msgs, runSignal) => {
-          const compacted = await this._compactingTransform(msgs, runSignal);
+          const compacted = await runCompactingTransform(msgs, runSignal);
           return Promise.all(compacted.map(async (m) => {
             if (m?.role === 'user' && Array.isArray(m.attachments) && m.attachments.length > 0) {
               const hydrated = await hydrateAttachmentsForLlm(this.appRoot, m.attachments);
@@ -2175,25 +2276,41 @@ export class AgentRuntime {
 
         const enqueuePersist = (msg) => {
           if (state.abortedByReset || !shouldPersistMessage(msg)) return;
-          const persistMsg = msg.role === 'assistant'
-            ? {
-                ...msg,
-                cacheHit: typeof msg.cacheHit === 'boolean' ? msg.cacheHit : false,
-                ...(msg.metrics
-                  ? {
-                      metrics: {
-                        ...msg.metrics,
-                        cacheHit: msg.metrics.cacheHit ?? false,
-                        cacheRate: msg.metrics.cacheRate ?? computeCacheRate(
-                          msg.metrics.promptTokens ?? msg.usage?.promptTokens,
-                          msg.metrics.cachedTokens ?? msg.usage?.cachedTokens,
-                          msg.metrics.cacheReadTokens ?? msg.usage?.cacheReadTokens
-                        )
-                      }
-                    }
-                  : {})
-              }
-            : sanitizeMessageAttachments(msg);
+          let persistMsg;
+          if (msg.role === 'assistant') {
+            let nextMetrics;
+            if (msg.metrics) {
+              const msgPromptTokens = msg.metrics.promptTokens ?? msg.usage?.promptTokens ?? null;
+              const msgTotalTokens = msg.metrics.totalTokens ?? msg.usage?.totalTokens ?? null;
+              const msgLastPromptTokens = msg.metrics.lastPromptTokens ?? msg.usage?.promptTokens ?? msgPromptTokens;
+              const msgContextTokens = msg.metrics.contextTokens ?? msg.usage?.totalTokens ?? (
+                typeof msg.usage?.promptTokens === 'number' && typeof msg.usage?.completionTokens === 'number'
+                  ? msg.usage.promptTokens + msg.usage.completionTokens
+                  : (msgTotalTokens ?? msgLastPromptTokens)
+              );
+              nextMetrics = {
+                ...msg.metrics,
+                cacheHit: msg.metrics.cacheHit ?? false,
+                lastPromptTokens: msgLastPromptTokens,
+                contextTokens: msgContextTokens,
+                ...(msg.metrics.limitReached !== undefined
+                  ? { limitReached: Boolean(msg.metrics.limitReached) }
+                  : {}),
+                cacheRate: msg.metrics.cacheRate ?? computeCacheRate(
+                  msgPromptTokens,
+                  msg.metrics.cachedTokens ?? msg.usage?.cachedTokens,
+                  msg.metrics.cacheReadTokens ?? msg.usage?.cacheReadTokens
+                )
+              };
+            }
+            persistMsg = {
+              ...msg,
+              cacheHit: typeof msg.cacheHit === 'boolean' ? msg.cacheHit : false,
+              ...(nextMetrics ? { metrics: nextMetrics } : {})
+            };
+          } else {
+            persistMsg = sanitizeMessageAttachments(msg);
+          }
           const entry = state.tree.appendMessage(persistMsg);
           state.persistChain = state.persistChain
             .then(() => (
@@ -2248,6 +2365,7 @@ export class AgentRuntime {
           }
 
           if (event.type === 'turn_start') {
+            turnHadTool = false;
             flushPendingToolBatch();
             emit({ type: 'turn_start', round: event.round });
             return;
@@ -2299,6 +2417,10 @@ export class AgentRuntime {
           }
 
           if (event.type === 'tool_execution_start') {
+            if (!turnHadTool) {
+              turnHadTool = true;
+              trackedToolRounds += 1;
+            }
             emit({
               type: 'tool_execution_start',
               toolCallId: event.toolCallId,
@@ -2361,9 +2483,19 @@ export class AgentRuntime {
         const totalDurationMs = Math.max(0, Math.round(performance.now() - runStartAt));
         const baseMetrics = loopResult.metrics || loopResult.lastAssistantMessage?.metrics || null;
         const finalUsage = loopResult.usage ?? loopResult.lastAssistantMessage?.usage ?? null;
+        const lastAssistantUsage = loopResult.lastAssistantMessage?.usage ?? null;
         const promptTokens = baseMetrics?.promptTokens ?? finalUsage?.promptTokens ?? null;
+        const completionTokens = baseMetrics?.completionTokens ?? finalUsage?.completionTokens ?? null;
+        const totalTokens = baseMetrics?.totalTokens ?? finalUsage?.totalTokens ?? null;
         const cachedTokens = baseMetrics?.cachedTokens ?? finalUsage?.cachedTokens ?? null;
         const cacheReadTokens = baseMetrics?.cacheReadTokens ?? finalUsage?.cacheReadTokens ?? null;
+        const lastPromptTokens = baseMetrics?.lastPromptTokens ?? lastAssistantUsage?.promptTokens ?? promptTokens;
+        const contextTokens = baseMetrics?.contextTokens ?? lastAssistantUsage?.totalTokens ?? (
+          typeof lastAssistantUsage?.promptTokens === 'number' && typeof lastAssistantUsage?.completionTokens === 'number'
+            ? lastAssistantUsage.promptTokens + lastAssistantUsage.completionTokens
+            : (totalTokens ?? lastPromptTokens)
+        );
+        const limitReached = Boolean(loopResult.limitReached ?? baseMetrics?.limitReached ?? false);
         const metrics = {
           ttftMs: baseMetrics?.ttftMs ?? null,
           thinkingMs: baseMetrics?.thinkingMs ?? null,
@@ -2375,13 +2507,16 @@ export class AgentRuntime {
           charsPerSec: baseMetrics?.charsPerSec ?? null,
           cacheHit: false,
           promptTokens,
-          completionTokens: baseMetrics?.completionTokens ?? finalUsage?.completionTokens ?? null,
-          totalTokens: baseMetrics?.totalTokens ?? finalUsage?.totalTokens ?? null,
+          lastPromptTokens,
+          contextTokens,
+          completionTokens,
+          totalTokens,
           cachedTokens,
           cacheReadTokens,
           cacheCreationTokens: baseMetrics?.cacheCreationTokens ?? finalUsage?.cacheCreationTokens ?? null,
           cacheRate: baseMetrics?.cacheRate ?? computeCacheRate(promptTokens, cachedTokens, cacheReadTokens),
-          toolRounds: loopResult.toolRounds
+          toolRounds: loopResult.toolRounds,
+          limitReached
         };
 
         if (finalUsage && typeof finalUsage === 'object') {
@@ -2481,6 +2616,7 @@ export class AgentRuntime {
           metrics,
           cacheHit: false,
           aborted: loopResult.aborted,
+          limitReached,
           sessionId: state.sessionId,
           leafId
         };
@@ -2505,8 +2641,16 @@ export class AgentRuntime {
         }
 
         if (!error?.emitted) {
-          error.emitted = true;
-          emit({ type: 'error', message: redactSecrets(error?.message || String(error)) });
+          const durationMs = Math.max(0, Math.round(performance.now() - runStartAt));
+          if (error && typeof error === 'object') {
+            error.emitted = true;
+          }
+          emit({
+            type: 'error',
+            message: redactSecrets(formatRuntimeErrorMessage(error)),
+            durationMs,
+            toolRounds: trackedToolRounds
+          });
         }
         throw error;
       } finally {

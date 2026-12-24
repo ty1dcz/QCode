@@ -5,6 +5,22 @@ import { defaultConvertToLlm } from './context.js';
 const STEERING_SKIP_REASON = 'Skipped due to queued user steering.';
 
 /**
+ * @param {number} maxToolRounds
+ * @returns {string}
+ */
+function buildWrapUpInstruction(maxToolRounds) {
+  return `You have reached the per-turn tool-call limit (${maxToolRounds} rounds). Do NOT call any tools. Briefly summarize your concrete findings so far, key files read, changes made (if any), and the exact next step so the user can reply "继续" to keep going.`;
+}
+
+/**
+ * @param {number} maxToolRounds
+ * @returns {string}
+ */
+function buildLimitFallbackText(maxToolRounds) {
+  return `已达到本轮工具调用上限（${maxToolRounds} 轮），已完成的所有工具结果均已保留。请回复“继续”，我将基于当前进度继续处理。`;
+}
+
+/**
  * @param {any} error
  * @returns {boolean}
  */
@@ -149,8 +165,10 @@ async function drainQueue(getter) {
  *   newMessages: import('../ai/types.js').AgentMessage[],
  *   toolRounds: number,
  *   usage: import('../ai/types.js').NormalizedUsage | null,
+ *   metrics: import('../ai/types.js').AssistantMetrics,
  *   lastAssistantMessage: import('../ai/types.js').AssistantAgentMessage | null,
- *   aborted: boolean
+ *   aborted: boolean,
+ *   limitReached: boolean
  * }>}
  */
 export async function agentLoop(prompts, context, config, signal, emit = () => {}) {
@@ -191,9 +209,14 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   let round = 0;
   /** @type {import('../ai/types.js').NormalizedUsage | null} */
   let usage = null;
+  /** @type {number | null} */
+  let lastPromptTokens = null;
+  /** @type {number | null} */
+  let lastCompletionTokens = null;
   /** @type {import('../ai/types.js').AssistantAgentMessage | null} */
   let lastAssistantMessage = null;
   let aborted = Boolean(signal?.aborted);
+  let limitReached = false;
   let agentEndedEmitted = false;
   const runStartAt = performance.now();
   /** @type {number | null} */
@@ -204,6 +227,19 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   let runLastThinkingAt = null;
 
   /**
+   * 记录累计 usage 以及最近一轮返回 usage 的单轮上下文 token。
+   * @param {import('../ai/types.js').NormalizedUsage | null | undefined} nextUsage
+   */
+  const recordUsage = (nextUsage) => {
+    if (!nextUsage) return;
+    usage = mergeUsage(usage, nextUsage);
+    if (typeof nextUsage.promptTokens === 'number' || typeof nextUsage.completionTokens === 'number') {
+      lastPromptTokens = typeof nextUsage.promptTokens === 'number' ? nextUsage.promptTokens : null;
+      lastCompletionTokens = typeof nextUsage.completionTokens === 'number' ? nextUsage.completionTokens : null;
+    }
+  };
+
+  /**
    * @param {Object} opts
    * @param {number} opts.startAt
    * @param {number | null} opts.firstTokenAt
@@ -211,8 +247,11 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
    * @param {number | null} [opts.lastThinkingAt]
    * @param {number} opts.endAt
    * @param {import('../ai/types.js').NormalizedUsage | null | undefined} opts.usage
+   * @param {number | null} [opts.lastPromptTokens]
+   * @param {number | null} [opts.lastCompletionTokens]
    * @param {string} opts.content
    * @param {number} opts.toolRounds
+   * @param {boolean} [opts.limitReached]
    * @returns {import('../ai/types.js').AssistantMetrics}
    */
   const buildMetrics = ({
@@ -222,8 +261,11 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     lastThinkingAt = null,
     endAt,
     usage: u,
+    lastPromptTokens: lp = u?.promptTokens ?? null,
+    lastCompletionTokens: lc = u?.completionTokens ?? null,
     content,
-    toolRounds: rounds
+    toolRounds: rounds,
+    limitReached: hitLimit = false
   }) => {
     const durationMs = Math.max(0, Math.round(endAt - startAt));
     const ttftMs = firstTokenAt !== null ? Math.max(0, Math.round(firstTokenAt - startAt)) : null;
@@ -245,6 +287,9 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     const promptTokens = u?.promptTokens ?? null;
     const completionTokens = u?.completionTokens ?? null;
     const totalTokens = u?.totalTokens ?? null;
+    const contextTokens = (typeof lp === 'number' || typeof lc === 'number')
+      ? (lp ?? 0) + (lc ?? 0)
+      : null;
     const cachedTokens = u?.cachedTokens ?? u?.cacheReadTokens ?? null;
     const cacheReadTokens = u?.cacheReadTokens ?? u?.cachedTokens ?? null;
     const cacheCreationTokens = u?.cacheCreationTokens ?? null;
@@ -269,6 +314,8 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       promptTokens,
       completionTokens,
       totalTokens,
+      lastPromptTokens: lp,
+      contextTokens,
       cachedTokens,
       cacheReadTokens,
       cacheCreationTokens,
@@ -278,7 +325,247 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     if (thinkingMs !== null) {
       m.thinkingMs = thinkingMs;
     }
+    if (hitLimit) {
+      m.limitReached = true;
+    }
     return m;
+  };
+
+  /**
+   * 当达到 maxToolRounds 时执行一次无工具收尾总结调用；内部提示词不会写入持久化消息列表。
+   * @returns {Promise<void>}
+   */
+  const runWrapUpTurn = async () => {
+    if (signal?.aborted) {
+      aborted = true;
+      return;
+    }
+
+    round += 1;
+    safeEmit({ type: 'turn_start', round });
+
+    const wrapUpInstruction = {
+      role: 'user',
+      content: buildWrapUpInstruction(maxToolRounds),
+      timestamp: Date.now()
+    };
+    const wrapUpSource = transformContext
+      ? await transformContext([...messages, wrapUpInstruction], signal)
+      : [...messages, wrapUpInstruction];
+    const wrapUpMessages = await convertToLlm(wrapUpSource);
+
+    let wrapUpMessage = createAssistantMessage({
+      content: '',
+      toolCalls: [],
+      usage: null,
+      stopReason: 'stop'
+    });
+    const wrapUpStartAt = performance.now();
+    /** @type {number | null} */
+    let wrapUpFirstTokenAt = null;
+    /** @type {number | null} */
+    let wrapUpFirstThinkingAt = null;
+    /** @type {number | null} */
+    let wrapUpLastThinkingAt = null;
+    let wrapUpThinking = '';
+    safeEmit({ type: 'message_start', role: 'assistant', message: wrapUpMessage });
+
+    try {
+      /** @type {Record<string, any>} */
+      const wrapUpStreamOpts = {
+        messages: wrapUpMessages,
+        tools: [],
+        systemPrompt,
+        signal
+      };
+      if (reasoningEffort !== undefined) {
+        wrapUpStreamOpts.reasoningEffort = reasoningEffort;
+      }
+      for await (const event of model.stream(wrapUpStreamOpts)) {
+        if (signal?.aborted) {
+          aborted = true;
+          wrapUpMessage = createAssistantMessage({
+            content: wrapUpMessage.content,
+            toolCalls: [],
+            usage: wrapUpMessage.usage,
+            thinking: wrapUpThinking || wrapUpMessage.thinking,
+            stopReason: 'aborted'
+          });
+          break;
+        }
+
+        if (event.type === 'thinking_delta') {
+          if (event.delta) {
+            const now = performance.now();
+            if (wrapUpFirstThinkingAt === null) {
+              wrapUpFirstThinkingAt = now;
+              if (runFirstThinkingAt === null) runFirstThinkingAt = now;
+            }
+            wrapUpLastThinkingAt = now;
+            runLastThinkingAt = now;
+            wrapUpThinking += event.delta;
+            wrapUpMessage.thinking = wrapUpThinking;
+          }
+          safeEmit({
+            type: 'message_update',
+            role: 'assistant',
+            assistantMessageEvent: event,
+            message: wrapUpMessage
+          });
+        } else if (event.type === 'text_delta') {
+          if (wrapUpFirstTokenAt === null && event.delta) {
+            wrapUpFirstTokenAt = performance.now();
+            if (runFirstTokenAt === null) runFirstTokenAt = wrapUpFirstTokenAt;
+          }
+          wrapUpMessage.content += event.delta;
+          safeEmit({
+            type: 'message_update',
+            role: 'assistant',
+            assistantMessageEvent: event,
+            message: wrapUpMessage
+          });
+        } else if (event.type === 'done') {
+          const doneMsg = event.message;
+          wrapUpMessage = createAssistantMessage({
+            content: doneMsg?.content ?? wrapUpMessage.content,
+            toolCalls: [],
+            usage: doneMsg?.usage ?? wrapUpMessage.usage,
+            stopReason: doneMsg?.stopReason === 'toolUse' ? 'stop' : (doneMsg?.stopReason ?? 'stop'),
+            errorMessage: doneMsg?.errorMessage,
+            thinking: doneMsg?.thinking || wrapUpThinking || wrapUpMessage.thinking,
+            ts: doneMsg?.timestamp
+          });
+          if (wrapUpMessage.thinking) {
+            wrapUpThinking = wrapUpMessage.thinking;
+          }
+          safeEmit({
+            type: 'message_update',
+            role: 'assistant',
+            assistantMessageEvent: { ...event, message: wrapUpMessage },
+            message: wrapUpMessage
+          });
+        }
+      }
+    } catch (error) {
+      if (isAbortError(error) || signal?.aborted) {
+        aborted = true;
+        wrapUpMessage = createAssistantMessage({
+          content: wrapUpMessage.content,
+          toolCalls: [],
+          usage: wrapUpMessage.usage,
+          thinking: wrapUpThinking || wrapUpMessage.thinking,
+          stopReason: 'aborted',
+          metrics: buildMetrics({
+            startAt: wrapUpStartAt,
+            firstTokenAt: wrapUpFirstTokenAt,
+            firstThinkingAt: wrapUpFirstThinkingAt,
+            lastThinkingAt: wrapUpLastThinkingAt,
+            endAt: performance.now(),
+            usage: wrapUpMessage.usage,
+            content: wrapUpMessage.content,
+            toolRounds,
+            limitReached: true
+          })
+        });
+        if (wrapUpMessage.content || wrapUpMessage.thinking) {
+          messages.push(wrapUpMessage);
+          newMessages.push(wrapUpMessage);
+          lastAssistantMessage = wrapUpMessage;
+        }
+        safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+        safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
+        return;
+      }
+
+      const fallbackContent = wrapUpMessage.content?.trim()
+        ? wrapUpMessage.content
+        : buildLimitFallbackText(maxToolRounds);
+      wrapUpMessage = createAssistantMessage({
+        content: fallbackContent,
+        toolCalls: [],
+        usage: wrapUpMessage.usage,
+        thinking: wrapUpThinking || wrapUpMessage.thinking,
+        stopReason: 'stop',
+        metrics: buildMetrics({
+          startAt: wrapUpStartAt,
+          firstTokenAt: wrapUpFirstTokenAt,
+          firstThinkingAt: wrapUpFirstThinkingAt,
+          lastThinkingAt: wrapUpLastThinkingAt,
+          endAt: performance.now(),
+          usage: wrapUpMessage.usage,
+          content: fallbackContent,
+          toolRounds,
+          limitReached: true
+        })
+      });
+      messages.push(wrapUpMessage);
+      newMessages.push(wrapUpMessage);
+      lastAssistantMessage = wrapUpMessage;
+      recordUsage(wrapUpMessage.usage);
+      safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+      safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
+      return;
+    }
+
+    const wrapUpEndAt = performance.now();
+    if (aborted) {
+      wrapUpMessage = createAssistantMessage({
+        content: wrapUpMessage.content,
+        toolCalls: [],
+        usage: wrapUpMessage.usage,
+        thinking: wrapUpThinking || wrapUpMessage.thinking,
+        stopReason: 'aborted',
+        metrics: buildMetrics({
+          startAt: wrapUpStartAt,
+          firstTokenAt: wrapUpFirstTokenAt,
+          firstThinkingAt: wrapUpFirstThinkingAt,
+          lastThinkingAt: wrapUpLastThinkingAt,
+          endAt: wrapUpEndAt,
+          usage: wrapUpMessage.usage,
+          content: wrapUpMessage.content,
+          toolRounds,
+          limitReached: true
+        })
+      });
+      if (wrapUpMessage.content || wrapUpMessage.thinking) {
+        messages.push(wrapUpMessage);
+        newMessages.push(wrapUpMessage);
+        lastAssistantMessage = wrapUpMessage;
+      }
+      safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+      safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
+      return;
+    }
+
+    const finalContent = wrapUpMessage.content?.trim()
+      ? wrapUpMessage.content
+      : buildLimitFallbackText(maxToolRounds);
+    wrapUpMessage = createAssistantMessage({
+      content: finalContent,
+      toolCalls: [],
+      usage: wrapUpMessage.usage,
+      stopReason: wrapUpMessage.stopReason === 'toolUse' ? 'stop' : wrapUpMessage.stopReason,
+      errorMessage: wrapUpMessage.errorMessage,
+      thinking: wrapUpThinking || wrapUpMessage.thinking,
+      ts: wrapUpMessage.timestamp,
+      metrics: buildMetrics({
+        startAt: wrapUpStartAt,
+        firstTokenAt: wrapUpFirstTokenAt,
+        firstThinkingAt: wrapUpFirstThinkingAt,
+        lastThinkingAt: wrapUpLastThinkingAt,
+        endAt: wrapUpEndAt,
+        usage: wrapUpMessage.usage,
+        content: finalContent,
+        toolRounds,
+        limitReached: true
+      })
+    });
+    messages.push(wrapUpMessage);
+    newMessages.push(wrapUpMessage);
+    lastAssistantMessage = wrapUpMessage;
+    recordUsage(wrapUpMessage.usage);
+    safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+    safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
   };
 
   safeEmit({ type: 'agent_start' });
@@ -504,7 +791,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       messages.push(assistantMessage);
       newMessages.push(assistantMessage);
       lastAssistantMessage = assistantMessage;
-      usage = mergeUsage(usage, assistantMessage.usage);
+      recordUsage(assistantMessage.usage);
       safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
 
       const toolCalls = Array.isArray(assistantMessage.toolCalls) ? assistantMessage.toolCalls : [];
@@ -529,7 +816,9 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
 
       if (toolRounds >= maxToolRounds) {
         safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
-        throw new Error('The agent exceeded its tool-call limit.');
+        limitReached = true;
+        await runWrapUpTurn();
+        break;
       }
 
       toolRounds += 1;
@@ -654,12 +943,15 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       lastThinkingAt: runLastThinkingAt,
       endAt: performance.now(),
       usage,
+      lastPromptTokens,
+      lastCompletionTokens,
       content: lastAssistantMessage?.content || '',
-      toolRounds
+      toolRounds,
+      limitReached
     });
 
     agentEndedEmitted = true;
-    safeEmit({ type: 'agent_end', messages: newMessages, aborted, metrics });
+    safeEmit({ type: 'agent_end', messages: newMessages, aborted, metrics, limitReached });
 
     return {
       messages,
@@ -668,7 +960,8 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       usage,
       metrics,
       lastAssistantMessage,
-      aborted
+      aborted,
+      limitReached
     };
   } finally {
     if (!agentEndedEmitted) {

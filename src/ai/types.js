@@ -64,6 +64,9 @@
  * @property {number | null} cacheRate
  * @property {number} toolRounds
  * @property {boolean} [cacheHit]
+ * @property {number | null} [lastPromptTokens]
+ * @property {number | null} [contextTokens]
+ * @property {boolean} [limitReached]
  */
 
 /**

@@ -3994,6 +3994,7 @@ function boot() {
     const history = getState('history');
     const stats = getState('stats');
     let usedTokens = 0;
+    let isLegacyEstimate = false;
 
     if (Array.isArray(history)) {
       for (let i = history.length - 1; i >= 0; i -= 1) {
@@ -4001,22 +4002,53 @@ function boot() {
         if (!item || item.role !== 'assistant') continue;
         const m = item.metrics || {};
         const u = item.usage || {};
+        const contextTok = Number(m.contextTokens ?? u.contextTokens ?? u.context_tokens);
+        const lastPromptTok = Number(m.lastPromptTokens ?? u.lastPromptTokens ?? u.last_prompt_tokens);
         const promptTok = Number(m.promptTokens ?? u.prompt_tokens ?? u.promptTokens ?? 0);
         const completionTok = Number(m.completionTokens ?? u.completion_tokens ?? u.completionTokens ?? 0);
         const totalTok = Number(m.totalTokens ?? u.total_tokens ?? u.totalTokens ?? 0);
+        const toolRoundsRaw = Number(m.toolRounds ?? item.toolRounds ?? 0);
+        const toolRounds = Number.isFinite(toolRoundsRaw) && toolRoundsRaw > 0 ? toolRoundsRaw : 0;
+
+        if (Number.isFinite(contextTok) && contextTok > 0) {
+          usedTokens = Math.round(contextTok);
+          break;
+        }
+        if (Number.isFinite(lastPromptTok) && lastPromptTok > 0) {
+          usedTokens = Math.round(lastPromptTok);
+          break;
+        }
         if (promptTok + completionTok > 0) {
-          usedTokens = promptTok + completionTok;
+          if (toolRounds > 1) {
+            // Legacy persisted sessions only stored cumulative multi-round prompt tokens.
+            const baseTok = promptTok > 0 ? promptTok : (promptTok + completionTok);
+            usedTokens = Math.round(baseTok / (toolRounds + 1));
+            isLegacyEstimate = true;
+          } else {
+            usedTokens = promptTok + completionTok;
+          }
           break;
         }
         if (totalTok > 0) {
-          usedTokens = totalTok;
+          if (toolRounds > 1) {
+            usedTokens = Math.round(totalTok / (toolRounds + 1));
+            isLegacyEstimate = true;
+          } else {
+            usedTokens = totalTok;
+          }
           break;
         }
       }
     }
 
-    if (!usedTokens && stats && Number.isFinite(Number(stats.totalTokens)) && Number(stats.totalTokens) > 0) {
-      usedTokens = Number(stats.totalTokens);
+    if (!usedTokens && stats) {
+      const statContextTok = Number(stats.contextTokens ?? stats.lastPromptTokens);
+      if (Number.isFinite(statContextTok) && statContextTok > 0) {
+        usedTokens = Math.round(statContextTok);
+      } else if (Number.isFinite(Number(stats.totalTokens)) && Number(stats.totalTokens) > 0) {
+        usedTokens = Number(stats.totalTokens);
+        isLegacyEstimate = true;
+      }
     }
 
     const ctxWindow = getContextWindowTokens();
@@ -4027,9 +4059,13 @@ function boot() {
 
     if (contextUsageLabel) {
       contextUsageLabel.textContent = `${displayPct}%/${ctxLabel}`;
-      contextUsageLabel.title = usedTokens > 0
-        ? `当前上下文约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens`
-        : `上下文占用：0 / ${ctxWindow.toLocaleString('en-US')} tokens`;
+      if (usedTokens <= 0) {
+        contextUsageLabel.title = `上下文占用：0 / ${ctxWindow.toLocaleString('en-US')} tokens`;
+      } else if (isLegacyEstimate) {
+        contextUsageLabel.title = `上下文估算（旧会话按累计 token 折算）约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens`;
+      } else {
+        contextUsageLabel.title = `当前上下文约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens`;
+      }
     }
     if (contextProgressFill) {
       contextProgressFill.style.width = `${clampedPct.toFixed(1)}%`;

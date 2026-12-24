@@ -18,6 +18,7 @@ import {
   estimateTokens
 } from '../src/core/context.js';
 import { loadContextFiles, assembleSystemPrompt } from '../src/runtime/prompt-loader.js';
+import { buildExtractiveSummary, summarizeWithLlm } from '../src/runtime/compactor.js';
 
 /**
  * Helper to verify no toolResult message in a list lacks its owning assistant.toolCalls.
@@ -168,6 +169,153 @@ describe('sanitizeToolPairs and createCompactingTransform', () => {
     ]);
     assert.equal(small > 0, true);
     assert.equal(large > small, true);
+  });
+
+  test('createCompactingTransform preserves Turn 1 substantive user prompt when 40+ tool calls exceed maxMessages and latest message is "继续"', () => {
+    const turn1Prompt = '请在 src/auth/session.js 中修复 refresh token 并发竞态问题，保持现有 API 兼容并补充回归测试。';
+    const messages = [
+      { role: 'system', content: 'Workspace Context: D:/repo' },
+      createUserMessage(turn1Prompt)
+    ];
+
+    for (let i = 1; i <= 25; i += 1) {
+      messages.push(createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: `call_${i}`, name: 'read', arguments: { path: `src/file_${i}.js` } }]
+      }));
+      messages.push(createToolResultMessage({
+        toolCallId: `call_${i}`,
+        toolName: 'read',
+        content: `contents of file ${i}`
+      }));
+    }
+    messages.push(createUserMessage('继续'));
+
+    assert.ok(messages.length > 50);
+    const compact = createCompactingTransform({ maxMessages: 40, keepRecent: 10 });
+    const out = compact(messages);
+
+    assertNoOrphanedToolResults(out);
+    assert.equal(out[0].role, 'system');
+    assert.equal(out[1].role, 'user');
+    assert.equal(out[1].content, turn1Prompt);
+    assert.equal(out.at(-1).content, '继续');
+
+    // Re-running compaction on its own output stays idempotent.
+    const out2 = compact(out);
+    assertNoOrphanedToolResults(out2);
+    assert.equal(out2[1].content, turn1Prompt);
+
+    // Even with a compactionSummary that lacks Turn 1's goal, a "继续" tail still recovers Turn 1's prompt.
+    const withStaleSummary = [
+      messages[0],
+      createCompactionSummaryMessage({ summary: '## 目标\n- 无\n\n## 已完成与改动文件\n- old note' }),
+      ...messages.slice(1)
+    ];
+    const outWithSummary = compact(withStaleSummary);
+    assertNoOrphanedToolResults(outWithSummary);
+    assert.equal(outWithSummary[0].role, 'system');
+    assert.equal(outWithSummary[1].role, 'compactionSummary');
+    assert.equal(outWithSummary[2].role, 'user');
+    assert.equal(outWithSummary[2].content, turn1Prompt);
+    assert.equal(outWithSummary.at(-1).content, '继续');
+
+    // Gigantic Turn 1 prompts are capped safely to 2000 chars.
+    const hugePrompt = '修复核心模块：' + 'A'.repeat(4000);
+    const hugeOut = compact([messages[0], createUserMessage(hugePrompt), ...messages.slice(2)]);
+    assertNoOrphanedToolResults(hugeOut);
+    assert.equal(hugeOut[1].role, 'user');
+    assert.equal(hugeOut[1].content.length, 2000);
+    assert.ok(hugeOut[1].content.startsWith('修复核心模块：'));
+  });
+});
+
+describe('compactor summary preservation and fallback', () => {
+  test('buildExtractiveSummary keeps Turn 1 goal verbatim under ## 目标 across dozens of tool calls and continuations', () => {
+    const turn1Goal = [
+      '重构 D:/repo/src/core/context.js 与 D:/repo/src/runtime/compactor.js：',
+      '1. 确保超长会话截断时始终保留首个实质性用户任务目标；',
+      '2. 保留 assistant.toolCalls 与 toolResult 配对完整性；',
+      '3. 将摘要超时从 15s 提升至 45s，并保证 LLM 异常时平滑回退。',
+      '4. 不要修改 src/runtime/runtime.js，也不要破坏现有测试断言。'
+    ].join('\n');
+
+    const dropped = [createUserMessage(turn1Goal)];
+    for (let i = 1; i <= 30; i += 1) {
+      dropped.push(createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: `t_${i}`, name: 'read', arguments: { path: `src/mod_${i}.js` } }]
+      }));
+      dropped.push(createToolResultMessage({
+        toolCallId: `t_${i}`,
+        toolName: 'read',
+        content: `module ${i} content`
+      }));
+    }
+    for (const followUp of ['继续', 'ok', 'continue', '好', '继续吧', 'go on']) {
+      dropped.push(createUserMessage(followUp));
+    }
+
+    const summary = buildExtractiveSummary(dropped);
+    const goalSection = summary.split('## 已完成与改动文件')[0];
+    assert.match(goalSection, /^## 目标\n/);
+    assert.ok(goalSection.includes(turn1Goal), `Expected Turn 1 goal verbatim under ## 目标, got:\n${goalSection}`);
+    assert.ok(!summary.includes('继续关注最近需求: go on'));
+
+    // Multi-round compaction must continue preserving Turn 1's verbatim goal.
+    const round2Dropped = [
+      createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: 't_31', name: 'edit', arguments: { path: 'src/core/context.js' } }]
+      }),
+      createToolResultMessage({
+        toolCallId: 't_31',
+        toolName: 'edit',
+        content: 'updated'
+      }),
+      createUserMessage('继续')
+    ];
+    const round2Summary = buildExtractiveSummary(round2Dropped, summary);
+    const round2GoalSection = round2Summary.split('## 已完成与改动文件')[0];
+    assert.ok(round2GoalSection.includes(turn1Goal), `Expected Turn 1 goal to survive round 2 compaction:\n${round2GoalSection}`);
+  });
+
+  test('summarizeWithLlm falls back cleanly to buildExtractiveSummary on transient errors and stream error events', async () => {
+    const turn1Goal = 'Fix compaction timeout and preserve initial goal verbatim in summary.';
+    const dropped = [
+      createUserMessage(turn1Goal),
+      createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: 'c1', name: 'read', arguments: { path: 'src/runtime/compactor.js' } }]
+      }),
+      createToolResultMessage({ toolCallId: 'c1', toolName: 'read', content: 'code' })
+    ];
+
+    const failingModel = {
+      stream() {
+        throw new Error('ECONNRESET transient failure');
+      }
+    };
+    const res1 = await summarizeWithLlm({ model: failingModel, droppedMessages: dropped });
+    assert.equal(res1.source, 'extractive');
+    assert.match(res1.warning || '', /ECONNRESET/);
+    assert.ok(res1.summary.includes(turn1Goal));
+
+    const errorEventModel = {
+      stream() {
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'text_delta', delta: 'partial broken' };
+            yield { type: 'error', error: { message: '502 Bad Gateway' } };
+          }
+        };
+      }
+    };
+    const res2 = await summarizeWithLlm({ model: errorEventModel, droppedMessages: dropped });
+    assert.equal(res2.source, 'extractive');
+    assert.match(res2.warning || '', /502 Bad Gateway/);
+    assert.ok(res2.summary.includes(turn1Goal));
+    assert.ok(!res2.summary.includes('partial broken'));
   });
 });
 

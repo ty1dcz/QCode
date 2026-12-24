@@ -104,7 +104,7 @@ export function loadConfig(overrides = {}) {
     sessionDir: env.SESSION_DIR || '.agent-sessions',
     outputDir: String(env.OUTPUT_DIR || 'outputs').trim() || 'outputs',
     enabledToolPacks: parseEnabledToolPacks(env.ENABLED_TOOL_PACKS),
-    maxToolRounds: parseNumber(env.MAX_TOOL_ROUNDS, 25),
+    maxToolRounds: parseNumber(env.MAX_TOOL_ROUNDS, 60),
     maxContextMessages: parseNumber(env.MAX_CONTEXT_MESSAGES, 60),
     keepRecentMessages: parseNumber(env.KEEP_RECENT_MESSAGES, 24),
     contextWindowTokens: parseNumber(env.CONTEXT_WINDOW_TOKENS, 128000),

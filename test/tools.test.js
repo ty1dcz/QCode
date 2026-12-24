@@ -30,11 +30,11 @@ function makeRegistry(tools) {
 }
 
 describe('core tools', () => {
-  it('read supports offset, limit, 2000-line/50KB truncation with continuation hint, and missing file error', async () => {
+  it('read supports offset, limit, 400-line default / 2000-line max / 24KB truncation with continuation hint, and missing file error', async () => {
     await withTempDir(async (dir) => {
       const registry = makeRegistry(createCoreTools({ workspaceRoot: dir }));
 
-      // 2050-line file to verify default 2000-line truncation + continuation hint.
+      // 2050-line file to verify default 400-line truncation + explicit 2000-line cap + continuation hint.
       const manyLines = Array.from({ length: 2050 }, (_, i) => `line-${i + 1}`).join('\n');
       await writeFile(path.join(dir, 'many.txt'), manyLines, 'utf8');
 
@@ -45,11 +45,17 @@ describe('core tools', () => {
 
       const lineTrunc = await registry.execute('read', { path: 'many.txt' });
       assert.equal(lineTrunc.isError, false);
-      assert.equal(lineTrunc.details.linesShown, 2000);
+      assert.equal(lineTrunc.details.linesShown, 400);
       assert.equal(lineTrunc.details.truncated, true);
-      assert.match(lineTrunc.content, /Showing lines 1-2000 of 2050\. Use offset=2001 to continue\./);
+      assert.match(lineTrunc.content, /Showing lines 1-400 of 2050\. Use offset=401 to continue\./);
 
-      // >50 KB file with fewer than 2000 lines to verify byte-cap truncation.
+      const explicitMax = await registry.execute('read', { path: 'many.txt', limit: 2500 });
+      assert.equal(explicitMax.isError, false);
+      assert.equal(explicitMax.details.linesShown, 2000);
+      assert.equal(explicitMax.details.truncated, true);
+      assert.match(explicitMax.content, /Showing lines 1-2000 of 2050\. Use offset=2001 to continue\./);
+
+      // >24 KB file with fewer than 400 lines to verify byte-cap truncation.
       const bigLine = 'X'.repeat(1024);
       const bigContent = Array.from({ length: 65 }, () => bigLine).join('\n');
       await writeFile(path.join(dir, 'big.txt'), bigContent, 'utf8');

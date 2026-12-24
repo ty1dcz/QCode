@@ -324,6 +324,150 @@ export function defaultConvertToLlm(messages) {
   return llmMessages;
 }
 
+const MAX_PRESERVED_USER_CHARS = 2000;
+const ORIGINAL_GOAL_PREFIX = '[Original Goal]\n';
+const CONTINUATION_MESSAGE_RE = /^(?:(?:ok|okay|yes|yep|yeah|sure|alright|fine|got\s+it|好|好的|行|可以|嗯|嗯嗯|哦|收到|明白|明白了|没问题|确认)[,，.。!！?？、~～…\s]+)?(?:continue|go\s+on|keep\s+going|proceed|resume|go\s+ahead|carry\s+on|next|please\s+continue|pls\s+continue|cont|ok|okay|yes|yep|yeah|sure|alright|fine|got\s+it|继续(?:吧|啊|呢|做|执行|完成)?|请继续|接着(?:做|来)?|好|好的|行|可以|嗯|嗯嗯|哦|收到|明白|明白了|没问题|确认|开始(?:吧)?|按这个来|就这样)$/i;
+
+/**
+ * 归一化空白用于比较与摘要包含检测。
+ * @param {string} text
+ * @returns {string}
+ */
+function normalizeWhitespace(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 去除 `[Original Goal]\n` 前缀，避免重复转换时叠加。
+ * @param {string} text
+ * @returns {string}
+ */
+function stripOriginalGoalPrefix(text) {
+  return text.startsWith(ORIGINAL_GOAL_PREFIX) ? text.slice(ORIGINAL_GOAL_PREFIX.length) : text;
+}
+
+/**
+ * 判断用户消息是否包含实质性任务说明（排除空消息和“继续/ok/continue”等简短续接词）。
+ * @param {any} msg
+ * @returns {boolean}
+ */
+export function isSubstantiveUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  if (Array.isArray(msg.attachments) && msg.attachments.some(Boolean)) {
+    return true;
+  }
+  const raw = stripOriginalGoalPrefix(contentToString(msg.content)).trim();
+  if (!raw) return false;
+  const normalized = raw
+    .replace(/^[\s,.!?;:'"`~()[\]{}，。！？；：、～…（）【】「」]+/, '')
+    .replace(/[\s,.!?;:'"`~()[\]{}，。！？；：、～…（）【】「」]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  return !CONTINUATION_MESSAGE_RE.test(normalized);
+}
+
+/**
+ * 判断既有压缩摘要是否已经覆盖了指定用户任务消息。
+ * @param {string} summaryText
+ * @param {any} msg
+ * @returns {boolean}
+ */
+function summaryContainsGoal(summaryText, msg) {
+  if (!summaryText) return false;
+  const normSummary = normalizeWhitespace(summaryText);
+  const normGoal = normalizeWhitespace(stripOriginalGoalPrefix(contentToString(msg?.content)));
+  if (!normSummary || !normGoal) return false;
+  if (normGoal.length <= 160) {
+    return normSummary.includes(normGoal);
+  }
+  return normSummary.includes(normGoal.slice(0, 120));
+}
+
+/**
+ * 安全克隆并按长度预算裁剪保留的用户任务消息，避免巨型 prompt 撑爆上下文。
+ * @param {Record<string, any>} msg
+ * @param {number} maxChars
+ * @param {{ labelOriginal?: boolean }} [options]
+ * @returns {Record<string, any>}
+ */
+function formatPreservedUserMessage(msg, maxChars, { labelOriginal = false } = {}) {
+  const limit = Math.max(32, Math.floor(maxChars));
+
+  if (typeof msg.content === 'string') {
+    const prefix = labelOriginal && !msg.content.startsWith(ORIGINAL_GOAL_PREFIX)
+      ? ORIGINAL_GOAL_PREFIX
+      : '';
+    if (prefix.length + msg.content.length <= limit) {
+      return prefix ? { ...msg, content: `${prefix}${msg.content}` } : msg;
+    }
+    const bodyBudget = Math.max(1, limit - prefix.length - 1);
+    return {
+      ...msg,
+      content: `${prefix}${msg.content.slice(0, bodyBudget).trimEnd()}…`
+    };
+  }
+
+  if (Array.isArray(msg.content)) {
+    const totalTextLen = msg.content.reduce((sum, part) => {
+      if (typeof part === 'string') return sum + part.length;
+      if (part && typeof part === 'object' && typeof part.text === 'string') return sum + part.text.length;
+      return sum;
+    }, 0);
+    const firstText = msg.content.find(
+      (part) => typeof part === 'string' || (part && typeof part === 'object' && typeof part.text === 'string')
+    );
+    const firstTextValue = typeof firstText === 'string' ? firstText : (firstText?.text ?? '');
+    const needsPrefix = labelOriginal && !firstTextValue.startsWith(ORIGINAL_GOAL_PREFIX);
+    const prefixLen = needsPrefix ? ORIGINAL_GOAL_PREFIX.length : 0;
+    if (!needsPrefix && totalTextLen <= limit) {
+      return msg;
+    }
+    let remaining = Math.max(1, limit - prefixLen);
+    let prefixApplied = !needsPrefix;
+    const nextParts = [];
+    if (needsPrefix && firstText === undefined) {
+      nextParts.push({ type: 'text', text: ORIGINAL_GOAL_PREFIX.trimEnd() });
+      prefixApplied = true;
+    }
+    for (const part of msg.content) {
+      if (typeof part === 'string') {
+        const prefix = !prefixApplied ? ORIGINAL_GOAL_PREFIX : '';
+        prefixApplied = true;
+        if (remaining <= 0) continue;
+        const body = part.length <= remaining ? part : `${part.slice(0, Math.max(1, remaining - 1)).trimEnd()}…`;
+        remaining -= part.length;
+        nextParts.push(`${prefix}${body}`);
+      } else if (part && typeof part === 'object' && typeof part.text === 'string') {
+        const prefix = !prefixApplied ? ORIGINAL_GOAL_PREFIX : '';
+        prefixApplied = true;
+        if (remaining <= 0) continue;
+        const body = part.text.length <= remaining
+          ? part.text
+          : `${part.text.slice(0, Math.max(1, remaining - 1)).trimEnd()}…`;
+        remaining -= part.text.length;
+        nextParts.push({ ...part, text: `${prefix}${body}` });
+      } else {
+        nextParts.push(part);
+      }
+    }
+    return { ...msg, content: nextParts };
+  }
+
+  const raw = contentToString(msg.content);
+  const prefix = labelOriginal && !raw.startsWith(ORIGINAL_GOAL_PREFIX)
+    ? ORIGINAL_GOAL_PREFIX
+    : '';
+  if (prefix.length + raw.length <= limit) {
+    return { ...msg, content: `${prefix}${raw}` };
+  }
+  const bodyBudget = Math.max(1, limit - prefix.length - 1);
+  return {
+    ...msg,
+    content: `${prefix}${raw.slice(0, bodyBudget).trimEnd()}…`
+  };
+}
+
 /**
  * 创建一个只在干净轮次边界裁剪的上下文转换器，确保 assistant.toolCalls 与其 toolResult 永远不被拆散。
  * @param {Object} [opts]
@@ -379,28 +523,88 @@ export function createCompactingTransform({
       cutIndex -= 1;
     }
 
-    // 尽量保留已有的系统消息和最新一条压缩摘要，避免丢掉历史总结。
+    if (cutIndex === 0) {
+      return cleaned;
+    }
+
+    // 尽量保留已有的系统消息、最新一条压缩摘要以及活跃的实质性用户任务提示，避免丢掉历史总结或 Turn 1 目标。
     /** @type {Array<any>} */
     const preservedPrefix = [];
     /** @type {any} */
     let latestCompaction = null;
+    /** @type {Array<any>} */
+    const droppedSubstantiveUsers = [];
     for (let i = 0; i < cutIndex; i += 1) {
       const msg = cleaned[i];
       if (msg.role === 'system') {
         preservedPrefix.push(msg);
       } else if (msg.role === 'compactionSummary') {
         latestCompaction = msg;
+      } else if (isSubstantiveUserMessage(msg)) {
+        droppedSubstantiveUsers.push(msg);
       }
     }
     if (latestCompaction) {
       preservedPrefix.push(latestCompaction);
     }
 
-    if (cutIndex === 0) {
-      return cleaned;
+    const tail = cleaned.slice(cutIndex);
+    const tailHasUser = tail.some((msg) => msg?.role === 'user');
+    const tailHasSubstantiveUser = tail.some((msg) => isSubstantiveUserMessage(msg));
+
+    if (droppedSubstantiveUsers.length > 0) {
+      const maxPreservedChars = exceedsTokens && tokenLimit > 0
+        ? Math.min(MAX_PRESERVED_USER_CHARS, Math.max(200, keepTokenLimit * 2))
+        : MAX_PRESERVED_USER_CHARS;
+      const latestCompactionSummary = latestCompaction ? String(latestCompaction.summary ?? '') : '';
+
+      /** @type {Array<{ msg: any, labelOriginal: boolean }>} */
+      const toPreserve = [];
+
+      if (!latestCompaction) {
+        const firstUser = droppedSubstantiveUsers[0];
+        const lastUser = droppedSubstantiveUsers[droppedSubstantiveUsers.length - 1];
+        const firstKey = normalizeWhitespace(stripOriginalGoalPrefix(contentToString(firstUser.content)));
+        const lastKey = normalizeWhitespace(stripOriginalGoalPrefix(contentToString(lastUser.content)));
+
+        if (!tailHasSubstantiveUser) {
+          if (firstUser !== lastUser && firstKey && firstKey !== lastKey) {
+            toPreserve.push({ msg: firstUser, labelOriginal: true });
+          }
+          toPreserve.push({ msg: lastUser, labelOriginal: false });
+        } else if (!exceedsTokens) {
+          const tailSubstantiveKeys = new Set(
+            tail
+              .filter((msg) => isSubstantiveUserMessage(msg))
+              .map((msg) => normalizeWhitespace(stripOriginalGoalPrefix(contentToString(msg.content))))
+              .filter(Boolean)
+          );
+          if (firstKey && !tailSubstantiveKeys.has(firstKey) && firstKey.length <= maxPreservedChars) {
+            toPreserve.push({ msg: firstUser, labelOriginal: true });
+          }
+        }
+      } else if (!tailHasSubstantiveUser && tailHasUser) {
+        const uncovered = droppedSubstantiveUsers.filter(
+          (msg) => !summaryContainsGoal(latestCompactionSummary, msg)
+        );
+        if (uncovered.length > 0) {
+          const firstUser = uncovered[0];
+          const lastUser = uncovered[uncovered.length - 1];
+          const firstKey = normalizeWhitespace(stripOriginalGoalPrefix(contentToString(firstUser.content)));
+          const lastKey = normalizeWhitespace(stripOriginalGoalPrefix(contentToString(lastUser.content)));
+          if (firstUser !== lastUser && firstKey && firstKey !== lastKey) {
+            toPreserve.push({ msg: firstUser, labelOriginal: true });
+          }
+          toPreserve.push({ msg: lastUser, labelOriginal: false });
+        }
+      }
+
+      for (const { msg, labelOriginal } of toPreserve) {
+        preservedPrefix.push(formatPreservedUserMessage(msg, maxPreservedChars, { labelOriginal }));
+      }
     }
 
-    return sanitizeToolPairs([...preservedPrefix, ...cleaned.slice(cutIndex)]);
+    return sanitizeToolPairs([...preservedPrefix, ...tail]);
   };
 }
 

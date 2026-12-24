@@ -2,7 +2,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { normalizeUsage } from '../src/ai/types.js';
-import { ModelClient } from '../src/ai/model-client.js';
+import { ModelClient, isTransientModelError, formatModelNetworkError } from '../src/ai/model-client.js';
 
 /**
  * Build a ReadableStream from arbitrary Uint8Array chunks (optionally delayed).
@@ -349,5 +349,214 @@ describe('ModelClient', () => {
     assert.equal(fetchCalled, true);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].type, 'text_delta');
+  });
+
+  test('isTransientModelError and formatModelNetworkError classify and enrich errors', () => {
+    const terminated = new TypeError('terminated', {
+      cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+    });
+    assert.equal(isTransientModelError(terminated), true);
+    assert.equal(formatModelNetworkError(terminated), 'terminated (UND_ERR_SOCKET: other side closed)');
+
+    const fetchReset = new TypeError('fetch failed', {
+      cause: { code: 'ECONNRESET' }
+    });
+    assert.equal(isTransientModelError(fetchReset), true);
+    assert.equal(formatModelNetworkError(fetchReset), 'fetch failed (ECONNRESET)');
+
+    const dnsErr = new TypeError('fetch failed', {
+      cause: Object.assign(new Error('getaddrinfo ENOTFOUND api.example.test'), { code: 'ENOTFOUND' })
+    });
+    assert.equal(formatModelNetworkError(dnsErr), 'fetch failed (ENOTFOUND: getaddrinfo ENOTFOUND api.example.test)');
+    assert.equal(isTransientModelError(new Error('getaddrinfo ENOTFOUND api.example.test')), false);
+
+    assert.equal(isTransientModelError(null, 408), true);
+    assert.equal(isTransientModelError(null, 429), true);
+    assert.equal(isTransientModelError(null, 500), true);
+    assert.equal(isTransientModelError(null, 502), true);
+    assert.equal(isTransientModelError(null, 503), true);
+    assert.equal(isTransientModelError(null, 504), true);
+
+    assert.equal(isTransientModelError(null, 400), false);
+    assert.equal(isTransientModelError(null, 401), false);
+    assert.equal(isTransientModelError(null, 403), false);
+    assert.equal(isTransientModelError(null, 404), false);
+    assert.equal(isTransientModelError(new Error('network error'), 401), false);
+    assert.equal(isTransientModelError(new DOMException('aborted', 'AbortError')), false);
+
+    const secretErr = new Error('terminated', {
+      cause: Object.assign(new Error('Authorization: Bearer sk-secret-12345'), { code: 'UND_ERR_SOCKET' })
+    });
+    assert.equal(formatModelNetworkError(secretErr).includes('sk-secret-12345'), false);
+  });
+
+  test('retries on transient fetch failed with cause ECONNRESET and succeeds', async (t) => {
+    let calls = 0;
+    mockGlobalFetch(t, async () => {
+      calls += 1;
+      if (calls < 3) {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      }
+      return new Response(
+        makeByteStream(['data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+    const msg = await client.chat({ messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(calls, 3);
+    assert.equal(msg.content, 'recovered');
+  });
+
+  test('retries on HTTP 503 and 429 (honoring Retry-After) and succeeds', async (t) => {
+    let calls = 0;
+    mockGlobalFetch(t, async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: 'upstream down' } }), { status: 503 });
+      }
+      if (calls === 2) {
+        return new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+          status: 429,
+          headers: { 'Retry-After': '0' }
+        });
+      }
+      return new Response(
+        makeByteStream(['data: {"choices":[{"delta":{"content":"ok-after-retry"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 5 });
+    const msg = await client.chat({ messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(calls, 3);
+    assert.equal(msg.content, 'ok-after-retry');
+  });
+
+  test('retries on mid-stream terminated before any delta and succeeds', async (t) => {
+    let calls = 0;
+    mockGlobalFetch(t, async () => {
+      calls += 1;
+      if (calls === 1) {
+        const failingStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': keep-alive\n\n'));
+            controller.error(new TypeError('terminated', {
+              cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+            }));
+          }
+        });
+        return new Response(failingStream, { status: 200 });
+      }
+      return new Response(
+        makeByteStream(['data: {"choices":[{"delta":{"content":"clean retry"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+    const events = await collectEvents(client.stream({ messages: [{ role: 'user', content: 'ping' }] }));
+    assert.equal(calls, 2);
+    assert.deepEqual(events.filter((e) => e.type === 'text_delta').map((e) => e.delta), ['clean retry']);
+    assert.equal(events.at(-1).message.content, 'clean retry');
+  });
+
+  test('does not retry after yielding a text_delta and surfaces enriched cause message', async (t) => {
+    let calls = 0;
+    mockGlobalFetch(t, async () => {
+      calls += 1;
+      const partialFailStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+          setTimeout(() => {
+            controller.error(new TypeError('terminated', {
+              cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+            }));
+          }, 5);
+        }
+      });
+      return new Response(partialFailStream, { status: 200 });
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+    const seen = [];
+    await assert.rejects(async () => {
+      for await (const evt of client.stream({ messages: [{ role: 'user', content: 'ping' }] })) {
+        seen.push(evt);
+      }
+    }, /terminated \(UND_ERR_SOCKET: other side closed\)/);
+
+    assert.equal(calls, 1);
+    assert.deepEqual(seen, [{ type: 'text_delta', delta: 'partial' }]);
+  });
+
+  test('does not retry on 401 or AbortError', async (t) => {
+    let authCalls = 0;
+    mockGlobalFetch(t, async () => {
+      authCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), { status: 401 });
+    });
+
+    const client = new ModelClient({ apiKey: 'bad-key', retryBaseDelayMs: 0 });
+    await assert.rejects(
+      () => client.chat({ messages: [{ role: 'user', content: 'ping' }] }),
+      /Invalid API key/
+    );
+    assert.equal(authCalls, 1);
+
+    let abortCalls = 0;
+    mockGlobalFetch(t, async () => {
+      abortCalls += 1;
+      throw new DOMException('Request aborted', 'AbortError');
+    });
+    const abortClient = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+
+    await assert.rejects(
+      () => abortClient.chat({ messages: [{ role: 'user', content: 'ping' }] }),
+      (err) => err.name === 'AbortError'
+    );
+    assert.equal(abortCalls, 1);
+  });
+
+  test('retries on stream idle timeout before any delta and fails with readable error when exhausted', async (t) => {
+    let calls = 0;
+    mockGlobalFetch(t, async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(new ReadableStream({ start() {} }), { status: 200 });
+      }
+      return new Response(
+        makeByteStream(['data: {"choices":[{"delta":{"content":"after timeout"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({
+      apiKey: 'test-key',
+      maxRetries: 1,
+      retryBaseDelayMs: 0,
+      streamIdleTimeoutMs: 25
+    });
+    const msg = await client.chat({ messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(calls, 2);
+    assert.equal(msg.content, 'after timeout');
+
+    let exhaustedCalls = 0;
+    mockGlobalFetch(t, async () => {
+      exhaustedCalls += 1;
+      return new Response(new ReadableStream({ start() {} }), { status: 200 });
+    });
+    const exhaustedClient = new ModelClient({
+      apiKey: 'test-key',
+      maxRetries: 1,
+      retryBaseDelayMs: 0,
+      streamIdleTimeoutMs: 25
+    });
+    await assert.rejects(
+      () => exhaustedClient.chat({ messages: [{ role: 'user', content: 'ping' }] }),
+      /Model stream idle timeout after/
+    );
+    assert.equal(exhaustedCalls, 2);
   });
 });
