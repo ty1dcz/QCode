@@ -810,8 +810,8 @@ function createUpdaterService({
     if (config.sourceType === 'generic') {
       return Boolean(config.genericUrl);
     }
-    // Avoid noisy 404 errors on fresh private-repo installs that haven't configured a token yet.
-    return Boolean(config.owner && config.repo && getEffectiveToken().token);
+    // Public GitHub repos can auto-check without a token (silent errors stay suppressed).
+    return Boolean(config.owner && config.repo);
   }
 
   return {

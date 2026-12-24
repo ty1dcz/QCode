@@ -19,7 +19,7 @@
         "provider": "github",
         "owner": "ty1dcz",
         "repo": "QCode",
-        "private": true
+        "private": false
       }
     ],
     "directories": {

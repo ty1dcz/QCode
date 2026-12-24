@@ -140,6 +140,9 @@ describe('desktop/updater', () => {
       assert.equal(cleared.config.hasToken, false);
       assert.equal(cleared.config.tokenSource, 'none');
       assert.equal(existsSync(path.join(dir, '.agent-data', 'updater-token.dpapi')), false);
+      // Public GitHub repos still auto-check silently without a token.
+      assert.equal(updater.shouldAutoCheckOnStartup(), true);
+      updater.saveConfig({ autoCheck: false });
       assert.equal(updater.shouldAutoCheckOnStartup(), false);
     } finally {
       await rm(dir, { recursive: true, force: true });
