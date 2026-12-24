@@ -100,6 +100,10 @@ describe('desktop/updater', () => {
       /私有仓库/
     );
     assert.match(
+      formatFriendlyUpdateError(new Error('No published versions on GitHub'), { sourceType: 'github', owner: 'ty1dcz', repo: 'QCode' }, false),
+      /配置更新源/
+    );
+    assert.match(
       formatFriendlyUpdateError(Object.assign(new Error('Cannot find latest.yml'), { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' }), { sourceType: 'github' }, true),
       /latest\.yml/
     );

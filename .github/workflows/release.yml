@@ -1,0 +1,107 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (leave empty to use v<desktop/package.json version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $desktopPkg = Get-Content -Raw 'desktop/package.json' | ConvertFrom-Json
+          $version = [string]$desktopPkg.version
+          if (-not $version) {
+            throw 'Missing version in desktop/package.json'
+          }
+
+          if ('${{ github.event_name }}' -eq 'push') {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -ne "v$version") {
+              throw "Git tag ($tag) does not match desktop/package.json version (v$version). Bump desktop/package.json before tagging."
+            }
+          } else {
+            $inputTag = '${{ github.event.inputs.tag }}'.Trim()
+            $tag = if ($inputTag) { $inputTag } else { "v$version" }
+            if ($tag -ne "v$version") {
+              throw "Requested tag ($tag) does not match desktop/package.json version (v$version)."
+            }
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building Q release $tag (version $version)"
+
+      - name: Install root runtime dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund
+
+      - name: Stage, audit, and build Windows NSIS installer
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm run build:installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify release artifacts
+        shell: pwsh
+        run: |
+          $v = '${{ steps.meta.outputs.version }}'
+          $required = @(
+            "desktop/dist/Q-Setup-$v-x64.exe",
+            "desktop/dist/Q-Setup-$v-x64.exe.blockmap",
+            "desktop/dist/latest.yml"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Required release artifact missing: $file"
+            }
+            $item = Get-Item $file
+            Write-Host ("OK: {0} ({1:N2} MB)" -f $item.FullName, ($item.Length / 1MB))
+          }
+          Write-Host "--- latest.yml ---"
+          Get-Content 'desktop/dist/latest.yml'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Q ${{ steps.meta.outputs.tag }}
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.version, '-') }}
+          generate_release_notes: true
+          make_latest: ${{ !contains(steps.meta.outputs.version, '-') }}
+          files: |
+            desktop/dist/Q-Setup-${{ steps.meta.outputs.version }}-x64.exe
+            desktop/dist/Q-Setup-${{ steps.meta.outputs.version }}-x64.exe.blockmap
+            desktop/dist/latest.yml

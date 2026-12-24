@@ -145,11 +145,13 @@ function formatFriendlyUpdateError(err, config, hasToken) {
   }
   if (
     code === 'ERR_UPDATER_LATEST_VERSION_NOT_FOUND' ||
+    code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' ||
     lower.includes('unable to find latest version') ||
+    lower.includes('no published versions') ||
     lower.includes('404')
   ) {
     if (config.sourceType === 'github' && !hasToken) {
-      return `无法访问 ${config.owner}/${config.repo} 的 Release（404）：若为私有仓库，请填写只读 GitHub Token（Contents: Read）或确认已发布正式 Release。`;
+      return `无法访问 ${config.owner}/${config.repo} 的 Release：若为私有仓库，请点击右上角「配置更新源」填写只读 GitHub Token（Contents: Read）并确认已发布正式 Release。`;
     }
     return '未找到可用 Release（404）：请确认仓库名正确、Token 有权限，且已发布至少一个非草稿 Release。';
   }
