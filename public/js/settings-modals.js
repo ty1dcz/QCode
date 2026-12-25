@@ -159,7 +159,7 @@ export function initSettingsModals({
     ctxInput.max = '10000000';
     ctxInput.step = '1';
     ctxInput.className = 'model-custom-input';
-    ctxInput.placeholder = '如 128000 / 200000 / 1048576';
+    ctxInput.placeholder = '如 128000 / 200000 / 512000 / 1048576';
 
     const inPriceInput = document.createElement('input');
     inPriceInput.type = 'number';

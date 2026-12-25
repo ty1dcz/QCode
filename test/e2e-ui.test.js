@@ -1784,4 +1784,188 @@ describe('v1.0.4 & P1 UI E2E', () => {
 
     assertCleanPage(ctx);
   });
+
+  it('shows update badge dot, dynamic tooltip, and one-time toast when desktop updater reports new versions', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.addInitScript(() => {
+      const listeners = [];
+      let state = {
+        status: 'available',
+        currentVersion: '1.0.4',
+        availableVersion: '1.0.5',
+        supported: true,
+        isPackaged: true,
+        config: {
+          sourceType: 'github',
+          owner: 'ty1dcz',
+          repo: 'QCode',
+          hasToken: false,
+          tokenSource: 'none',
+          autoCheck: true,
+          allowPrerelease: false,
+        },
+      };
+      window.desktopAPI = {
+        getUpdaterState: async () => ({ ...state }),
+        checkForUpdates: async () => ({ ok: true, state: { ...state } }),
+        downloadUpdate: async () => ({ ok: true, state: { ...state } }),
+        installUpdate: async () => ({ ok: true }),
+        saveUpdaterConfig: async () => ({ ok: true, state: { ...state } }),
+        onUpdaterState: (cb) => {
+          listeners.push(cb);
+          return () => {};
+        },
+      };
+      window.__emitUpdaterState = (next) => {
+        state = { ...state, ...next };
+        for (const cb of listeners) cb({ ...state });
+      };
+    });
+
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // 1. Initial available state from getUpdaterState() lights up badge + tooltip + toast
+    const settingsBadge = ctx.page.locator('#settings-update-badge');
+    const sidebarBadge = ctx.page.locator('#sidebar-update-badge');
+    await settingsBadge.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await settingsBadge.getAttribute('data-status'), 'available');
+    assert.equal(await sidebarBadge.getAttribute('data-status'), 'available');
+    assert.ok(
+      (await ctx.page.locator('#open-settings').getAttribute('title'))?.includes('v1.0.5'),
+      'Expected #open-settings title to mention v1.0.5'
+    );
+    await ctx.page.waitForFunction(
+      () => document.body.innerText.includes('发现新版本 v1.0.5'),
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Re-emitting the same available state must not duplicate the toast
+    const toastCountBefore = await ctx.page.locator('.toast', { hasText: '发现新版本 v1.0.5' }).count();
+    await ctx.page.evaluate(() => window.__emitUpdaterState({ status: 'available', availableVersion: '1.0.5' }));
+    const toastCountAfter = await ctx.page.locator('.toast', { hasText: '发现新版本 v1.0.5' }).count();
+    assert.equal(toastCountAfter, toastCountBefore, 'Expected duplicate available event not to stack duplicate toasts');
+
+    // 2. Downloading state switches badge dot to amber (.is-downloading) and shows progress in tooltip
+    await ctx.page.evaluate(() => window.__emitUpdaterState({ status: 'downloading', availableVersion: '1.0.5', progressPercent: 48 }));
+    await ctx.page.waitForFunction(
+      () => document.getElementById('settings-update-badge')?.classList.contains('is-downloading'),
+      null,
+      { timeout: 5_000 }
+    );
+    assert.ok(
+      (await ctx.page.locator('#open-settings').getAttribute('title'))?.includes('48%'),
+      'Expected downloading progress percentage in #open-settings title'
+    );
+
+    // 3. Downloaded state switches badge back to ready color and updates tooltip
+    await ctx.page.evaluate(() => window.__emitUpdaterState({ status: 'downloaded', availableVersion: '1.0.5', progressPercent: 100 }));
+    await ctx.page.waitForFunction(
+      () => {
+        const el = document.getElementById('settings-update-badge');
+        return Boolean(el && !el.hidden && !el.classList.contains('is-downloading') && el.getAttribute('data-status') === 'downloaded');
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    assert.ok(
+      (await ctx.page.locator('#open-settings').getAttribute('title'))?.includes('重启安装'),
+      'Expected restart-to-install hint in #open-settings title'
+    );
+
+    // 4. not-available state hides both badges and restores default title
+    await ctx.page.evaluate(() => window.__emitUpdaterState({ status: 'not-available', availableVersion: '' }));
+    await settingsBadge.waitFor({ state: 'hidden', timeout: 5_000 });
+    assert.equal(await sidebarBadge.isHidden(), true);
+    assert.equal(await ctx.page.locator('#open-settings').getAttribute('title'), '设置与运行环境');
+
+    assertCleanPage(ctx);
+  });
+
+  it('auto-refreshes File Explorer after a turn writes files into a previously empty workspace and formats 512000 as 512k', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const createdFile = 'explorer-created.txt';
+    ctx = await createIsolatedE2E({
+      permissionMode: 'auto',
+      scriptedTurns: [
+        {
+          toolCalls: [
+            {
+              id: 'call_write_explorer_1',
+              name: 'write',
+              arguments: { path: createdFile, content: 'hello explorer\n' },
+            },
+          ],
+        },
+        { content: 'Created explorer-created.txt successfully.' },
+      ],
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // 1. Switch to project mode first, then open Explorer while workspace is empty -> shows 工作区为空
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.click('.activity-btn[data-view="explorer"]');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('panel-explorer')?.innerText?.includes('工作区为空'),
+      null,
+      { timeout: 5_000 }
+    );
+
+    // 2. Run a turn that writes a file while Explorer stays open
+    await ctx.page.locator('#input').fill(`Write ${createdFile}`);
+    await ctx.page.click('#send-button');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Created explorer-created.txt successfully.'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    // Explorer must automatically show the new file without clicking manual refresh
+    await ctx.page.waitForFunction(
+      (name) => document.getElementById('panel-explorer')?.innerText?.includes(name),
+      createdFile,
+      { timeout: 5_000 }
+    );
+
+    // 3. Also verify switching away and writing externally refreshes on tab revisit after TTL
+    const externalFile = 'external-created.txt';
+    await ctx.page.click('.activity-btn[data-view="sessions"]');
+    await writeFile(path.join(ctx.workspaceDir, externalFile), 'external\n', 'utf8');
+    await ctx.page.waitForTimeout(2650);
+    await ctx.page.click('.activity-btn[data-view="explorer"]');
+    await ctx.page.waitForFunction(
+      (name) => document.getElementById('panel-explorer')?.innerText?.includes(name),
+      externalFile,
+      { timeout: 5_000 }
+    );
+
+    // 4. Verify 512000 displays cleanly as 512k (not 500k)
+    const apiRes = await ctx.page.evaluate(async () => {
+      const res = await fetch('/api/models/meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'mock-e2e-model', contextWindowTokens: 512000 }),
+      });
+      return res.status;
+    });
+    assert.equal(apiRes, 200);
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForReadyStatus(ctx.page);
+    assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/512k');
+
+    assertCleanPage(ctx);
+  });
 });

@@ -34,7 +34,7 @@ export function initSessionController({
   }
 
   async function handleRollbackCheckpoint(checkpointId) {
-    const { chat } = getModules();
+    const { chat, sidebar } = getModules();
     try {
       const res = await api.rollbackCheckpoint(checkpointId);
       chat?.markCheckpointRolledBack?.(checkpointId);
@@ -44,6 +44,7 @@ export function initSessionController({
       api.getGitOverview().then((git) => {
         if (git) setState({ git });
       }).catch(() => {});
+      sidebar?.markExplorerDirty?.();
       return res;
     } catch (err) {
       showToast(`回滚失败：${err?.message || '未知错误'}`, 'error');
@@ -52,6 +53,7 @@ export function initSessionController({
   }
 
   async function handleRevertCheckpointHunk({ checkpointId, relPath, hunkIndex }) {
+    const { sidebar } = getModules();
     try {
       const res = await api.revertCheckpointHunk(checkpointId, { relPath, hunkIndex });
       const lines = Number(res?.linesReverted) || 0;
@@ -65,6 +67,7 @@ export function initSessionController({
       api.getGitOverview().then((git) => {
         if (git) setState({ git });
       }).catch(() => {});
+      sidebar?.markExplorerDirty?.();
       return res;
     } catch (err) {
       const isMismatch = err?.status === 409 || err?.code === 'HUNK_MISMATCH';
@@ -88,7 +91,7 @@ export function initSessionController({
   }
 
   async function refreshPostTurnData(sessionId) {
-    const { inspector } = getModules();
+    const { inspector, sidebar } = getModules();
     const myWorkSeq = getWorkModeSeq();
     const [sessionsRes, treeRes, statsRes, gitRes, workRes, procRes] = await Promise.allSettled([
       api.listSessions(),
@@ -131,6 +134,9 @@ export function initSessionController({
     }
     if (gitRes.status === 'fulfilled' && gitRes.value) {
       setState({ git: gitRes.value });
+    }
+    if (isSameSession && getState('sessionMode') !== 'chat') {
+      sidebar?.markExplorerDirty?.();
     }
     if (isSameSession && workRes.status === 'fulfilled' && workRes.value) {
       setState({

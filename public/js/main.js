@@ -413,7 +413,7 @@ function boot() {
       const m = n / 1_000_000;
       return Math.abs(m - Math.round(m)) < 0.08 ? `${Math.round(m)}M` : `${Number(m.toFixed(1))}M`;
     }
-    if (n >= 1024 && n % 1024 === 0 && n !== 128000 && n !== 200000 && n !== 400000) {
+    if (n >= 1024 && n % 1024 === 0 && n % 1000 !== 0) {
       const kBinary = n / 1024;
       if (kBinary >= 1024) return `${Math.round(kBinary / 1024)}M`;
       return `${kBinary}k`;

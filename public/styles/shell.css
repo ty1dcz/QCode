@@ -481,6 +481,7 @@ body.is-resizing-row * {
 .icon-btn,
 .topbar-icon-btn,
 .inspector-close {
+  position: relative;
   width: 30px;
   height: 30px;
   border-radius: var(--radius-sm);
@@ -488,6 +489,26 @@ body.is-resizing-row * {
   place-items: center;
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.update-badge-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  border: 1.5px solid var(--bg-sidebar);
+  pointer-events: none;
+}
+
+.update-badge-dot[hidden] {
+  display: none;
+}
+
+.update-badge-dot.is-downloading {
+  background: var(--working);
 }
 
 .topbar-icon-btn svg {

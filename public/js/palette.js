@@ -45,7 +45,7 @@ function formatContextWindowLabel(tokens) {
     const m = safe / 1_000_000;
     return Math.abs(m - Math.round(m)) < 0.08 ? `${Math.round(m)}M` : `${Number(m.toFixed(1))}M`;
   }
-  if (safe >= 1024 && safe % 1024 === 0 && safe !== 128000 && safe !== 200000 && safe !== 400000) {
+  if (safe >= 1024 && safe % 1024 === 0 && safe % 1000 !== 0) {
     const kBin = safe / 1024;
     if (kBin >= 1024) return `${Math.round(kBin / 1024)}M`;
     return `${kBin}k`;
@@ -292,6 +292,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   const settingsBody = document.getElementById('settings-body');
   const openSettingsBtn = document.getElementById('open-settings');
   const closeSettingsBtn = document.getElementById('close-settings');
+  const settingsUpdateBadge = document.getElementById('settings-update-badge');
+  const sidebarUpdateBadge = document.getElementById('sidebar-update-badge');
+  const toggleLeftBtn = document.getElementById('toggle-left');
+  const DEFAULT_SETTINGS_TITLE = openSettingsBtn?.getAttribute('title') || '设置与运行环境';
+  const DEFAULT_SETTINGS_ARIA = openSettingsBtn?.getAttribute('aria-label') || '打开设置';
+  const DEFAULT_TOGGLE_LEFT_TITLE = toggleLeftBtn?.getAttribute('title') || '展开/折叠左侧面板 (Ctrl+B)';
 
   const normalizedActions = normalizeActions(actions);
   const actionMap = !Array.isArray(actions) && actions && typeof actions === 'object' ? actions : {};
@@ -453,6 +459,75 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     allowPrerelease: false,
   };
   let updaterDraftDirty = false;
+  let lastNotifiedUpdateKey = '';
+
+  function syncUpdateBadge(snap, { notify = false } = {}) {
+    const status = snap?.status || 'idle';
+    const ver = typeof snap?.availableVersion === 'string' ? snap.availableVersion.trim() : '';
+    const verLabel = ver ? `v${ver}` : '新版本';
+    const isDownloading = status === 'downloading';
+    const hasActionableUpdate = status === 'available' || isDownloading || status === 'downloaded';
+
+    for (const dot of [settingsUpdateBadge, sidebarUpdateBadge]) {
+      if (!dot) continue;
+      dot.hidden = !hasActionableUpdate;
+      dot.classList.toggle('is-downloading', isDownloading);
+      if (hasActionableUpdate) {
+        dot.setAttribute('data-status', status);
+      } else {
+        dot.removeAttribute('data-status');
+      }
+    }
+
+    if (!openSettingsBtn) return;
+
+    if (status === 'available') {
+      const msg = `发现新版本 ${verLabel}（点击打开设置更新）`;
+      openSettingsBtn.setAttribute('title', msg);
+      openSettingsBtn.setAttribute('aria-label', msg);
+      toggleLeftBtn?.setAttribute('title', `${DEFAULT_TOGGLE_LEFT_TITLE} · 发现新版本 ${verLabel}`);
+      const notifyKey = `available:${ver || 'latest'}`;
+      if (notify && lastNotifiedUpdateKey !== notifyKey) {
+        lastNotifiedUpdateKey = notifyKey;
+        showToast(`发现新版本 ${verLabel}，点击左下角设置图标查看`, 'info', 4500);
+      }
+      return;
+    }
+
+    if (isDownloading) {
+      const pct = Math.max(0, Math.min(100, Number(snap?.progressPercent) || 0)).toFixed(0);
+      const msg = `新版本 ${verLabel} 下载中（${pct}%）…`;
+      openSettingsBtn.setAttribute('title', msg);
+      openSettingsBtn.setAttribute('aria-label', msg);
+      toggleLeftBtn?.setAttribute('title', `${DEFAULT_TOGGLE_LEFT_TITLE} · ${msg}`);
+      return;
+    }
+
+    if (status === 'downloaded') {
+      const msg = `新版本 ${verLabel} 已下载，点击打开设置重启安装`;
+      openSettingsBtn.setAttribute('title', msg);
+      openSettingsBtn.setAttribute('aria-label', msg);
+      toggleLeftBtn?.setAttribute('title', `${DEFAULT_TOGGLE_LEFT_TITLE} · ${verLabel} 待重启安装`);
+      const notifyKey = `downloaded:${ver || 'latest'}`;
+      if (notify && lastNotifiedUpdateKey !== notifyKey) {
+        lastNotifiedUpdateKey = notifyKey;
+        showToast(`新版本 ${verLabel} 已下载完成，打开设置即可重启安装`, 'success', 5000);
+      }
+      return;
+    }
+
+    openSettingsBtn.setAttribute('title', DEFAULT_SETTINGS_TITLE);
+    openSettingsBtn.setAttribute('aria-label', DEFAULT_SETTINGS_ARIA);
+    toggleLeftBtn?.setAttribute('title', DEFAULT_TOGGLE_LEFT_TITLE);
+  }
+
+  function applyUpdaterState(snap, { notify = false } = {}) {
+    if (!snap || typeof snap !== 'object') return;
+    updaterState = snap;
+    syncUpdaterDraftFromState(snap);
+    syncUpdateBadge(snap, { notify });
+    if (getState('settingsOpen')) renderSettings();
+  }
 
   function syncUpdaterDraftFromState(snap) {
     if (!snap?.config || updaterDraftDirty) return;
@@ -468,14 +543,15 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     };
   }
 
-  async function refreshUpdaterState() {
-    if (!hasDesktopUpdater) return;
+  async function refreshUpdaterState({ notify = false } = {}) {
+    if (!hasDesktopUpdater) {
+      syncUpdateBadge(null);
+      return;
+    }
     try {
       const snap = await window.desktopAPI.getUpdaterState();
       if (snap && typeof snap === 'object') {
-        updaterState = snap;
-        syncUpdaterDraftFromState(snap);
-        if (getState('settingsOpen')) renderSettings();
+        applyUpdaterState(snap, { notify });
       }
     } catch (err) {
       updaterMessage = `读取更新状态失败：${err?.message || '未知错误'}`;
@@ -486,12 +562,11 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
   if (hasDesktopUpdater && typeof window.desktopAPI?.onUpdaterState === 'function') {
     window.desktopAPI.onUpdaterState((snap) => {
-      if (snap && typeof snap === 'object') {
-        updaterState = snap;
-        syncUpdaterDraftFromState(snap);
-        if (getState('settingsOpen')) renderSettings();
-      }
+      applyUpdaterState(snap, { notify: true });
     });
+  }
+  if (hasDesktopUpdater) {
+    refreshUpdaterState({ notify: true });
   }
 
   function formatBytesCompact(bytes) {
@@ -625,7 +700,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       renderSettings();
       try {
         const res = await window.desktopAPI.checkForUpdates();
-        if (res?.state) updaterState = res.state;
+        if (res?.state) applyUpdaterState(res.state, { notify: false });
         if (res && res.ok === false) {
           updaterMessage = res.error || '检查更新失败。';
           updaterMessageIsError = true;
@@ -653,7 +728,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         renderSettings();
         try {
           const res = await window.desktopAPI.downloadUpdate();
-          if (res?.state) updaterState = res.state;
+          if (res?.state) applyUpdaterState(res.state, { notify: false });
           if (res && res.ok === false) {
             updaterMessage = res.error || '下载更新失败。';
             updaterMessageIsError = true;
@@ -859,7 +934,10 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
             updaterDraftDirty = false;
             updaterDraft.token = '';
             updaterDraft.clearToken = false;
-            if (res?.state) updaterState = res.state;
+            if (res?.state) {
+              updaterState = res.state;
+              syncUpdateBadge(res.state, { notify: false });
+            }
             syncUpdaterDraftFromState(updaterState);
             updaterMessage = '更新配置已保存。';
             updaterMessageIsError = false;
@@ -996,8 +1074,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
             openSettings();
             if (hasDesktopUpdater && typeof window.desktopAPI?.checkForUpdates === 'function') {
               window.desktopAPI.checkForUpdates().then((res) => {
-                if (res?.state) updaterState = res.state;
-                if (getState('settingsOpen')) renderSettings();
+                if (res?.state) applyUpdaterState(res.state, { notify: false });
               }).catch(() => {});
             }
           },

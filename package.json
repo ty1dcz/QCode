@@ -1,6 +1,6 @@
 {
   "name": "js-agent-starter",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "description": "A JavaScript agent starter framework with local tools and browser rendering",
   "type": "module",

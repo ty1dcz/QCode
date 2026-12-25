@@ -626,6 +626,8 @@ export function initSidebar({
   const loadingDirs = new Set();
   let explorerSeq = 0;
   let explorerLoaded = false;
+  let explorerLastLoadedAt = 0;
+  let explorerDirty = false;
   let explorerFilter = '';
   let explorerError = '';
   let activeFilePath = '';
@@ -1582,13 +1584,19 @@ export function initSidebar({
     const mySeq = explorerSeq;
     loadingDirs.add(clean);
     explorerError = '';
-    if (clean === '') renderExplorer();
+    if (clean === '' && (dirCache.get('')?.length ?? 0) === 0) {
+      renderExplorer();
+    }
 
     try {
       const data = await api.getWorkspaceTree(clean, 1);
       if (mySeq !== explorerSeq) return;
       storeDirEntries(clean, data?.entries || []);
-      if (clean === '') explorerLoaded = true;
+      if (clean === '') {
+        explorerLoaded = true;
+        explorerLastLoadedAt = Date.now();
+        explorerDirty = false;
+      }
     } catch (err) {
       if (mySeq !== explorerSeq) return;
       explorerError = err.message || '加载目录失败';
@@ -1615,19 +1623,41 @@ export function initSidebar({
       explorerError = '';
       dirCache.clear();
       explorerLoaded = false;
+      explorerLastLoadedAt = 0;
+      explorerDirty = false;
     } else if (force) {
       explorerSeq += 1;
       loadingDirs.clear();
-      dirCache.clear();
-      explorerLoaded = false;
+      explorerLastLoadedAt = 0;
+      explorerDirty = false;
+      if ((dirCache.get('')?.length ?? 0) === 0) {
+        dirCache.clear();
+        explorerLoaded = false;
+      }
     }
     const mySeq = explorerSeq;
     await loadExplorerDir('', force);
     if (mySeq !== explorerSeq) return;
     // Reload previously expanded folders so the user keeps context
-    if (force && !resetExpanded && expandedDirs.size) {
-      const toReload = Array.from(expandedDirs);
-      await Promise.allSettled(toReload.map((d) => loadExplorerDir(d, true)));
+    if (force && !resetExpanded) {
+      if (!explorerError && !explorerFilter) {
+        for (const cachedDir of Array.from(dirCache.keys())) {
+          if (cachedDir !== '' && !expandedDirs.has(cachedDir)) {
+            dirCache.delete(cachedDir);
+          }
+        }
+      }
+      if (expandedDirs.size) {
+        const toReload = Array.from(expandedDirs);
+        await Promise.allSettled(toReload.map((d) => loadExplorerDir(d, true)));
+      }
+    }
+  }
+
+  function markExplorerDirty() {
+    explorerDirty = true;
+    if (getState('leftOpen') && getState('activeView') === 'explorer') {
+      void refreshExplorer(true);
     }
   }
 
@@ -2332,8 +2362,15 @@ export function initSidebar({
   function ensureViewLoaded(view) {
     if (view === 'sessions' && !memoryLoaded && !memoryLoading) {
       void loadMemories({ silent: true });
-    } else if (view === 'explorer' && !explorerLoaded && !loadingDirs.has('')) {
-      loadExplorerDir('');
+    } else if (view === 'explorer') {
+      const isStale =
+        !explorerLoaded ||
+        explorerDirty ||
+        (dirCache.get('')?.length ?? 0) === 0 ||
+        Date.now() - explorerLastLoadedAt > 2500;
+      if (isStale && !loadingDirs.has('')) {
+        void refreshExplorer(true);
+      }
     } else if (view === 'git' && !getState('git') && !gitLoading) {
       refreshGit();
     } else if (view === 'tools') {
@@ -2401,6 +2438,19 @@ export function initSidebar({
       renderSessions(getState('sessions'));
       if (wsChanged) {
         rerunSessionSearchIfActive();
+        explorerSeq += 1;
+        loadingDirs.clear();
+        expandedDirs.clear();
+        dirCache.clear();
+        explorerLoaded = false;
+        explorerLastLoadedAt = 0;
+        explorerDirty = true;
+        explorerError = '';
+        if (getState('leftOpen') && getState('activeView') === 'explorer') {
+          void refreshExplorer(true, { resetExpanded: true });
+        } else {
+          renderExplorer();
+        }
       }
     }
   );
@@ -2431,6 +2481,7 @@ export function initSidebar({
     refreshSessions,
     refreshMemories: () => loadMemories({ query: memorySearchQuery, silent: false }),
     refreshExplorer,
+    markExplorerDirty,
     clearSearch() {
       searchFilterBar.cancelPending();
       searchSeq += 1;
