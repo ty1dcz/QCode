@@ -1,18 +1,18 @@
 // Layer 3: AgentRuntime — integrates config, AI client, agent core, JSONL session tree/store,
 // AGENTS.md prompt loading, uploads/vision hydration, and modular tools/extensions.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../config.js';
 import { createUserMessage } from '../ai/types.js';
 import { ModelClient } from '../ai/model-client.js';
-import { createCompactingTransform, defaultConvertToLlm } from '../core/context.js';
+import { createCompactingTransform, defaultConvertToLlm, estimateTokens } from '../core/context.js';
 import { Agent } from '../core/agent.js';
 import { SessionTree } from './session-tree.js';
 import { createSessionStore, SqliteSessionStore } from './session-store.js';
 import { openAppDatabase } from './sqlite-db.js';
 import { createMemoryRepository, createRenderJobStore } from './sqlite-store.js';
-import { createMemoryExtension } from './memory.js';
+import { createMemoryExtension, formatMemoriesPromptSection } from './memory.js';
 import { assembleSystemPrompt, loadContextFiles } from './prompt-loader.js';
 import { createSkillsExtension } from './skills.js';
 import { createTools } from '../tools/index.js';
@@ -130,6 +130,64 @@ const META_ACTIVE_WORKSPACE_KEY = 'active_workspace_id';
 const META_PERMISSION_MODE_KEY = 'permission_mode';
 const META_WEB_SEARCH_CONFIG_KEY = 'web_search_config';
 const META_CDP_CONFIG_KEY = 'cdp_config';
+const META_RUNTIME_SETTINGS_KEY = 'runtime_settings';
+const MAX_SESSION_TRACES = 100;
+const MIN_MAX_TOOL_ROUNDS = 10;
+const MAX_MAX_TOOL_ROUNDS = 200;
+const LEGACY_ALIAS_TOOLS = new Set(['read_text_file', 'write_text_file']);
+const TRACE_SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|x-auth-token|authorization|proxy-authorization|bearer|cookie|set-cookie|secret|password|passwd|credential|auth[_-]?header|token|access[_-]?token|refresh[_-]?token)$/i;
+const MEMORY_BLOCK_STRIP_RE = /\n*<long_term_memory>\nSaved cross-session facts and user preferences\.[\s\S]*?<\/long_term_memory>\n*/g;
+const CONTEXT_FILES_SECTION_RE = /\n*## Project Instructions \(AGENTS\.md\)\n[\s\S]*$/;
+const TOOL_PACK_LOOKUP = new Map([
+  ['read', 'core'],
+  ['write', 'core'],
+  ['edit', 'core'],
+  ['apply_patch', 'core'],
+  ['run_command', 'core'],
+  ['tool_search', 'meta'],
+  ['list_files', 'files'],
+  ['search_files', 'files'],
+  ['append_text_file', 'files'],
+  ['get_file_info', 'files'],
+  ['git_status', 'files'],
+  ['git_diff', 'files'],
+  ['read_text_file', 'legacy'],
+  ['write_text_file', 'legacy'],
+  ['glob', 'coding'],
+  ['delete_file', 'coding'],
+  ['move_file', 'coding'],
+  ['start_background_command', 'coding'],
+  ['process_status', 'coding'],
+  ['process_input', 'coding'],
+  ['process_kill', 'coding'],
+  ['list_processes', 'coding'],
+  ['git_log', 'coding'],
+  ['git_blame', 'coding'],
+  ['git_branch', 'coding'],
+  ['git_stage', 'coding'],
+  ['git_commit', 'coding'],
+  ['web_fetch', 'web'],
+  ['web_search', 'web'],
+  ['get_weather', 'web'],
+  ['get_current_time', 'data'],
+  ['calculator', 'data'],
+  ['read_json_file', 'data'],
+  ['write_json_file', 'data'],
+  ['read_csv_file', 'data'],
+  ['sqlite_query', 'data'],
+  ['get_diagnostics', 'intel'],
+  ['find_symbols', 'intel'],
+  ['find_references', 'intel'],
+  ['todo_read', 'plan'],
+  ['todo_write', 'plan'],
+  ['submit_plan', 'plan'],
+  ['memory_save', 'memory'],
+  ['memory_search', 'memory'],
+  ['memory_list', 'memory'],
+  ['memory_delete', 'memory'],
+  ['load_skill', 'skills'],
+  ['spawn_subagent', 'subagent'],
+]);
 const SEARCH_PROVIDER_SET = new Set(SEARCH_PROVIDERS);
 const APP_ROOT_WORKSPACE_ID = 'app_root';
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -535,6 +593,188 @@ function redactSecrets(text) {
   return result;
 }
 
+function clampMaxToolRounds(raw, fallback = 60) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(Number(fallback) || 60)));
+  return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(num)));
+}
+
+function classifyToolPack(toolName) {
+  const name = String(toolName || '').trim();
+  if (name.startsWith('cs_demo_')) return 'cs-demo';
+  if (CDP_TOOLS.has(name) || name.startsWith('cdp_')) return 'cdp';
+  if (name.startsWith('mcp__')) return 'mcp';
+  return TOOL_PACK_LOOKUP.get(name) || 'other';
+}
+
+function estimateTextTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  return Math.max(0, estimateTokens([{ role: 'user', content: s }]) - 4);
+}
+
+function estimateToolSchemaTokens(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return 0;
+  let total = 0;
+  for (const tool of tools) {
+    if (!tool) continue;
+    const schema = {
+      type: 'function',
+      function: {
+        name: tool.name || '',
+        description: tool.description || '',
+        parameters: tool.parameters || { type: 'object', properties: {} }
+      }
+    };
+    total += estimateTextTokens(JSON.stringify(schema));
+  }
+  return total;
+}
+
+function sanitizeTraceValue(value, seen = new WeakSet(), depth = 0) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    const redacted = redactSecrets(value);
+    return redacted.length > 4000 ? `${redacted.slice(0, 3999)}…` : redacted;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value !== 'object') return undefined;
+  if (seen.has(value) || depth >= 6) return '[Truncated]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.slice(0, 100).map((item) => sanitizeTraceValue(item, seen, depth + 1));
+  }
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (TRACE_SENSITIVE_KEY_RE.test(k)) {
+      continue;
+    }
+    const sanitized = sanitizeTraceValue(v, seen, depth + 1);
+    if (sanitized !== undefined) {
+      out[k] = sanitized;
+    }
+  }
+  return out;
+}
+
+function sanitizeTrace(rawTrace) {
+  const base = rawTrace && typeof rawTrace === 'object' && !Array.isArray(rawTrace)
+    ? sanitizeTraceValue(rawTrace)
+    : { value: sanitizeTraceValue(rawTrace) };
+  if (base && typeof base === 'object' && !Array.isArray(base)) {
+    return {
+      ...base,
+      timestamp: base.timestamp ?? Date.now()
+    };
+  }
+  return { timestamp: Date.now() };
+}
+
+function sanitizeToolResultDetails(details) {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return details;
+  if (!Array.isArray(details.activateTools)) return details;
+  const hasObjects = details.activateTools.some((item) => item && typeof item === 'object');
+  if (!hasObjects) return details;
+  return {
+    ...details,
+    activateTools: details.activateTools
+      .map((item) => (typeof item === 'string' ? item : item?.name))
+      .filter(Boolean)
+  };
+}
+
+function resolveCanonicalPathForGuard(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const missingSegments = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return missingSegments.length > 0
+        ? path.join(real, ...missingSegments.reverse())
+        : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isPathInsideAllowedRoot(targetPath, allowedRoot) {
+  const canonicalTarget = resolveCanonicalPathForGuard(targetPath);
+  const canonicalRoot = resolveCanonicalPathForGuard(allowedRoot);
+  const rel = path.relative(
+    process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot,
+    process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget
+  );
+  return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
+}
+
+function extractPatchFilePaths(args) {
+  if (!args || typeof args !== 'object') return [];
+  const paths = [];
+  const seen = new Set();
+  const pushPath = (raw) => {
+    if (typeof raw !== 'string') return;
+    let cleaned = raw.trim().replace(/^["']|["']$/g, '');
+    if (!cleaned || cleaned === '/dev/null' || cleaned.includes('\0')) return;
+    if (cleaned.startsWith('a/') || cleaned.startsWith('b/')) {
+      cleaned = cleaned.slice(2);
+    }
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    paths.push(cleaned);
+  };
+
+  pushPath(args.path);
+  pushPath(args.filePath);
+
+  if (Array.isArray(args.files)) {
+    for (const entry of args.files) {
+      if (entry && typeof entry === 'object') {
+        pushPath(entry.path);
+        pushPath(entry.filePath);
+        pushPath(entry.moveTo);
+      }
+    }
+  }
+
+  const patchText = [args.patch, args.input, args.diff, args.text]
+    .find((val) => typeof val === 'string' && val.trim().length > 0);
+  if (patchText) {
+    for (const line of patchText.split(/\r?\n/)) {
+      const codexMatch = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$/.exec(line);
+      if (codexMatch) {
+        pushPath(codexMatch[1]);
+        continue;
+      }
+      const moveMatch = /^\*\*\*\s+Move\s+to:\s*(.+)$/.exec(line);
+      if (moveMatch) {
+        pushPath(moveMatch[1]);
+        continue;
+      }
+      const gitDiffMatch = /^diff\s+--git\s+a\/(.+?)\s+b\/(.+)$/.exec(line);
+      if (gitDiffMatch) {
+        pushPath(gitDiffMatch[1]);
+        pushPath(gitDiffMatch[2]);
+        continue;
+      }
+      const headerMatch = /^(?:---|\+\+\+)\s+(?:[ab]\/)?([^\t\r\n]+)/.exec(line);
+      if (headerMatch) {
+        const candidate = headerMatch[1].trim();
+        if (candidate && candidate !== '/dev/null') {
+          pushPath(candidate);
+        }
+      }
+    }
+  }
+  return paths;
+}
+
 function isLoopbackUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ''));
@@ -653,6 +893,7 @@ function normalizeSearxngUrlInput(rawUrl) {
  * @property {Promise<any> | null} activeRunPromise
  * @property {Promise<void>} persistChain
  * @property {{ steering: number, followUp: number }} queueCounts
+ * @property {Set<string>} activatedToolNames
  * @property {((event: Record<string, any>) => void) | null} onEvent
  */
 
@@ -790,6 +1031,11 @@ export class AgentRuntime {
     this._activeSessionEmit = new Map();
     /** @type {WeakSet<object>} */
     this._approvedSubagentCtxs = new WeakSet();
+    /** @type {Map<string, Array<Record<string, any>>>} */
+    this._sessionTraces = new Map();
+    this._deferredToolsEnabled = options.config?.deferredToolsEnabled !== undefined
+      ? Boolean(options.config.deferredToolsEnabled)
+      : true;
     /** @type {string | null} */
     this._lastActiveSessionId = null;
     /** @type {Array<{ path: string, dir: string, content: string }>} */
@@ -802,6 +1048,18 @@ export class AgentRuntime {
     this.tools = [];
     /** @type {Array<any>} */
     this._hookedTools = [];
+    /** @type {Map<string, any>} */
+    this._hookedToolMap = new Map();
+    /** @type {Array<any>} */
+    this._activeProjectTools = [];
+    /** @type {Array<any>} */
+    this._activeProjectHookedTools = [];
+    /** @type {Array<any>} */
+    this._deferredTools = [];
+    /** @type {Set<string>} */
+    this._deferredToolNames = new Set();
+    /** @type {Map<string, string>} */
+    this._toolPackMap = new Map();
     /** @type {Array<any>} */
     this._chatHookedTools = [];
     /** @type {string[]} */
@@ -857,6 +1115,7 @@ export class AgentRuntime {
       this._loadPersistedPermissionMode();
       this._loadPersistedWebSearchConfig();
       this._loadPersistedCdpConfig();
+      this._loadPersistedRuntimeSettings();
       await this._rebuildWorkspaceContext();
 
       this._initialized = true;
@@ -909,8 +1168,197 @@ export class AgentRuntime {
       baseApprovalExtension({
         on: (eventName, handler) => on(eventName, (payload) => {
           if (payload?._subagentPreApproved) return undefined;
+          if (payload?.toolName === 'tool_search') return undefined;
+          if (payload?.toolName === 'apply_patch') {
+            const sid = payload?.sessionId ?? this._lastActiveSessionId;
+            const planMode = this.planTodoManager.getWorkMode(sid) === 'plan';
+            if (planMode) {
+              return {
+                block: true,
+                reason: 'Plan mode is active. File edits via apply_patch are blocked until the plan is approved.'
+              };
+            }
+            const permMode = this.permissionManager.getMode();
+            if (permMode === 'read-only') {
+              return {
+                block: true,
+                reason: 'Read-only permission mode blocks apply_patch.'
+              };
+            }
+            if (permMode === 'ask') {
+              const emitFn = this._activeSessionEmit.get(sid) || undefined;
+              return this.permissionManager.checkAndAwaitApproval({
+                sessionId: sid,
+                toolName: 'apply_patch',
+                args: payload.args,
+                mode: 'ask',
+                planMode: false,
+                emitEvent: emitFn,
+                signal: payload.signal
+              }).then((result) => (
+                result?.allowed
+                  ? undefined
+                  : { block: true, reason: result?.reason || 'User denied apply_patch.' }
+              ));
+            }
+            return undefined;
+          }
           return handler(payload);
         })
+      });
+    };
+
+    const patchGuardExtension = ({ on }) => {
+      on('tool_call', (payload) => {
+        if (payload?.toolName !== 'apply_patch') return undefined;
+        const cwd = payload?.cwd ?? resolvedRoot;
+        const targetPaths = extractPatchFilePaths(payload?.args);
+        for (const rawPath of targetPaths) {
+          const absTarget = path.isAbsolute(rawPath)
+            ? path.resolve(rawPath)
+            : path.resolve(cwd, rawPath);
+          if (!isPathInsideAllowedRoot(absTarget, resolvedRoot)) {
+            return {
+              block: true,
+              reason: `Blocked apply_patch path outside allowed workspace root: ${rawPath}`
+            };
+          }
+        }
+        return undefined;
+      });
+    };
+
+    const toolSearchExtension = ({ registerTool }) => {
+      registerTool({
+        name: 'tool_search',
+        label: 'Tool Search',
+        description: 'Search deferred and active project tools by keyword or pack (e.g. "cs-demo", "cdp", "legacy", "render", "browser") and optionally activate matching tools for this session.',
+        promptSnippet: 'Search deferred/active tools by query or pack and activate them on demand',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              description: 'Optional search keyword matching tool name, description, or pack.'
+            },
+            pack: {
+              type: 'string',
+              description: 'Optional pack filter (e.g. "cs-demo", "cdp", "legacy", "coding", "files", "web", "data", "intel", "mcp").'
+            },
+            activate: {
+              type: 'boolean',
+              description: 'When true (default), activate matching deferred tools for this session.'
+            }
+          }
+        },
+        execute: async (args = {}, ctx = {}) => {
+          const sessionId = ctx?.sessionId ?? this._lastActiveSessionId;
+          const state = sessionId ? this._sessions.get(sessionId) : null;
+          const rawQuery = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : '';
+          const rawPack = typeof args?.pack === 'string' ? args.pack.trim().toLowerCase() : '';
+          const shouldActivate = args?.activate !== false;
+          const terms = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+
+          const candidates = [];
+          for (const tool of this._hookedToolMap.values()) {
+            if (!tool || tool.name === 'tool_search') continue;
+            const pack = this._toolPackMap.get(tool.name) || classifyToolPack(tool.name);
+            if (rawPack && pack.toLowerCase() !== rawPack) continue;
+
+            const isDeferred = this._deferredToolNames.has(tool.name);
+            const isActivated = Boolean(state?.activatedToolNames?.has(tool.name));
+            if (terms.length === 0) {
+              if (!rawPack && !isDeferred) continue;
+              candidates.push({ tool, pack, isDeferred, isActivated, score: isDeferred ? 2 : 1 });
+              continue;
+            }
+
+            const nameLower = tool.name.toLowerCase();
+            const descLower = `${tool.description || ''} ${tool.promptSnippet || ''}`.toLowerCase();
+            const packLower = pack.toLowerCase();
+            let score = 0;
+            let allMatch = true;
+            for (const term of terms) {
+              if (nameLower.includes(term)) {
+                score += nameLower === term ? 10 : 5;
+              } else if (packLower.includes(term)) {
+                score += 4;
+              } else if (descLower.includes(term)) {
+                score += 2;
+              } else {
+                allMatch = false;
+                break;
+              }
+            }
+            if (allMatch && score > 0) {
+              candidates.push({ tool, pack, isDeferred, isActivated, score: score + (isDeferred ? 1 : 0) });
+            }
+          }
+
+          candidates.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+          const limited = candidates.slice(0, 25);
+
+          const activatedNames = [];
+          const activateTools = [];
+          if (shouldActivate) {
+            for (const item of limited) {
+              const name = item.tool.name;
+              const alreadyActive = !item.isDeferred || item.isActivated;
+              if (alreadyActive) continue;
+              if (state?.activatedToolNames) {
+                state.activatedToolNames.add(name);
+              }
+              item.isActivated = true;
+              activatedNames.push(name);
+              const rawHooked = this._hookedToolMap.get(name);
+              if (rawHooked) {
+                activateTools.push({
+                  ...rawHooked,
+                  execute: (tArgs, tCtx = {}) => rawHooked.execute(tArgs, { ...tCtx, sessionId })
+                });
+              }
+            }
+          }
+
+          const matches = limited.map((item) => {
+            const firstLine = String(item.tool.description || item.tool.promptSnippet || '')
+              .split(/\r?\n/)[0]
+              .replace(/\s+/g, ' ')
+              .trim();
+            const desc = firstLine.length > 140 ? `${firstLine.slice(0, 139).trimEnd()}…` : firstLine;
+            return {
+              name: item.tool.name,
+              pack: item.pack,
+              deferred: item.isDeferred,
+              activated: !item.isDeferred || item.isActivated,
+              description: desc,
+              parameters: Object.keys(item.tool.parameters?.properties || {})
+            };
+          });
+
+          if (matches.length === 0) {
+            return {
+              content: `No matching tools found${rawQuery ? ` for "${rawQuery}"` : ''}${rawPack ? ` in pack "${rawPack}"` : ''}.`,
+              details: { matches: [], activatedNames: [], activateTools: [] },
+              isError: false
+            };
+          }
+
+          const lines = matches.map((m) => {
+            const stateTag = m.deferred ? (m.activated ? 'activated' : 'deferred') : 'active';
+            const paramsStr = m.parameters.length > 0 ? `(${m.parameters.join(', ')})` : '()';
+            return `- ${m.name}${paramsStr} [${m.pack}, ${stateTag}]: ${m.description}`;
+          });
+          const header = activatedNames.length > 0
+            ? `Found ${matches.length} tool(s); activated ${activatedNames.length}: ${activatedNames.join(', ')}`
+            : `Found ${matches.length} tool(s):`;
+
+          return {
+            content: `${header}\n${lines.join('\n')}`,
+            details: { matches, activatedNames, activateTools },
+            isError: false
+          };
+        }
       });
     };
 
@@ -959,10 +1407,12 @@ export class AgentRuntime {
 
     const effectiveExtensions = [
       createSafetyGuardExtension({ allowedRoots: [resolvedRoot] }),
+      patchGuardExtension,
       approvalExtension,
       planTodoExtension,
       subagentExtension,
       mcpExtension,
+      toolSearchExtension,
       createSkillsExtension({ workspaceRoot: resolvedRoot, extraDirs: extraSkillDirs }),
       ...(this.memoryStore
         ? [createMemoryExtension({ memoryStore: this.memoryStore, getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId })]
@@ -985,6 +1435,31 @@ export class AgentRuntime {
     });
 
     const hookedTools = this._buildHookedTools(registry, host);
+    const hookedToolMap = new Map(hookedTools.map((t) => [t.name, t]));
+    const toolPackMap = new Map(tools.map((t) => [t.name, classifyToolPack(t.name)]));
+    const cdpConnected = Boolean(
+      typeof this.cdpManager?.isConnected === 'function'
+        ? this.cdpManager.isConnected()
+        : this.cdpManager?.getStatus?.()?.connected
+    );
+    const deferredToolNames = new Set();
+    if (this._deferredToolsEnabled) {
+      for (const tool of tools) {
+        if (tool.name === 'tool_search' || tool.name === 'apply_patch') continue;
+        const pack = toolPackMap.get(tool.name);
+        if (pack === 'cs-demo') {
+          deferredToolNames.add(tool.name);
+        } else if (pack === 'cdp' && !cdpConnected) {
+          deferredToolNames.add(tool.name);
+        } else if (LEGACY_ALIAS_TOOLS.has(tool.name)) {
+          deferredToolNames.add(tool.name);
+        }
+      }
+    }
+    const activeProjectTools = tools.filter((t) => !deferredToolNames.has(t.name));
+    const activeProjectHookedTools = hookedTools.filter((t) => !deferredToolNames.has(t.name));
+    const deferredTools = tools.filter((t) => deferredToolNames.has(t.name));
+
     const allowCdpInChat = Boolean(this._cdpConfig.allowInChat);
     const isAllowedInChat = (tool) => (
       CHAT_MODE_ALLOWED_TOOLS.has(tool.name) ||
@@ -1018,12 +1493,32 @@ export class AgentRuntime {
       ].join('\n'),
     };
 
+    const extraPromptSections = [outputPolicySection, explorationEfficiencySection];
+    if (deferredTools.length > 0) {
+      /** @type {Map<string, string[]>} */
+      const byPack = new Map();
+      for (const tool of deferredTools) {
+        const pack = toolPackMap.get(tool.name) || 'other';
+        if (!byPack.has(pack)) byPack.set(pack, []);
+        byPack.get(pack).push(tool.name);
+      }
+      const packLines = [...byPack.entries()].map(([pack, names]) => `- ${pack}: ${names.join(', ')}`);
+      extraPromptSections.push({
+        title: 'Deferred Tools (On-Demand)',
+        content: [
+          'The following domain/legacy tools are deferred to save context tokens. Call `tool_search({ query, pack, activate: true })` to inspect and activate them when needed:',
+          ...packLines
+        ].join('\n')
+      });
+    }
+    extraPromptSections.push(...host.getPromptSections());
+
     const systemPrompt = assembleSystemPrompt({
       basePrompt: this.config.systemPrompt,
       contextFiles,
-      tools,
+      tools: activeProjectTools,
       cwd: resolvedRoot,
-      extraSections: [outputPolicySection, explorationEfficiencySection, ...host.getPromptSections()]
+      extraSections: extraPromptSections
     });
 
     const chatSystemPrompt = assembleSystemPrompt({
@@ -1051,6 +1546,12 @@ export class AgentRuntime {
       tools,
       resolvedEnabledPacks: enabledPacks,
       hookedTools,
+      hookedToolMap,
+      toolPackMap,
+      activeProjectTools,
+      activeProjectHookedTools,
+      deferredTools,
+      deferredToolNames,
       chatHookedTools,
       systemPrompt,
       chatSystemPrompt,
@@ -1066,6 +1567,12 @@ export class AgentRuntime {
     this.tools = built.tools;
     this.resolvedEnabledPacks = built.resolvedEnabledPacks;
     this._hookedTools = built.hookedTools;
+    this._hookedToolMap = built.hookedToolMap;
+    this._toolPackMap = built.toolPackMap;
+    this._activeProjectTools = built.activeProjectTools;
+    this._activeProjectHookedTools = built.activeProjectHookedTools;
+    this._deferredTools = built.deferredTools;
+    this._deferredToolNames = built.deferredToolNames;
     this._chatHookedTools = built.chatHookedTools;
     this.systemPrompt = built.systemPrompt;
     this._chatSystemPrompt = built.chatSystemPrompt;
@@ -1170,25 +1677,40 @@ export class AgentRuntime {
           : null;
         const activeEmit = sessionId ? (this._activeSessionEmit.get(sessionId) || null) : null;
 
-        const beforeState = activeCheckpoint
-          ? captureToolBefore({
+        const beforeStates = [];
+        if (activeCheckpoint) {
+          if (tool.name === 'apply_patch') {
+            for (const patchPath of extractPatchFilePaths(effectiveArgs)) {
+              const bs = captureToolBefore({
+                checkpointStore: this.checkpointStore,
+                activeCheckpoint,
+                toolName: 'edit',
+                args: { path: patchPath },
+                cwd
+              });
+              if (bs) beforeStates.push(bs);
+            }
+          } else {
+            const bs = captureToolBefore({
               checkpointStore: this.checkpointStore,
               activeCheckpoint,
               toolName: tool.name,
               args: effectiveArgs,
               cwd
-            })
-          : null;
+            });
+            if (bs) beforeStates.push(bs);
+          }
+        }
 
         const result = await registry.execute(tool.name, effectiveArgs, {
           ...ctx,
           ...(sessionId ? { sessionId } : {})
         });
 
-        if (beforeState) {
+        for (const bs of beforeStates) {
           captureToolAfter({
             checkpointStore: this.checkpointStore,
-            beforeState,
+            beforeState: bs,
             isError: Boolean(result?.isError),
             onEvent: activeEmit
           });
@@ -1521,6 +2043,7 @@ export class AgentRuntime {
       activeRunPromise: null,
       persistChain: Promise.resolve(),
       queueCounts: { steering: 0, followUp: 0 },
+      activatedToolNames: new Set(),
       onEvent: null
     };
     this._sessions.set(id, state);
@@ -1580,6 +2103,7 @@ export class AgentRuntime {
       activeRunPromise: null,
       persistChain: Promise.resolve(),
       queueCounts: { steering: 0, followUp: 0 },
+      activatedToolNames: new Set(),
       onEvent: null
     };
     this._sessions.set(sessionId, state);
@@ -1783,6 +2307,7 @@ export class AgentRuntime {
       activeRunPromise: null,
       persistChain: Promise.resolve(),
       queueCounts: { steering: 0, followUp: 0 },
+      activatedToolNames: new Set(),
       onEvent: null
     });
 
@@ -1885,6 +2410,7 @@ export class AgentRuntime {
 
     this.permissionManager.cancelSessionPending(id);
     this.permissionManager.clearSessionApprovals(id);
+    this._sessionTraces.delete(id);
 
     const state = this._sessions.get(id);
     if (state) {
@@ -2038,11 +2564,40 @@ export class AgentRuntime {
         const baseSystemPrompt = sessionMode === 'project' && workMode === 'plan'
           ? `${rawBaseSystemPrompt}\n\n## Plan Mode Active\nYou are currently in **plan mode**. Only read-only inspection tools, \`todo_read\`, \`todo_write\`, and \`submit_plan\` are allowed. File edits, shell commands, and mutating tools are blocked until the user approves your plan. Investigate first, optionally maintain tasks with \`todo_write\`, and call \`submit_plan\` when ready.`
           : rawBaseSystemPrompt;
-        const baseActiveTools = sessionMode === 'chat' ? this._chatHookedTools : this._hookedTools;
-        const activeTools = baseActiveTools.map((tool) => ({
+        const bindSessionTool = (tool) => ({
           ...tool,
           execute: (args, ctx = {}) => tool.execute(args, { ...ctx, sessionId: state.sessionId })
-        }));
+        });
+        let activeTools;
+        if (sessionMode === 'chat') {
+          activeTools = this._chatHookedTools.map(bindSessionTool);
+        } else {
+          const baseActive = this._activeProjectHookedTools.length > 0
+            ? this._activeProjectHookedTools
+            : this._hookedTools;
+          const seenActiveNames = new Set(baseActive.map((t) => t.name));
+          activeTools = baseActive.map(bindSessionTool);
+          if (state.activatedToolNames && state.activatedToolNames.size > 0) {
+            for (const name of state.activatedToolNames) {
+              if (seenActiveNames.has(name)) continue;
+              const extraTool = this._hookedToolMap.get(name);
+              if (extraTool) {
+                seenActiveNames.add(name);
+                activeTools.push(bindSessionTool(extraTool));
+              }
+            }
+          }
+        }
+        const resolveToolByName = sessionMode === 'chat'
+          ? undefined
+          : (name) => {
+              const found = this._hookedToolMap.get(name);
+              if (!found) return null;
+              if (state.activatedToolNames) {
+                state.activatedToolNames.add(name);
+              }
+              return bindSessionTool(found);
+            };
         const activeCwd = sessionMode === 'chat' ? '' : this.workspaceRoot;
 
         const startHook = this.extensionHost
@@ -2252,7 +2807,8 @@ export class AgentRuntime {
           maxToolRounds: this.config.maxToolRounds,
           transformContext: runTransformContext,
           convertToLlm: defaultConvertToLlm,
-          cwd: activeCwd
+          cwd: activeCwd,
+          ...(resolveToolByName ? { resolveToolByName } : {})
         });
         state.agent = agent;
 
@@ -2296,6 +2852,9 @@ export class AgentRuntime {
                 ...(msg.metrics.limitReached !== undefined
                   ? { limitReached: Boolean(msg.metrics.limitReached) }
                   : {}),
+                ...(msg.metrics.limitReason !== undefined
+                  ? { limitReason: msg.metrics.limitReason ?? null }
+                  : {}),
                 cacheRate: msg.metrics.cacheRate ?? computeCacheRate(
                   msgPromptTokens,
                   msg.metrics.cachedTokens ?? msg.usage?.cachedTokens,
@@ -2307,6 +2866,11 @@ export class AgentRuntime {
               ...msg,
               cacheHit: typeof msg.cacheHit === 'boolean' ? msg.cacheHit : false,
               ...(nextMetrics ? { metrics: nextMetrics } : {})
+            };
+          } else if (msg.role === 'toolResult' && msg.details) {
+            persistMsg = {
+              ...msg,
+              details: sanitizeToolResultDetails(msg.details)
             };
           } else {
             persistMsg = sanitizeMessageAttachments(msg);
@@ -2412,7 +2976,10 @@ export class AgentRuntime {
               }
               enqueuePersist(msg);
             }
-            emit({ type: 'message_end', role: event.role, message: sanitizeMessageAttachments(msg) });
+            const emitMsg = msg?.role === 'toolResult' && msg.details
+              ? { ...msg, details: sanitizeToolResultDetails(msg.details) }
+              : sanitizeMessageAttachments(msg);
+            emit({ type: 'message_end', role: event.role, message: emitMsg });
             return;
           }
 
@@ -2447,7 +3014,32 @@ export class AgentRuntime {
               toolName: event.toolName,
               isError: event.isError,
               result: event.result,
-              details: event.details
+              details: sanitizeToolResultDetails(event.details)
+            });
+            return;
+          }
+
+          if (event.type === 'llm_trace') {
+            const sanitizedTrace = this.recordSessionTrace(state.sessionId, event.trace);
+            emit({ type: 'llm_trace', trace: sanitizedTrace });
+            return;
+          }
+
+          if (event.type === 'loop_warning') {
+            emit({
+              type: 'loop_warning',
+              toolName: event.toolName,
+              count: event.count,
+              reason: event.reason,
+              message: event.message
+            });
+            return;
+          }
+
+          if (event.type === 'tools_activated') {
+            emit({
+              type: 'tools_activated',
+              tools: Array.isArray(event.tools) ? event.tools : []
             });
             return;
           }
@@ -2496,6 +3088,7 @@ export class AgentRuntime {
             : (totalTokens ?? lastPromptTokens)
         );
         const limitReached = Boolean(loopResult.limitReached ?? baseMetrics?.limitReached ?? false);
+        const limitReason = loopResult.limitReason ?? baseMetrics?.limitReason ?? null;
         const metrics = {
           ttftMs: baseMetrics?.ttftMs ?? null,
           thinkingMs: baseMetrics?.thinkingMs ?? null,
@@ -2516,7 +3109,8 @@ export class AgentRuntime {
           cacheCreationTokens: baseMetrics?.cacheCreationTokens ?? finalUsage?.cacheCreationTokens ?? null,
           cacheRate: baseMetrics?.cacheRate ?? computeCacheRate(promptTokens, cachedTokens, cacheReadTokens),
           toolRounds: loopResult.toolRounds,
-          limitReached
+          limitReached,
+          limitReason
         };
 
         if (finalUsage && typeof finalUsage === 'object') {
@@ -2617,6 +3211,7 @@ export class AgentRuntime {
           cacheHit: false,
           aborted: loopResult.aborted,
           limitReached,
+          limitReason,
           sessionId: state.sessionId,
           leafId
         };
@@ -3376,12 +3971,20 @@ export class AgentRuntime {
     const target = endpoint !== undefined && endpoint !== null && String(endpoint).trim() !== ''
       ? this._normalizeValidatedCdpEndpoint(String(endpoint).trim(), this._cdpConfig.allowNonLoopback)
       : undefined;
-    return this.cdpManager.connect(target);
+    const res = await this.cdpManager.connect(target);
+    if (this._deferredToolsEnabled) {
+      await this._rebuildWorkspaceContext();
+    }
+    return res;
   }
 
   async disconnectCdp() {
     await this._ensureInitialized();
-    return this.cdpManager.disconnect();
+    const res = await this.cdpManager.disconnect();
+    if (this._deferredToolsEnabled) {
+      await this._rebuildWorkspaceContext();
+    }
+    return res;
   }
 
   async selectCdpTab(tabIndex) {
@@ -4025,7 +4628,7 @@ export class AgentRuntime {
       let json = null;
       try { json = text ? JSON.parse(text) : null; } catch { /* ignore */ }
       if (!resp.ok) {
-        const msg = json?.error?.message || json?.message || text.slice(0, 200) || `HTTP ${resp.status}`;
+        const msg = redactSecrets(json?.error?.message || json?.message || text.slice(0, 200) || `HTTP ${resp.status}`);
         return { ok: false, status: resp.status, latencyMs, models: [], error: msg };
       }
       const list = Array.isArray(json?.data)
@@ -4509,6 +5112,270 @@ export class AgentRuntime {
     };
   }
 
+  _loadPersistedRuntimeSettings() {
+    const saved = this._readMetaJson(META_RUNTIME_SETTINGS_KEY, null);
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
+    if (saved.maxToolRounds !== undefined) {
+      const n = Number(saved.maxToolRounds);
+      if (Number.isFinite(n)) {
+        this.config.maxToolRounds = clampMaxToolRounds(n, this.config.maxToolRounds);
+      }
+    }
+    if (typeof saved.deferredToolsEnabled === 'boolean') {
+      this._deferredToolsEnabled = saved.deferredToolsEnabled;
+    }
+  }
+
+  _persistRuntimeSettings() {
+    this._writeMetaJson(META_RUNTIME_SETTINGS_KEY, {
+      maxToolRounds: this.config.maxToolRounds,
+      deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  async getRuntimeSettings() {
+    await this._ensureInitialized();
+    return {
+      maxToolRounds: this.config.maxToolRounds,
+      deferredToolsEnabled: Boolean(this._deferredToolsEnabled)
+    };
+  }
+
+  async updateRuntimeSettings(patch = {}) {
+    await this._ensureInitialized();
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      const err = new Error('Runtime settings patch must be an object.');
+      err.statusCode = 400;
+      err.code = 'INVALID_RUNTIME_SETTINGS';
+      throw err;
+    }
+
+    let nextMaxToolRounds = this.config.maxToolRounds;
+    if (patch.maxToolRounds !== undefined) {
+      if (
+        patch.maxToolRounds === null ||
+        patch.maxToolRounds === '' ||
+        typeof patch.maxToolRounds === 'boolean' ||
+        Array.isArray(patch.maxToolRounds)
+      ) {
+        const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
+        err.statusCode = 400;
+        err.code = 'INVALID_MAX_TOOL_ROUNDS';
+        throw err;
+      }
+      const n = Number(patch.maxToolRounds);
+      if (!Number.isFinite(n)) {
+        const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
+        err.statusCode = 400;
+        err.code = 'INVALID_MAX_TOOL_ROUNDS';
+        throw err;
+      }
+      nextMaxToolRounds = clampMaxToolRounds(n, this.config.maxToolRounds);
+    }
+
+    let nextDeferred = Boolean(this._deferredToolsEnabled);
+    if (patch.deferredToolsEnabled !== undefined) {
+      if (typeof patch.deferredToolsEnabled !== 'boolean') {
+        const err = new Error('deferredToolsEnabled must be a boolean.');
+        err.statusCode = 400;
+        err.code = 'INVALID_DEFERRED_TOOLS_SETTING';
+        throw err;
+      }
+      nextDeferred = patch.deferredToolsEnabled;
+    }
+
+    const deferredChanged = nextDeferred !== Boolean(this._deferredToolsEnabled);
+    this.config.maxToolRounds = nextMaxToolRounds;
+    this._deferredToolsEnabled = nextDeferred;
+    this._persistRuntimeSettings();
+
+    if (deferredChanged) {
+      await this._rebuildWorkspaceContext();
+    }
+
+    return {
+      ok: true,
+      maxToolRounds: this.config.maxToolRounds,
+      deferredToolsEnabled: Boolean(this._deferredToolsEnabled)
+    };
+  }
+
+  recordSessionTrace(sessionId, trace) {
+    const id = String(sessionId || '').trim() || 'default';
+    const sanitized = sanitizeTrace(trace);
+    let bucket = this._sessionTraces.get(id);
+    if (!bucket) {
+      bucket = [];
+      this._sessionTraces.set(id, bucket);
+    }
+    bucket.push(sanitized);
+    if (bucket.length > MAX_SESSION_TRACES) {
+      bucket.splice(0, bucket.length - MAX_SESSION_TRACES);
+    }
+    return sanitized;
+  }
+
+  async getSessionTraces(sessionId) {
+    await this._ensureInitialized();
+    const id = String(sessionId || '').trim() || 'default';
+    const traces = this._sessionTraces.get(id);
+    return {
+      sessionId: id,
+      traces: traces ? [...traces] : []
+    };
+  }
+
+  async clearSessionTraces(sessionId) {
+    await this._ensureInitialized();
+    const id = String(sessionId || '').trim() || 'default';
+    this._sessionTraces.delete(id);
+    return {
+      ok: true,
+      sessionId: id
+    };
+  }
+
+  async getContextBreakdown(sessionId) {
+    await this._ensureInitialized();
+    const id = String(sessionId || '').trim() || 'default';
+    let tree;
+    let activatedNames = null;
+    const existing = this._sessions.get(id);
+    if (existing) {
+      tree = existing.tree;
+      activatedNames = existing.activatedToolNames || null;
+    } else {
+      const existsInStore = typeof this.sessionStore.exists === 'function'
+        ? await this.sessionStore.exists(id)
+        : null;
+      tree = existsInStore === false
+        ? this._createUnpersistedSessionTree(id)
+        : await this.sessionStore.load(id);
+    }
+
+    const header = tree.getHeader?.() || {};
+    const sessionMode = header.mode === 'chat' ? 'chat' : 'project';
+    const modelMeta = this.usageTracker.getModelMeta(this.config.openAiModel);
+    const contextWindowTokens = Number(modelMeta?.contextWindowTokens ?? this.config.contextWindowTokens) || 128000;
+
+    // Prompt components (strip embedded contextFiles and longTermMemory blocks from systemPrompt to avoid double-counting)
+    const rawPrompt = sessionMode === 'chat' ? this._chatSystemPrompt : this.systemPrompt;
+    const memoryBlockText = this.memoryStore ? formatMemoriesPromptSection(this.memoryStore) : '';
+    const contextFilesText = sessionMode === 'chat'
+      ? ''
+      : this.contextFiles.map((f) => String(f?.content || '')).filter(Boolean).join('\n\n');
+    const strippedPrompt = String(rawPrompt || '')
+      .replace(MEMORY_BLOCK_STRIP_RE, '\n\n')
+      .replace(CONTEXT_FILES_SECTION_RE, '')
+      .trim();
+
+    const systemPromptTokens = estimateTextTokens(strippedPrompt);
+    const contextFilesTokens = estimateTextTokens(contextFilesText);
+    const longTermMemoryTokens = estimateTextTokens(memoryBlockText);
+
+    // Active vs deferred tools
+    let activeToolsList = [];
+    let deferredToolsList = [];
+    if (sessionMode === 'chat') {
+      activeToolsList = this._chatHookedTools;
+      deferredToolsList = [];
+    } else {
+      const baseActive = this._activeProjectHookedTools.length > 0
+        ? this._activeProjectHookedTools
+        : this._hookedTools;
+      const activeNameSet = new Set(baseActive.map((t) => t.name));
+      activeToolsList = [...baseActive];
+      if (activatedNames && activatedNames.size > 0) {
+        for (const name of activatedNames) {
+          if (activeNameSet.has(name)) continue;
+          const tool = this._hookedToolMap.get(name);
+          if (tool) {
+            activeNameSet.add(name);
+            activeToolsList.push(tool);
+          }
+        }
+      }
+      deferredToolsList = this._deferredTools.filter((t) => !activeNameSet.has(t.name));
+    }
+
+    const activeToolsTokens = estimateToolSchemaTokens(activeToolsList);
+    const deferredSavedTokens = estimateToolSchemaTokens(deferredToolsList);
+    const deferredToolNames = deferredToolsList.map((t) => t.name);
+
+    // Conversation, toolResults, and compaction messages from active context
+    const { messages } = tree.buildContext();
+    const conversationMsgs = [];
+    const toolResultMsgs = [];
+    const compactionMsgs = [];
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object') continue;
+      if (msg.role === 'toolResult' || msg.role === 'tool') {
+        toolResultMsgs.push(msg);
+      } else if (msg.role === 'compactionSummary') {
+        compactionMsgs.push(msg);
+      } else {
+        conversationMsgs.push(msg);
+      }
+    }
+
+    const conversationTokens = estimateTokens(conversationMsgs);
+    const toolResultsTokens = estimateTokens(toolResultMsgs);
+    const compactionTokens = estimateTokens(compactionMsgs);
+
+    // Extract last actual prompt/context token counts from the most recent assistant message
+    let lastPromptTokens = null;
+    let contextTokens = null;
+    const branch = tree.getBranch();
+    for (let i = branch.length - 1; i >= 0; i -= 1) {
+      const entry = branch[i];
+      if (entry?.type !== 'message' || entry.message?.role !== 'assistant') continue;
+      const m = entry.message;
+      const lp = m.metrics?.lastPromptTokens ?? m.usage?.promptTokens ?? m.metrics?.promptTokens ?? null;
+      const ct = m.metrics?.contextTokens ?? m.usage?.totalTokens ?? m.metrics?.totalTokens ?? null;
+      if (lp !== null || ct !== null) {
+        lastPromptTokens = typeof lp === 'number' ? lp : null;
+        contextTokens = typeof ct === 'number' ? ct : null;
+        break;
+      }
+    }
+
+    const rawSegments = [
+      { key: 'systemPrompt', label: 'System Prompt', tokens: systemPromptTokens },
+      { key: 'contextFiles', label: 'Context Files (AGENTS.md)', tokens: contextFilesTokens },
+      { key: 'longTermMemory', label: 'Long-Term Memory', tokens: longTermMemoryTokens },
+      { key: 'activeTools', label: 'Active Tools', tokens: activeToolsTokens },
+      { key: 'conversation', label: 'Conversation', tokens: conversationTokens },
+      { key: 'toolResults', label: 'Tool Results', tokens: toolResultsTokens },
+      { key: 'compaction', label: 'Compaction Summary', tokens: compactionTokens }
+    ];
+
+    const totalEstimatedTokens = rawSegments.reduce((sum, seg) => sum + seg.tokens, 0);
+    const pctDenominator = contextWindowTokens > 0
+      ? contextWindowTokens
+      : (totalEstimatedTokens > 0 ? totalEstimatedTokens : 1);
+
+    const segments = rawSegments.map((seg) => ({
+      key: seg.key,
+      label: seg.label,
+      tokens: seg.tokens,
+      pct: Math.min(100, Number(((seg.tokens / pctDenominator) * 100).toFixed(1)))
+    }));
+
+    return {
+      sessionId: id,
+      contextWindowTokens,
+      lastPromptTokens,
+      contextTokens,
+      totalEstimatedTokens,
+      deferredSavedTokens,
+      activeToolCount: activeToolsList.length,
+      deferredToolCount: deferredToolsList.length,
+      deferredToolNames,
+      segments
+    };
+  }
+
   /**
    * Return current runtime status summary.
    */
@@ -4563,6 +5430,10 @@ export class AgentRuntime {
       },
       toolCount: toolNames.length,
       tools: toolNames,
+      activeToolCount: this._activeProjectHookedTools.length || toolNames.length,
+      deferredToolCount: this._deferredToolNames.size,
+      maxToolRounds: this.config.maxToolRounds,
+      deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
       chatToolCount: this._chatHookedTools.length,
       chatTools: this._chatHookedTools.map((tool) => tool.name),
       enabledPacks: this.resolvedEnabledPacks.length ? this.resolvedEnabledPacks : this.enabledPacks,

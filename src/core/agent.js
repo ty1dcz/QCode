@@ -33,6 +33,8 @@ export class Agent {
    * @param {number} [options.maxToolRounds]
    * @param {(messages: import('../ai/types.js').AgentMessage[], signal?: AbortSignal) => Promise<import('../ai/types.js').AgentMessage[]> | import('../ai/types.js').AgentMessage[]} [options.transformContext]
    * @param {(messages: import('../ai/types.js').AgentMessage[]) => Promise<Array<Record<string, any>>> | Array<Record<string, any>>} [options.convertToLlm]
+   * @param {(name: string) => Promise<import('../ai/types.js').ToolDefinition | null | undefined> | import('../ai/types.js').ToolDefinition | null | undefined} [options.resolveToolByName]
+   * @param {(tools: import('../ai/types.js').ToolDefinition[]) => Promise<void> | void} [options.onActivateTools]
    * @param {number} [options.toolTimeoutMs]
    * @param {string} [options.cwd]
    */
@@ -40,6 +42,8 @@ export class Agent {
     this.maxToolRounds = options.maxToolRounds ?? 8;
     this.transformContext = options.transformContext;
     this.convertToLlm = options.convertToLlm;
+    this.resolveToolByName = options.resolveToolByName;
+    this.onActivateTools = options.onActivateTools;
     this.toolTimeoutMs = options.toolTimeoutMs;
     this.cwd = options.cwd ?? process.cwd();
 
@@ -144,6 +148,8 @@ export class Agent {
           maxToolRounds: this.maxToolRounds,
           transformContext: this.transformContext,
           convertToLlm: this.convertToLlm,
+          resolveToolByName: this.resolveToolByName,
+          onActivateTools: this.onActivateTools,
           toolTimeoutMs: this.toolTimeoutMs,
           cwd: this.cwd,
           getSteeringMessages: () => {

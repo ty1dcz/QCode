@@ -1301,6 +1301,44 @@ export function createAppServer({
         }
       }
 
+      // --- Runtime Settings ---
+      if (pathname === '/api/runtime/settings' && method === 'GET') {
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.getRuntimeSettings());
+      }
+
+      if (pathname === '/api/runtime/settings' && method === 'POST') {
+        const body = await readJsonBody(request);
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.updateRuntimeSettings(body));
+      }
+
+      // --- Session Context Breakdown & LLM Traces ---
+      const sessionContextBreakdownMatch = /^\/api\/sessions\/([^/]+)\/context-breakdown$/.exec(pathname);
+      if (sessionContextBreakdownMatch && method === 'GET') {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(sessionContextBreakdownMatch[1], 'session id');
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.getContextBreakdown(id));
+      }
+
+      const sessionTracesMatch = /^\/api\/sessions\/([^/]+)\/traces$/.exec(pathname);
+      if (sessionTracesMatch) {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(sessionTracesMatch[1], 'session id');
+        const rt = await getRuntime();
+        if (method === 'GET') {
+          return sendJson(response, 200, await rt.getSessionTraces(id));
+        }
+        if (method === 'DELETE') {
+          return sendJson(response, 200, await rt.clearSessionTraces(id));
+        }
+      }
+
       // --- Wave-1 Coding Agent APIs (Permissions, Approvals, Plan/Todo, Checkpoints, Processes, MCP) ---
       if (pathname === '/api/permissions' && method === 'GET') {
         const rt = await getRuntime();

@@ -58,6 +58,7 @@ describe('agentLoop', () => {
       'message_update', // toolcall_delta
       'message_update', // done
       'message_end',
+      'llm_trace',
       // Tool execution
       'tool_execution_start',
       'tool_execution_update',
@@ -72,6 +73,7 @@ describe('agentLoop', () => {
       'message_update', // text_delta 2
       'message_update', // done
       'message_end',
+      'llm_trace',
       'turn_end',
       'agent_end'
     ]);

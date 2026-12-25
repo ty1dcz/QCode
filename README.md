@@ -117,12 +117,13 @@ test/                       # node --test 单元与集成测试
 
 ## 5. 工具与扩展包
 
-4 个核心工具**始终启用**；4 个扩展包通过 `ENABLED_TOOL_PACKS` 按需开关（运行时自动挂载 `skills` 扩展后共 **29** 个工具：4 core + 24 pack + `load_skill`）：
+核心工具**始终启用**；4 个扩展包通过 `ENABLED_TOOL_PACKS` 按需开关。**project 模式**支持通过 `tool_search` 元工具按需延迟加载扩展工具（可在运行时设置中开关）；**chat 模式**严格保持 9 个工具不变。运行时另自动挂载 `skills` 扩展（`load_skill`）：
 
 | 分组 | 工具名称 | 说明 |
 | --- | --- | --- |
-| **Core（始终启用，4）** | `read`, `write`, `edit`, `run_command` | 精准读取（`offset`/`limit`、50 KB 截断提示）、写入（自动建父目录、200 KB 上限）、原子唯一匹配编辑（支持 `edits[]`）、PowerShell/sh 命令执行（支持 `AbortSignal` 与流式输出） |
-| **files（6 + 2 别名）** | `list_files`, `search_files`, `append_text_file`, `get_file_info`, `git_status`, `git_diff`（含兼容别名 `read_text_file`, `write_text_file`） | 目录浏览、内容搜索、追加文本、元信息、Git 状态与差异 |
+| **Core（始终启用）** | `read`, `write`, `edit`, `apply_patch`, `run_command` | 精准读取（`offset`/`limit`、50 KB 截断提示）、写入（自动建父目录、200 KB 上限）、原子唯一匹配编辑（支持 `edits[]`）、多文件容错原子补丁（`apply_patch`）、PowerShell/sh 命令执行（支持 `AbortSignal` 与流式输出） |
+| **元工具（按模式）** | `tool_search` | 仅 **project 模式**在启用延迟加载时挂载，用于按需检索并激活扩展工具 |
+| **files（6 + 2 别名）** | `list_files`, `search_files`, `append_text_file`, `get_file_info`, `git_status`, `git_diff`（含兼容别名 `read_text_file`, `write_text_file`） | 目录浏览、内容搜索（`search_files` 支持更快 ripgrep 自动发现与 `.gitignore` 感知回退搜索）、追加文本、元信息、Git 状态与差异 |
 | **web（3）** | `web_fetch`, `web_search`, `get_weather` | Playwright 无头 Chrome 渲染（可设 `renderJavaScript: false`）、DuckDuckGo 搜索、`wttr.in` 天气 |
 | **data（6）** | `get_current_time`, `calculator`, `read_json_file`, `write_json_file`, `read_csv_file`, `sqlite_query` | 时间、表达式计算、JSON/CSV 读写、`node:sqlite` 严格单语句只读查询（`SELECT`/`WITH`/`PRAGMA`） |
 | **cs-demo（7）** | `cs_demo_env`, `cs_demo_list`, `cs_demo_analyze`, `cs_demo_highlights`, `cs_demo_render_plan`, `cs_demo_render`, `cs_demo_probe` | CS2 `.dem` 环境检测、列表、解析、高光检测、安全录制计划、双引擎渲染与 `ffprobe` 校验 |
@@ -156,6 +157,11 @@ test/                       # node --test 单元与集成测试
 | `POST /api/sessions/:id/fork` | 从 `{ entryId }` 分叉为新会话 | `201 { sessionId, history, leafId }` |
 | `POST /api/sessions/:id/compact` | 按工具配对安全边界压缩上下文 `{ keepRecent? }` | `200 { compacted, entry, history, leafId }` |
 | `GET /api/sessions/:id/stats` | 会话遥测统计与曲线数据 | `200` stats 对象 |
+| `GET /api/sessions/:id/context-breakdown` | 会话上下文 Token 构成明细（检视器「上下文」标签） | `200` breakdown 对象 |
+| `GET /api/sessions/:id/traces` | 获取每轮 LLM Request Trace 诊断记录（检视器「统计」标签） | `200` traces 对象 |
+| `DELETE /api/sessions/:id/traces` | 清空指定会话的 LLM Request Trace 诊断记录 | `200 { ok: true }` |
+| `GET /api/runtime/settings` | 读取持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`） | `200` settings 对象 |
+| `POST /api/runtime/settings` | 更新并持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`） | `200` settings 对象 |
 | `GET /api/workspace/tree` | 工作区文件树（路径安全限制） | `200` tree 对象 |
 | `GET /api/workspace/file` | 读取工作区文本文件预览 | `200` file 对象 |
 | `GET /api/workspace/search` | 工作区子串搜索 | `200` matches 对象 |
@@ -165,13 +171,13 @@ test/                       # node --test 单元与集成测试
 | `GET /api/workspace/context` | 发现的 `AGENTS.md` 上下文文件 | `200` context 对象 |
 | `POST /api/terminal/exec` | 在工作区执行终端命令 | `200` exec 结果 |
 
-`POST /api/chat/stream` 使用 `data: <JSON>\n\n` 发送以下事件：`agent_start`、`turn_start`、`message_start`、`message_update`（含 `assistantMessageEvent: { type: "text_delta", delta }`）、`message_end`、`tool_execution_start` / `update` / `end`、`turn_end`、`agent_end`、`queue_update`、`done`、`error`。
+`POST /api/chat/stream` 使用 `data: <JSON>\n\n` 发送以下事件：`agent_start`、`turn_start`、`message_start`、`message_update`（含 `assistantMessageEvent: { type: "text_delta", delta }`）、`message_end`、`tool_execution_start` / `update` / `end`、`turn_end`、`agent_end`、`queue_update`、`loop_warning` / `loop_detected`、`done`、`error`。
 
 **Q** Web UI（对齐官方 `pi-web` 单侧栏极简布局）：
 - 单一左侧栏集成 **Sessions / Explorer / Git / Tools / Search** 顶部图标切换，支持折叠与拖拽分栏；顶部栏展示会话标题、工作区路径与 5 个图标操作按钮。
-- 底部 Composer 支持多行输入、`@file` 与 `/` 补全、流式 **Steer / Follow-up / Stop**、左下角向上弹出模型选择器、右下角上下文占用百分比进度条（`%/128k`）。
+- 底部 Composer 支持多行输入、`@file` 与 `/` 补全、流式 **Steer / Follow-up / Stop**、左下角向上弹出模型选择器、右下角上下文占用百分比进度条（`%/128k`）；触发重复调用或错误死循环检测（`loop_warning` / `loop_detected`）后提供一键 **「继续执行」** 按钮。
 - 每条回复下方展示 `TTFT`、`TPS`、供应商缓存命中率 `%`、Token 数、耗时与工具轮次。
-- 右侧多标签检视器集成代码预览、彩色 Git Diff、会话树分支/分叉、遥测曲线看板及上下文/技能预览；底部支持可折叠终端抽屉与 `Ctrl+K` 命令面板。
+- 右侧多标签检视器集成代码预览、彩色 Git Diff、会话树分支/分叉、**「统计」**标签遥测曲线与每轮 LLM Request Trace 诊断、**「上下文」**标签 Token 构成明细及技能预览；底部支持可折叠终端抽屉与 `Ctrl+K` 命令面板。
 
 ---
 
@@ -270,20 +276,28 @@ npm.cmd start
 
 或直接双击根目录的 [start-desktop.bat](start-desktop.bat)。支持无头自检：`npm.cmd run smoke-test`。完整说明（工作区切换、IPC 安全边界、`electron-builder` 打包）见 [desktop/README.md](desktop/README.md)。
 
-### 应用内更新（Private GitHub Releases）
+### 应用内更新（Public GitHub Releases）
 
-桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入私有 GitHub Releases，默认更新源指向 <https://github.com/ty1dcz/QCode>（仅安装后的桌面版启用检查、下载与覆盖安装）。
+当前版本为 **`1.0.1`**（本轮编码能力更新预计随 **`1.0.2`** 发布）。桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入 **Public** GitHub 仓库 <https://github.com/ty1dcz/QCode>（`private: false`，仅安装后的桌面版启用检查、下载与覆盖安装），**终端用户无需配置 GitHub PAT 即可直接检查、下载与更新**。
 
-1. **构建安装包与更新清单**（仓库根目录执行；先经 `scripts/prepare-installer.mjs` 按白名单暂存，再以 `--publish never` 打包）：
+#### 自动化发布（GitHub Actions）
+
+仓库已内置 [.github/workflows/release.yml](.github/workflows/release.yml)（`windows-latest` + Node.js 24）：
+
+- **触发方式**：推送与 `desktop/package.json` 版本号一致的 `v*` 标签（例如 `v1.0.1`、`v1.0.2`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选填写 `tag` 输入项）。
+- **自动校验与发布**：验证标签与 `desktop/package.json` 的 `version` 一致，执行 `npm run build:installer`（含白名单暂存与隐私审计），校验并自动创建正式 Release，上传以下 3 个产物：
+  - `Q-Setup-<v>-x64.exe`
+  - `Q-Setup-<v>-x64.exe.blockmap`
+  - `latest.yml`
+
+#### 手动本地打包与自建源配置
+
+1. **本地构建安装包与更新清单**（仓库根目录执行；先经 `scripts/prepare-installer.mjs` 按白名单暂存，再以 `--publish never` 打包至 `desktop/dist/`）：
    ```powershell
    npm.cmd run build:installer
    ```
-   产物输出至 `desktop/dist/`，包含以下 3 个文件：
-   - `Q-Setup-x.y.z-x64.exe`
-   - `Q-Setup-x.y.z-x64.exe.blockmap`
-   - `latest.yml`
-2. **发布 GitHub Release**：在仓库新建与 `desktop/package.json` 版本号对应的标签（如 `v1.0.0`），将上述 **3 个文件全部作为 Release 附件上传**并发布为正式（非草稿）Release。
-3. **客户端配置**：打开 **设置 → 软件更新**，填入具备 `Contents: Read` 权限的 Fine-grained 只读 GitHub PAT（或改用提供 `latest.yml` 的 Generic HTTPS 更新源；也可通过 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量提供）。
+2. **手动发布 Release（如需离线打包）**：在仓库新建与 `desktop/package.json` 对应的标签（如 `v1.0.1`），将上述 **3 个文件全部作为 Release 附件上传**并发布为正式（非草稿）Release。
+3. **客户端可选配置**：Public 仓库默认**免 Token** 更新；仅当切换为私有仓库 fork 或 Generic HTTPS 更新源时，才需在 **设置 → 软件更新** 填入具备 `Contents: Read` 权限的 Fine-grained 只读 GitHub PAT（或设置 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量）或填写提供 `latest.yml` 的 HTTPS 地址。
 4. **凭据安全**：保存的 Token 经 **Windows DPAPI**（Electron `safeStorage`）加密写入本地 `.agent-data/updater-token.dpapi`，绝不会写入仓库或打入安装包。
 
 ---

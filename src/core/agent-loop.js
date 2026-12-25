@@ -3,20 +3,96 @@ import { createAssistantMessage, createToolResultMessage } from '../ai/types.js'
 import { defaultConvertToLlm } from './context.js';
 
 const STEERING_SKIP_REASON = 'Skipped due to queued user steering.';
+const LOOP_SKIP_REASON = 'Skipped due to loop detection.';
+const LOOP_EXEMPT_TOOLS = new Set(['process_status']);
+const LOOP_WARNING_REPEAT_COUNT = 3;
+const LOOP_STOP_REPEAT_COUNT = 5;
+const LOOP_WARNING_ERROR_STREAK = 5;
+
+/**
+ * 递归规范化参数值：对象键按字典序排序、字符串压缩空白差异。
+ * @param {any} value
+ * @returns {any}
+ */
+function canonicalizeValue(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value.trim().replace(/\s+/g, ' ');
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (typeof value === 'object') {
+    /** @type {Record<string, any>} */
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return String(value);
+}
+
+/**
+ * 计算工具调用的确定性签名。
+ * @param {string} toolName
+ * @param {any} args
+ * @returns {string}
+ */
+function getToolCallSignature(toolName, args) {
+  try {
+    return `${String(toolName || '')}:${JSON.stringify(canonicalizeValue(args ?? {}))}`;
+  } catch {
+    return `${String(toolName || '')}:${String(args ?? '')}`;
+  }
+}
+
+/**
+ * 估算发送给模型的请求字符数（仅返回长度，不暴露原始内容）。
+ * @param {string} systemPrompt
+ * @param {any[]} llmMessages
+ * @param {any[]} roundTools
+ * @returns {number}
+ */
+function estimateRequestChars(systemPrompt, llmMessages, roundTools) {
+  try {
+    return JSON.stringify({
+      systemPrompt: systemPrompt || '',
+      messages: llmMessages || [],
+      tools: roundTools || []
+    }).length;
+  } catch {
+    return 0;
+  }
+}
 
 /**
  * @param {number} maxToolRounds
+ * @param {'max_rounds' | 'loop_detected'} [reason]
+ * @param {{ toolName?: string, count?: number }} [detail]
  * @returns {string}
  */
-function buildWrapUpInstruction(maxToolRounds) {
+function buildWrapUpInstruction(maxToolRounds, reason = 'max_rounds', detail = {}) {
+  if (reason === 'loop_detected') {
+    const toolLabel = detail.toolName ? ` "${detail.toolName}"` : '';
+    const countLabel = detail.count ? ` ${detail.count} times` : ' repeatedly';
+    return `Loop detection stopped this turn because tool${toolLabel} repeated${countLabel} with identical arguments or kept failing. Do NOT call any tools. Briefly explain what you attempted, why it appears stuck or blocked, your concrete findings so far, and the exact next step or question for the user.`;
+  }
   return `You have reached the per-turn tool-call limit (${maxToolRounds} rounds). Do NOT call any tools. Briefly summarize your concrete findings so far, key files read, changes made (if any), and the exact next step so the user can reply "继续" to keep going.`;
 }
 
 /**
  * @param {number} maxToolRounds
+ * @param {'max_rounds' | 'loop_detected'} [reason]
+ * @param {{ toolName?: string, count?: number }} [detail]
  * @returns {string}
  */
-function buildLimitFallbackText(maxToolRounds) {
+function buildLimitFallbackText(maxToolRounds, reason = 'max_rounds', detail = {}) {
+  if (reason === 'loop_detected') {
+    const toolLabel = detail.toolName ? `（${detail.toolName}）` : '';
+    const countLabel = detail.count ? `连续重复 ${detail.count} 次` : '重复调用';
+    return `检测到工具${toolLabel}${countLabel}循环，已自动暂停本轮执行。已完成的所有工具结果均已保留，请调整方向、排查阻塞原因或回复“继续”。`;
+  }
   return `已达到本轮工具调用上限（${maxToolRounds} 轮），已完成的所有工具结果均已保留。请回复“继续”，我将基于当前进度继续处理。`;
 }
 
@@ -149,6 +225,8 @@ async function drainQueue(getter) {
  * @property {(messages: import('../ai/types.js').AgentMessage[]) => Promise<Array<Record<string, any>>> | Array<Record<string, any>>} [convertToLlm]
  * @property {() => Promise<import('../ai/types.js').AgentMessage[]> | import('../ai/types.js').AgentMessage[]} [getSteeringMessages]
  * @property {() => Promise<import('../ai/types.js').AgentMessage[]> | import('../ai/types.js').AgentMessage[]} [getFollowUpMessages]
+ * @property {(name: string) => Promise<import('../ai/types.js').ToolDefinition | null | undefined> | import('../ai/types.js').ToolDefinition | null | undefined} [resolveToolByName]
+ * @property {(tools: import('../ai/types.js').ToolDefinition[]) => Promise<void> | void} [onActivateTools]
  * @property {number} [toolTimeoutMs]
  * @property {string} [cwd]
  */
@@ -168,7 +246,8 @@ async function drainQueue(getter) {
  *   metrics: import('../ai/types.js').AssistantMetrics,
  *   lastAssistantMessage: import('../ai/types.js').AssistantAgentMessage | null,
  *   aborted: boolean,
- *   limitReached: boolean
+ *   limitReached: boolean,
+ *   limitReason: 'max_rounds' | 'loop_detected' | null
  * }>}
  */
 export async function agentLoop(prompts, context, config, signal, emit = () => {}) {
@@ -189,11 +268,63 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   const convertToLlm = config?.convertToLlm ?? defaultConvertToLlm;
   const getSteeringMessages = config?.getSteeringMessages;
   const getFollowUpMessages = config?.getFollowUpMessages;
+  const resolveToolByName = typeof config?.resolveToolByName === 'function' ? config.resolveToolByName : null;
+  const onActivateTools = typeof config?.onActivateTools === 'function' ? config.onActivateTools : null;
   const toolTimeoutMs = config?.toolTimeoutMs;
   const reasoningEffort = config?.reasoningEffort;
   const cwd = config?.cwd ?? process.cwd();
 
-  const toolMap = new Map(tools.map((tool) => [tool.name, tool]));
+  /** @type {import('../ai/types.js').ToolDefinition[]} */
+  const activeTools = [...tools];
+  const toolMap = new Map(activeTools.map((tool) => [tool.name, tool]));
+
+  /**
+   * 运行中动态激活工具（去重后立即加入 activeTools / toolMap）。
+   * @param {Array<string | import('../ai/types.js').ToolDefinition>} entries
+   * @returns {Promise<string[]>}
+   */
+  const activateToolEntries = async (entries) => {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    /** @type {import('../ai/types.js').ToolDefinition[]} */
+    const newlyActivated = [];
+    /** @type {string[]} */
+    const activatedNames = [];
+    for (const entry of entries) {
+      /** @type {import('../ai/types.js').ToolDefinition | null | undefined} */
+      let toolDef = null;
+      if (typeof entry === 'string') {
+        const name = entry.trim();
+        if (!name || toolMap.has(name)) continue;
+        if (resolveToolByName) {
+          try {
+            toolDef = await resolveToolByName(name);
+          } catch {
+            toolDef = null;
+          }
+        }
+      } else if (entry && typeof entry === 'object' && typeof entry.name === 'string' && entry.name.trim()) {
+        toolDef = entry;
+      }
+      if (!toolDef || typeof toolDef !== 'object' || typeof toolDef.name !== 'string') continue;
+      const name = toolDef.name.trim();
+      if (!name || toolMap.has(name)) continue;
+      toolMap.set(name, toolDef);
+      activeTools.push(toolDef);
+      newlyActivated.push(toolDef);
+      activatedNames.push(name);
+    }
+    if (activatedNames.length > 0) {
+      if (onActivateTools) {
+        try {
+          await onActivateTools(newlyActivated);
+        } catch {
+          // Non-fatal activation callback error.
+        }
+      }
+      safeEmit({ type: 'tools_activated', tools: activatedNames });
+    }
+    return activatedNames;
+  };
 
   /** @param {import('../ai/types.js').AgentMessage[]} list */
   const appendMessages = (list) => {
@@ -217,7 +348,15 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   let lastAssistantMessage = null;
   let aborted = Boolean(signal?.aborted);
   let limitReached = false;
+  /** @type {'max_rounds' | 'loop_detected' | null} */
+  let limitReason = null;
   let agentEndedEmitted = false;
+  /** @type {string | null} */
+  let lastCallSignature = null;
+  let sameCallStreak = 0;
+  let consecutiveErrorStreak = 0;
+  /** @type {string | null} */
+  let pendingLoopNudge = null;
   const runStartAt = performance.now();
   /** @type {number | null} */
   let runFirstTokenAt = null;
@@ -252,6 +391,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
    * @param {string} opts.content
    * @param {number} opts.toolRounds
    * @param {boolean} [opts.limitReached]
+   * @param {'max_rounds' | 'loop_detected' | null} [opts.limitReason]
    * @returns {import('../ai/types.js').AssistantMetrics}
    */
   const buildMetrics = ({
@@ -265,7 +405,8 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     lastCompletionTokens: lc = u?.completionTokens ?? null,
     content,
     toolRounds: rounds,
-    limitReached: hitLimit = false
+    limitReached: hitLimit = false,
+    limitReason: reason = null
   }) => {
     const durationMs = Math.max(0, Math.round(endAt - startAt));
     const ttftMs = firstTokenAt !== null ? Math.max(0, Math.round(firstTokenAt - startAt)) : null;
@@ -328,14 +469,70 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     if (hitLimit) {
       m.limitReached = true;
     }
+    m.limitReason = reason;
     return m;
   };
 
   /**
-   * 当达到 maxToolRounds 时执行一次无工具收尾总结调用；内部提示词不会写入持久化消息列表。
+   * 发射单轮 LLM trace 遥测事件（不包含密钥或原始提示词文本）。
+   * @param {Object} opts
+   * @param {number} opts.roundNum
+   * @param {string} opts.roundStartedIso
+   * @param {import('../ai/types.js').AssistantMetrics} opts.roundMetrics
+   * @param {Record<string, any>} opts.meta
+   * @param {number} opts.approxRequestChars
+   * @param {number} opts.toolCount
+   * @param {import('../ai/types.js').AssistantAgentMessage | null} opts.assistantMessage
+   * @param {any} opts.roundError
+   * @param {'max_rounds' | 'loop_detected' | null} [opts.roundLimitReason]
+   */
+  const emitLlmTrace = ({
+    roundNum,
+    roundStartedIso,
+    roundMetrics,
+    meta,
+    approxRequestChars,
+    toolCount,
+    assistantMessage,
+    roundError,
+    roundLimitReason = null
+  }) => {
+    const cachedTokens = roundMetrics?.cachedTokens ?? null;
+    safeEmit({
+      type: 'llm_trace',
+      trace: {
+        id: `tr-${Date.now()}-${roundNum}`,
+        round: roundNum,
+        model: meta?.model || config?.model?.model || '',
+        startedAt: roundStartedIso,
+        durationMs: roundMetrics?.durationMs ?? 0,
+        ttftMs: roundMetrics?.ttftMs ?? null,
+        generationMs: roundMetrics?.generationMs ?? 0,
+        tps: roundMetrics?.tps ?? null,
+        tpsMode: roundMetrics?.tpsMode ?? 'e2e',
+        promptTokens: roundMetrics?.promptTokens ?? null,
+        completionTokens: roundMetrics?.completionTokens ?? null,
+        cachedTokens,
+        cacheRate: roundMetrics?.cacheRate ?? null,
+        cacheReported: cachedTokens !== null,
+        retryCount: meta?.retryCount || 0,
+        httpStatus: meta?.httpStatus ?? null,
+        requestChars: meta?.requestChars || approxRequestChars,
+        toolCount,
+        stopReason: assistantMessage?.stopReason || (roundError ? 'error' : null),
+        error: roundError ? String(roundError.message || roundError).slice(0, 300) : null,
+        limitReason: roundLimitReason
+      }
+    });
+  };
+
+  /**
+   * 当达到 maxToolRounds 或检测到重复循环时执行一次无工具收尾总结调用；内部提示词不会写入持久化消息列表。
+   * @param {'max_rounds' | 'loop_detected'} [reason]
+   * @param {{ toolName?: string, count?: number }} [detail]
    * @returns {Promise<void>}
    */
-  const runWrapUpTurn = async () => {
+  const runWrapUpTurn = async (reason = 'max_rounds', detail = {}) => {
     if (signal?.aborted) {
       aborted = true;
       return;
@@ -346,13 +543,17 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
 
     const wrapUpInstruction = {
       role: 'user',
-      content: buildWrapUpInstruction(maxToolRounds),
+      content: buildWrapUpInstruction(maxToolRounds, reason, detail),
       timestamp: Date.now()
     };
     const wrapUpSource = transformContext
       ? await transformContext([...messages, wrapUpInstruction], signal)
       : [...messages, wrapUpInstruction];
     const wrapUpMessages = await convertToLlm(wrapUpSource);
+    const wrapUpApproxChars = estimateRequestChars(systemPrompt, wrapUpMessages, []);
+    /** @type {Record<string, any>} */
+    let wrapUpMeta = {};
+    const wrapUpStartedIso = new Date().toISOString();
 
     let wrapUpMessage = createAssistantMessage({
       content: '',
@@ -376,7 +577,12 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         messages: wrapUpMessages,
         tools: [],
         systemPrompt,
-        signal
+        signal,
+        onMeta: (m) => {
+          if (m && typeof m === 'object') {
+            wrapUpMeta = { ...wrapUpMeta, ...m };
+          }
+        }
       };
       if (reasoningEffort !== undefined) {
         wrapUpStreamOpts.reasoningEffort = reasoningEffort;
@@ -449,23 +655,25 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     } catch (error) {
       if (isAbortError(error) || signal?.aborted) {
         aborted = true;
+        const wrapUpRoundMetrics = buildMetrics({
+          startAt: wrapUpStartAt,
+          firstTokenAt: wrapUpFirstTokenAt,
+          firstThinkingAt: wrapUpFirstThinkingAt,
+          lastThinkingAt: wrapUpLastThinkingAt,
+          endAt: performance.now(),
+          usage: wrapUpMessage.usage,
+          content: wrapUpMessage.content,
+          toolRounds,
+          limitReached: true,
+          limitReason: reason
+        });
         wrapUpMessage = createAssistantMessage({
           content: wrapUpMessage.content,
           toolCalls: [],
           usage: wrapUpMessage.usage,
           thinking: wrapUpThinking || wrapUpMessage.thinking,
           stopReason: 'aborted',
-          metrics: buildMetrics({
-            startAt: wrapUpStartAt,
-            firstTokenAt: wrapUpFirstTokenAt,
-            firstThinkingAt: wrapUpFirstThinkingAt,
-            lastThinkingAt: wrapUpLastThinkingAt,
-            endAt: performance.now(),
-            usage: wrapUpMessage.usage,
-            content: wrapUpMessage.content,
-            toolRounds,
-            limitReached: true
-          })
+          metrics: wrapUpRoundMetrics
         });
         if (wrapUpMessage.content || wrapUpMessage.thinking) {
           messages.push(wrapUpMessage);
@@ -473,59 +681,85 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
           lastAssistantMessage = wrapUpMessage;
         }
         safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+        emitLlmTrace({
+          roundNum: round,
+          roundStartedIso: wrapUpStartedIso,
+          roundMetrics: wrapUpRoundMetrics,
+          meta: wrapUpMeta,
+          approxRequestChars: wrapUpApproxChars,
+          toolCount: activeTools.length,
+          assistantMessage: wrapUpMessage,
+          roundError: error,
+          roundLimitReason: reason
+        });
         safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
         return;
       }
 
       const fallbackContent = wrapUpMessage.content?.trim()
         ? wrapUpMessage.content
-        : buildLimitFallbackText(maxToolRounds);
+        : buildLimitFallbackText(maxToolRounds, reason, detail);
+      const wrapUpRoundMetrics = buildMetrics({
+        startAt: wrapUpStartAt,
+        firstTokenAt: wrapUpFirstTokenAt,
+        firstThinkingAt: wrapUpFirstThinkingAt,
+        lastThinkingAt: wrapUpLastThinkingAt,
+        endAt: performance.now(),
+        usage: wrapUpMessage.usage,
+        content: fallbackContent,
+        toolRounds,
+        limitReached: true,
+        limitReason: reason
+      });
       wrapUpMessage = createAssistantMessage({
         content: fallbackContent,
         toolCalls: [],
         usage: wrapUpMessage.usage,
         thinking: wrapUpThinking || wrapUpMessage.thinking,
         stopReason: 'stop',
-        metrics: buildMetrics({
-          startAt: wrapUpStartAt,
-          firstTokenAt: wrapUpFirstTokenAt,
-          firstThinkingAt: wrapUpFirstThinkingAt,
-          lastThinkingAt: wrapUpLastThinkingAt,
-          endAt: performance.now(),
-          usage: wrapUpMessage.usage,
-          content: fallbackContent,
-          toolRounds,
-          limitReached: true
-        })
+        metrics: wrapUpRoundMetrics
       });
       messages.push(wrapUpMessage);
       newMessages.push(wrapUpMessage);
       lastAssistantMessage = wrapUpMessage;
       recordUsage(wrapUpMessage.usage);
       safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+      emitLlmTrace({
+        roundNum: round,
+        roundStartedIso: wrapUpStartedIso,
+        roundMetrics: wrapUpRoundMetrics,
+        meta: wrapUpMeta,
+        approxRequestChars: wrapUpApproxChars,
+        toolCount: activeTools.length,
+        assistantMessage: wrapUpMessage,
+        roundError: error,
+        roundLimitReason: reason
+      });
       safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
       return;
     }
 
     const wrapUpEndAt = performance.now();
     if (aborted) {
+      const wrapUpRoundMetrics = buildMetrics({
+        startAt: wrapUpStartAt,
+        firstTokenAt: wrapUpFirstTokenAt,
+        firstThinkingAt: wrapUpFirstThinkingAt,
+        lastThinkingAt: wrapUpLastThinkingAt,
+        endAt: wrapUpEndAt,
+        usage: wrapUpMessage.usage,
+        content: wrapUpMessage.content,
+        toolRounds,
+        limitReached: true,
+        limitReason: reason
+      });
       wrapUpMessage = createAssistantMessage({
         content: wrapUpMessage.content,
         toolCalls: [],
         usage: wrapUpMessage.usage,
         thinking: wrapUpThinking || wrapUpMessage.thinking,
         stopReason: 'aborted',
-        metrics: buildMetrics({
-          startAt: wrapUpStartAt,
-          firstTokenAt: wrapUpFirstTokenAt,
-          firstThinkingAt: wrapUpFirstThinkingAt,
-          lastThinkingAt: wrapUpLastThinkingAt,
-          endAt: wrapUpEndAt,
-          usage: wrapUpMessage.usage,
-          content: wrapUpMessage.content,
-          toolRounds,
-          limitReached: true
-        })
+        metrics: wrapUpRoundMetrics
       });
       if (wrapUpMessage.content || wrapUpMessage.thinking) {
         messages.push(wrapUpMessage);
@@ -533,13 +767,36 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         lastAssistantMessage = wrapUpMessage;
       }
       safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+      emitLlmTrace({
+        roundNum: round,
+        roundStartedIso: wrapUpStartedIso,
+        roundMetrics: wrapUpRoundMetrics,
+        meta: wrapUpMeta,
+        approxRequestChars: wrapUpApproxChars,
+        toolCount: activeTools.length,
+        assistantMessage: wrapUpMessage,
+        roundError: null,
+        roundLimitReason: reason
+      });
       safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
       return;
     }
 
     const finalContent = wrapUpMessage.content?.trim()
       ? wrapUpMessage.content
-      : buildLimitFallbackText(maxToolRounds);
+      : buildLimitFallbackText(maxToolRounds, reason, detail);
+    const wrapUpRoundMetrics = buildMetrics({
+      startAt: wrapUpStartAt,
+      firstTokenAt: wrapUpFirstTokenAt,
+      firstThinkingAt: wrapUpFirstThinkingAt,
+      lastThinkingAt: wrapUpLastThinkingAt,
+      endAt: wrapUpEndAt,
+      usage: wrapUpMessage.usage,
+      content: finalContent,
+      toolRounds,
+      limitReached: true,
+      limitReason: reason
+    });
     wrapUpMessage = createAssistantMessage({
       content: finalContent,
       toolCalls: [],
@@ -548,23 +805,24 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       errorMessage: wrapUpMessage.errorMessage,
       thinking: wrapUpThinking || wrapUpMessage.thinking,
       ts: wrapUpMessage.timestamp,
-      metrics: buildMetrics({
-        startAt: wrapUpStartAt,
-        firstTokenAt: wrapUpFirstTokenAt,
-        firstThinkingAt: wrapUpFirstThinkingAt,
-        lastThinkingAt: wrapUpLastThinkingAt,
-        endAt: wrapUpEndAt,
-        usage: wrapUpMessage.usage,
-        content: finalContent,
-        toolRounds,
-        limitReached: true
-      })
+      metrics: wrapUpRoundMetrics
     });
     messages.push(wrapUpMessage);
     newMessages.push(wrapUpMessage);
     lastAssistantMessage = wrapUpMessage;
     recordUsage(wrapUpMessage.usage);
     safeEmit({ type: 'message_end', role: 'assistant', message: wrapUpMessage });
+    emitLlmTrace({
+      roundNum: round,
+      roundStartedIso: wrapUpStartedIso,
+      roundMetrics: wrapUpRoundMetrics,
+      meta: wrapUpMeta,
+      approxRequestChars: wrapUpApproxChars,
+      toolCount: activeTools.length,
+      assistantMessage: wrapUpMessage,
+      roundError: null,
+      roundLimitReason: reason
+    });
     safeEmit({ type: 'turn_end', round, message: wrapUpMessage, toolResults: [] });
   };
 
@@ -594,7 +852,16 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       const transformed = transformContext
         ? await transformContext(messages.slice(), signal)
         : messages.slice();
-      const llmMessages = await convertToLlm(transformed);
+      const baseLlmMessages = await convertToLlm(transformed);
+      const llmMessages = pendingLoopNudge
+        ? [...baseLlmMessages, { role: 'user', content: pendingLoopNudge }]
+        : baseLlmMessages;
+      pendingLoopNudge = null;
+      const roundTools = activeTools.slice();
+      const approxRequestChars = estimateRequestChars(systemPrompt, llmMessages, roundTools);
+      /** @type {Record<string, any>} */
+      let roundMeta = {};
+      const roundStartedIso = new Date().toISOString();
 
       let assistantMessage = createAssistantMessage({
         content: '',
@@ -616,7 +883,17 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
 
       try {
         /** @type {Record<string, any>} */
-        const streamOpts = { messages: llmMessages, tools, systemPrompt, signal };
+        const streamOpts = {
+          messages: llmMessages,
+          tools: roundTools,
+          systemPrompt,
+          signal,
+          onMeta: (m) => {
+            if (m && typeof m === 'object') {
+              roundMeta = { ...roundMeta, ...m };
+            }
+          }
+        };
         if (reasoningEffort !== undefined) {
           streamOpts.reasoningEffort = reasoningEffort;
         }
@@ -701,43 +978,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         if (isAbortError(error) || signal?.aborted) {
           aborted = true;
           const endAt = performance.now();
-          assistantMessage = createAssistantMessage({
-            content: assistantMessage.content,
-            toolCalls: [],
-            usage: assistantMessage.usage,
-            thinking: accumulatedThinking || assistantMessage.thinking,
-            stopReason: 'aborted',
-            metrics: buildMetrics({
-              startAt: turnStartAt,
-              firstTokenAt,
-              firstThinkingAt,
-              lastThinkingAt,
-              endAt,
-              usage: assistantMessage.usage,
-              content: assistantMessage.content,
-              toolRounds
-            })
-          });
-          if (assistantMessage.content || assistantMessage.thinking) {
-            messages.push(assistantMessage);
-            newMessages.push(assistantMessage);
-            lastAssistantMessage = assistantMessage;
-          }
-          safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
-          messageEnded = true;
-          safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
-          break;
-        }
-
-        const endAt = performance.now();
-        assistantMessage = createAssistantMessage({
-          content: assistantMessage.content,
-          toolCalls: [],
-          usage: assistantMessage.usage,
-          thinking: accumulatedThinking || assistantMessage.thinking,
-          stopReason: 'error',
-          errorMessage: error?.message || String(error),
-          metrics: buildMetrics({
+          const roundMetrics = buildMetrics({
             startAt: turnStartAt,
             firstTokenAt,
             firstThinkingAt,
@@ -746,15 +987,85 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
             usage: assistantMessage.usage,
             content: assistantMessage.content,
             toolRounds
-          })
+          });
+          assistantMessage = createAssistantMessage({
+            content: assistantMessage.content,
+            toolCalls: [],
+            usage: assistantMessage.usage,
+            thinking: accumulatedThinking || assistantMessage.thinking,
+            stopReason: 'aborted',
+            metrics: roundMetrics
+          });
+          if (assistantMessage.content || assistantMessage.thinking) {
+            messages.push(assistantMessage);
+            newMessages.push(assistantMessage);
+            lastAssistantMessage = assistantMessage;
+          }
+          safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
+          messageEnded = true;
+          emitLlmTrace({
+            roundNum: round,
+            roundStartedIso,
+            roundMetrics,
+            meta: roundMeta,
+            approxRequestChars,
+            toolCount: roundTools.length,
+            assistantMessage,
+            roundError: error,
+            roundLimitReason: null
+          });
+          safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
+          break;
+        }
+
+        const endAt = performance.now();
+        const roundMetrics = buildMetrics({
+          startAt: turnStartAt,
+          firstTokenAt,
+          firstThinkingAt,
+          lastThinkingAt,
+          endAt,
+          usage: assistantMessage.usage,
+          content: assistantMessage.content,
+          toolRounds
+        });
+        assistantMessage = createAssistantMessage({
+          content: assistantMessage.content,
+          toolCalls: [],
+          usage: assistantMessage.usage,
+          thinking: accumulatedThinking || assistantMessage.thinking,
+          stopReason: 'error',
+          errorMessage: error?.message || String(error),
+          metrics: roundMetrics
         });
         safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
         messageEnded = true;
+        emitLlmTrace({
+          roundNum: round,
+          roundStartedIso,
+          roundMetrics,
+          meta: roundMeta,
+          approxRequestChars,
+          toolCount: roundTools.length,
+          assistantMessage,
+          roundError: error,
+          roundLimitReason: null
+        });
         safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
         throw error;
       }
 
       const turnEndAt = performance.now();
+      const roundMetrics = buildMetrics({
+        startAt: turnStartAt,
+        firstTokenAt,
+        firstThinkingAt,
+        lastThinkingAt,
+        endAt: turnEndAt,
+        usage: assistantMessage.usage,
+        content: assistantMessage.content,
+        toolRounds
+      });
       assistantMessage = createAssistantMessage({
         content: assistantMessage.content,
         toolCalls: assistantMessage.toolCalls,
@@ -763,16 +1074,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         errorMessage: assistantMessage.errorMessage,
         thinking: accumulatedThinking || assistantMessage.thinking,
         ts: assistantMessage.timestamp,
-        metrics: buildMetrics({
-          startAt: turnStartAt,
-          firstTokenAt,
-          firstThinkingAt,
-          lastThinkingAt,
-          endAt: turnEndAt,
-          usage: assistantMessage.usage,
-          content: assistantMessage.content,
-          toolRounds
-        })
+        metrics: roundMetrics
       });
 
       if (aborted) {
@@ -784,6 +1086,17 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         if (messageStarted && !messageEnded) {
           safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
         }
+        emitLlmTrace({
+          roundNum: round,
+          roundStartedIso,
+          roundMetrics,
+          meta: roundMeta,
+          approxRequestChars,
+          toolCount: roundTools.length,
+          assistantMessage,
+          roundError: null,
+          roundLimitReason: null
+        });
         safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
         break;
       }
@@ -793,6 +1106,17 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       lastAssistantMessage = assistantMessage;
       recordUsage(assistantMessage.usage);
       safeEmit({ type: 'message_end', role: 'assistant', message: assistantMessage });
+      emitLlmTrace({
+        roundNum: round,
+        roundStartedIso,
+        roundMetrics,
+        meta: roundMeta,
+        approxRequestChars,
+        toolCount: roundTools.length,
+        assistantMessage,
+        roundError: null,
+        roundLimitReason: null
+      });
 
       const toolCalls = Array.isArray(assistantMessage.toolCalls) ? assistantMessage.toolCalls : [];
 
@@ -817,7 +1141,8 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       if (toolRounds >= maxToolRounds) {
         safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
         limitReached = true;
-        await runWrapUpTurn();
+        limitReason = 'max_rounds';
+        await runWrapUpTurn('max_rounds');
         break;
       }
 
@@ -828,6 +1153,9 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       const midBatchSteering = [];
       /** @type {string | null} */
       let skipReason = null;
+      /** @type {{ toolName: string, count: number } | null} */
+      let loopStopDetail = null;
+      let lastNonSkippedToolName = '';
 
       for (const call of toolCalls) {
         safeEmit({
@@ -839,6 +1167,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
 
         /** @type {{ content: string, details: any, isError: boolean }} */
         let normalized;
+        let executedCall = false;
 
         if (skipReason) {
           normalized = {
@@ -854,6 +1183,8 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
             isError: true
           };
         } else {
+          executedCall = true;
+          lastNonSkippedToolName = call.name;
           const tool = toolMap.get(call.name);
           if (!tool || typeof tool.execute !== 'function') {
             normalized = {
@@ -867,6 +1198,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
               const rawResult = await tool.execute(call.arguments, {
                 signal: toolSignal,
                 cwd,
+                activateTools: activateToolEntries,
                 onUpdate: (partialResult) => {
                   safeEmit({
                     type: 'tool_execution_update',
@@ -892,6 +1224,10 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
           }
         }
 
+        if (executedCall && Array.isArray(normalized.details?.activateTools) && normalized.details.activateTools.length > 0) {
+          await activateToolEntries(normalized.details.activateTools);
+        }
+
         const toolResultMsg = createToolResultMessage({
           toolCallId: call.id,
           toolName: call.name,
@@ -915,6 +1251,31 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         safeEmit({ type: 'message_start', role: 'toolResult', message: toolResultMsg });
         safeEmit({ type: 'message_end', role: 'toolResult', message: toolResultMsg });
 
+        if (executedCall && !aborted && !LOOP_EXEMPT_TOOLS.has(call.name)) {
+          const signature = getToolCallSignature(call.name, call.arguments);
+          if (signature === lastCallSignature) {
+            sameCallStreak += 1;
+          } else {
+            lastCallSignature = signature;
+            sameCallStreak = 1;
+          }
+
+          if (sameCallStreak === LOOP_WARNING_REPEAT_COUNT) {
+            const warningMsg = `[Loop Detection] Tool "${call.name}" has been called ${sameCallStreak} times in a row with identical arguments. Try a different tool, path, or strategy, or explain the blocker to the user.`;
+            pendingLoopNudge = warningMsg;
+            safeEmit({
+              type: 'loop_warning',
+              toolName: call.name,
+              count: sameCallStreak,
+              reason: 'repeated_call',
+              message: warningMsg
+            });
+          } else if (sameCallStreak >= LOOP_STOP_REPEAT_COUNT && !loopStopDetail) {
+            loopStopDetail = { toolName: call.name, count: sameCallStreak };
+            skipReason = LOOP_SKIP_REASON;
+          }
+        }
+
         if (!aborted && !skipReason) {
           const queued = await drainQueue(getSteeringMessages);
           if (queued.length > 0) {
@@ -924,11 +1285,38 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         }
       }
 
+      if (!aborted && !loopStopDetail && midBatchSteering.length === 0 && toolResults.length > 0) {
+        if (toolResults.every((r) => r.isError)) {
+          consecutiveErrorStreak += 1;
+          if (consecutiveErrorStreak === LOOP_WARNING_ERROR_STREAK && !pendingLoopNudge) {
+            const toolLabel = lastNonSkippedToolName || toolResults[0]?.toolName || 'tool';
+            const warningMsg = `[Loop Detection] Tool calls have failed ${consecutiveErrorStreak} consecutive rounds (latest: "${toolLabel}"). Try a different tool, path, or strategy, or explain the blocker to the user.`;
+            pendingLoopNudge = warningMsg;
+            safeEmit({
+              type: 'loop_warning',
+              toolName: toolLabel,
+              count: consecutiveErrorStreak,
+              reason: 'consecutive_errors',
+              message: warningMsg
+            });
+          }
+        } else {
+          consecutiveErrorStreak = 0;
+        }
+      }
+
       if (midBatchSteering.length > 0) {
         appendMessages(midBatchSteering);
       }
 
       safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults });
+
+      if (loopStopDetail) {
+        limitReached = true;
+        limitReason = 'loop_detected';
+        await runWrapUpTurn('loop_detected', loopStopDetail);
+        break;
+      }
 
       if (aborted || signal?.aborted) {
         aborted = true;
@@ -947,11 +1335,12 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       lastCompletionTokens,
       content: lastAssistantMessage?.content || '',
       toolRounds,
-      limitReached
+      limitReached,
+      limitReason
     });
 
     agentEndedEmitted = true;
-    safeEmit({ type: 'agent_end', messages: newMessages, aborted, metrics, limitReached });
+    safeEmit({ type: 'agent_end', messages: newMessages, aborted, metrics, limitReached, limitReason });
 
     return {
       messages,
@@ -961,11 +1350,12 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       metrics,
       lastAssistantMessage,
       aborted,
-      limitReached
+      limitReached,
+      limitReason
     };
   } finally {
     if (!agentEndedEmitted) {
-      safeEmit({ type: 'agent_end', messages: newMessages, aborted });
+      safeEmit({ type: 'agent_end', messages: newMessages, aborted, limitReason });
     }
   }
 }

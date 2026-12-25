@@ -812,3 +812,37 @@ export function selectCdpTab(tabIndex) {
     body: { tabIndex },
   });
 }
+
+// --- Context Breakdown, LLM Traces & Runtime Settings API ---
+
+export function getContextBreakdown(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/context-breakdown`);
+}
+
+export function getSessionTraces(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/traces`);
+}
+
+export function clearSessionTraces(sessionId) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/traces`, {
+    method: 'DELETE',
+  });
+}
+
+export function getRuntimeSettings() {
+  return requestJson('/api/runtime/settings');
+}
+
+export function saveRuntimeSettings(patch = {}) {
+  const body = {};
+  if (patch && typeof patch === 'object') {
+    if (patch.maxToolRounds !== undefined) body.maxToolRounds = patch.maxToolRounds;
+    if (patch.deferredToolsEnabled !== undefined) {
+      body.deferredToolsEnabled = Boolean(patch.deferredToolsEnabled);
+    }
+  }
+  return requestJson('/api/runtime/settings', {
+    method: 'POST',
+    body,
+  });
+}

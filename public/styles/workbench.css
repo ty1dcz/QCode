@@ -3414,3 +3414,494 @@
     font-size: 10.5px;
   }
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   10. CONTEXT BREAKDOWN, LLM TRACE DIAGNOSTICS, LIMIT CONTINUE & RUNTIME SETTINGS
+   ══════════════════════════════════════════════════════════════════════ */
+
+.context-usage-label {
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+  transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.context-usage-label:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.context-usage-label:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Context Breakdown Card (#pane-context) */
+.ctx-breakdown-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.ctx-breakdown-head {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ctx-breakdown-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ctx-breakdown-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--success-border);
+  background: var(--success-soft);
+  color: var(--ok);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ctx-breakdown-body {
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ctx-breakdown-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.ctx-breakdown-total {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ctx-breakdown-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  gap: 1px;
+}
+
+.ctx-breakdown-seg {
+  height: 100%;
+  min-width: 0;
+  transition: width 0.18s ease;
+}
+
+.ctx-breakdown-seg.seg-systemPrompt { background: var(--accent); }
+.ctx-breakdown-seg.seg-contextFiles { background: var(--followup); }
+.ctx-breakdown-seg.seg-longTermMemory { background: var(--steer); }
+.ctx-breakdown-seg.seg-activeTools { background: var(--warning); }
+.ctx-breakdown-seg.seg-conversation { background: var(--ok); }
+.ctx-breakdown-seg.seg-toolResults { background: var(--danger); }
+.ctx-breakdown-seg.seg-compaction { background: var(--text-muted); }
+
+.ctx-breakdown-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ctx-breakdown-row {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ctx-breakdown-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.ctx-breakdown-dot.seg-systemPrompt { background: var(--accent); }
+.ctx-breakdown-dot.seg-contextFiles { background: var(--followup); }
+.ctx-breakdown-dot.seg-longTermMemory { background: var(--steer); }
+.ctx-breakdown-dot.seg-activeTools { background: var(--warning); }
+.ctx-breakdown-dot.seg-conversation { background: var(--ok); }
+.ctx-breakdown-dot.seg-toolResults { background: var(--danger); }
+.ctx-breakdown-dot.seg-compaction { background: var(--text-muted); }
+
+.ctx-breakdown-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-breakdown-tokens {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.ctx-breakdown-pct {
+  min-width: 38px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.ctx-breakdown-tools-meta {
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ctx-breakdown-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.ctx-breakdown-error {
+  font-size: 11.5px;
+  color: var(--danger);
+  line-height: 1.5;
+}
+
+/* LLM Trace Diagnostics Card (#pane-stats) */
+.trace-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: none;
+}
+
+.trace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.trace-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.trace-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trace-item {
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  box-shadow: none;
+}
+
+.trace-item.is-error {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.trace-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.trace-item-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.trace-round {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.trace-model {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.trace-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.trace-badge.is-ok {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--ok);
+}
+
+.trace-badge.is-warn {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warn, var(--warning));
+}
+
+.trace-badge.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.trace-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 9px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.trace-metric-strong {
+  color: var(--text-secondary);
+}
+
+.trace-metric-cache-hit {
+  color: var(--ok);
+}
+
+.trace-error {
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--danger-border);
+  background: var(--bg-surface);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.trace-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 4px 0;
+}
+
+/* Limit Reached / Loop Detected Continue Bar (chat.js) */
+.limit-continue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: none;
+}
+
+.limit-continue-bar.is-loop {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.limit-continue-text {
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.limit-continue-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  box-shadow: none;
+}
+
+.limit-continue-btn:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.limit-continue-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Runtime & Tool Strategy Card (palette.js Settings) */
+.runtime-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: none;
+}
+
+.runtime-settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.runtime-settings-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.runtime-settings-input-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.runtime-settings-number {
+  width: 78px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+
+.runtime-settings-number:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.runtime-settings-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.runtime-settings-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.runtime-settings-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.runtime-settings-feedback {
+  font-size: 11.5px;
+  color: var(--ok);
+}
+
+.runtime-settings-feedback.is-error {
+  color: var(--danger);
+}

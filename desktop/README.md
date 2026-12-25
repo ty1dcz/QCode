@@ -49,9 +49,18 @@ npx electron . --smoke-test
 
 ## In-App Updates & Releasing
 
-Packaged builds integrate in-app updates via `updater.cjs` and `electron-updater` (dev mode and `--smoke-test` disable update checks/downloads). The default feed in `package.json` (`build.publish`) targets the private GitHub repository `https://github.com/ty1dcz/QCode`.
+Current version is **`1.0.1`** (upcoming **`1.0.2`** after the current coding-agent wave). Packaged builds integrate **tokenless in-app updates** via `updater.cjs` and `electron-updater` (dev mode and `--smoke-test` disable update checks/downloads). The default feed in `package.json` (`build.publish`) targets the **public** GitHub repository `https://github.com/ty1dcz/QCode` (`private: false`), so end users do **not** need a GitHub PAT to check, download, or install updates.
 
-### Release Build (`--publish never`)
+### Automated Release (GitHub Actions)
+
+`../.github/workflows/release.yml` automates Windows x64 builds and publishing on `windows-latest` with Node.js 24:
+- **Triggers**: Push a `v*` tag matching `desktop/package.json` `version` (e.g. `v1.0.1`, upcoming `v1.0.2`), or run manually via `workflow_dispatch` (optional `tag` input).
+- **Pipeline**: Validates `tag == v<version>`, runs `npm ci` for root and `desktop/`, executes `npm run build:installer` (allowlist staging + privacy audit + NSIS build), verifies all 3 outputs, and publishes a non-draft GitHub Release uploading:
+  - `Q-Setup-<v>-x64.exe` — NSIS x64 installer
+  - `Q-Setup-<v>-x64.exe.blockmap` — differential update map
+  - `latest.yml` — `electron-updater` version and SHA-512 manifest
+
+### Manual Local Release Build (`--publish never`)
 
 `desktop/package.json` configures `electron-builder` with:
 
@@ -65,18 +74,25 @@ From the repository root, build a clean privacy-audited Windows installer (runs 
 npm.cmd run build:installer
 ```
 
-This writes the 3 required release artifacts to `desktop/dist/` (version `x.y.z` comes from `desktop/package.json`):
-- `Q-Setup-x.y.z-x64.exe` — NSIS x64 installer
-- `Q-Setup-x.y.z-x64.exe.blockmap` — differential update map
-- `latest.yml` — `electron-updater` version and SHA-512 manifest
+This writes the same 3 required release artifacts (`Q-Setup-<v>-x64.exe`, `.blockmap`, `latest.yml`) to `desktop/dist/` (version `<v>` comes from `desktop/package.json`).
 
 ### Publishing & Client Setup
 
-1. Create a non-draft GitHub Release under a matching tag (e.g. `v1.0.0`) on `https://github.com/ty1dcz/QCode` and upload all **3** artifacts above as Release assets.
-2. In the installed app, open **设置 → 软件更新** and configure either:
-   - **GitHub Releases**: owner/repo (`ty1dcz/QCode`) + a Fine-grained read-only PAT with `Contents: Read` (or set `GH_TOKEN` / `GITHUB_TOKEN` in the environment).
+1. For automated releases, bump `desktop/package.json` (e.g. to `1.0.2`) and push the matching tag (`v1.0.2`), or trigger `workflow_dispatch`. For manual releases, create a non-draft GitHub Release on `https://github.com/ty1dcz/QCode` and upload all **3** artifacts above.
+2. End users on the public `ty1dcz/QCode` feed (`private: false`) update directly with **no PAT required**. In **设置 → 软件更新**, optional configuration is only needed for private forks or custom feeds:
+   - **GitHub Releases**: custom owner/repo + optional Fine-grained read-only PAT with `Contents: Read` (or `GH_TOKEN` / `GITHUB_TOKEN` env var).
    - **Generic HTTPS feed**: an `https://` URL serving `latest.yml` (loopback `http://127.0.0.1` / `localhost` allowed for local testing).
-3. Saved tokens are encrypted at rest with Windows DPAPI (`safeStorage`) in `.agent-data/updater-token.dpapi` and are never committed to the repository or bundled into the installer. Note that `quitAndInstall(false, true)` stops the backend child process first and runs the NSIS installer with auto-relaunch.
+3. Any saved token is encrypted at rest with Windows DPAPI (`safeStorage`) in `.agent-data/updater-token.dpapi` and is never committed to the repository or bundled into the installer. Note that `quitAndInstall(false, true)` stops the backend child process first and runs the NSIS installer with auto-relaunch.
+
+## Upcoming 1.0.2 Backend Capabilities
+
+The bundled backend (`resources/app-server`) ships the following coding-agent upgrades in this wave:
+- Multi-file tolerant atomic `apply_patch` tool and faster ripgrep discovery / `.gitignore`-aware fallback search.
+- Project-mode deferred tool loading via the `tool_search` meta-tool (`chat` mode remains strictly 9 tools).
+- Context token breakdown view (`GET /api/sessions/:id/context-breakdown`, Inspector 「上下文」 tab).
+- Per-round LLM Request Trace diagnostics (`GET/DELETE /api/sessions/:id/traces`, Inspector 「统计」 tab).
+- Repeated-call / error loop detection (`loop_warning` / `loop_detected`) with a one-click 「继续执行」 button.
+- Persisted runtime settings (`GET/POST /api/runtime/settings`: `maxToolRounds` 10–200, `deferredToolsEnabled`).
 
 ## Packaging (`electron-builder`)
 

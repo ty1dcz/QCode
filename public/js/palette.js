@@ -4,9 +4,11 @@ import {
   getCdpStatus,
   getHealth,
   getPermissions,
+  getRuntimeSettings,
   getWorkspaceTree,
   listMcpServers,
   listSessions,
+  saveRuntimeSettings,
   setPermissionMode,
 } from './api.js';
 import { getState, setState, showToast, subscribe } from './state.js';
@@ -305,6 +307,28 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   let sessionsFetching = false;
   let settingsLoading = false;
   let settingsError = '';
+
+  let runtimeSettings = { maxToolRounds: 60, deferredToolsEnabled: true };
+  let runtimeDraft = { maxToolRounds: '60', deferredToolsEnabled: true };
+  let runtimeDraftDirty = false;
+  let runtimeBusy = false;
+  let runtimeMessage = '';
+  let runtimeMessageIsError = false;
+
+  function syncRuntimeDraft(data) {
+    if (!data || typeof data !== 'object') return;
+    const maxRounds = Number(data.maxToolRounds);
+    const normalizedRounds = Number.isFinite(maxRounds) ? Math.round(maxRounds) : 60;
+    const deferred = data.deferredToolsEnabled !== false;
+    runtimeSettings = {
+      maxToolRounds: normalizedRounds,
+      deferredToolsEnabled: deferred,
+    };
+    if (!runtimeDraftDirty) {
+      runtimeDraft.maxToolRounds = String(normalizedRounds);
+    }
+    runtimeDraft.deferredToolsEnabled = deferred;
+  }
 
   const hasDesktopUpdater =
     typeof window !== 'undefined' &&
@@ -1365,6 +1389,104 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     mcpCard.appendChild(mcpRow);
     agentSection.appendChild(mcpCard);
 
+    // Runtime & Tool Strategy card
+    const runtimeCard = createEl('div', 'settings-kv runtime-settings-card');
+    runtimeCard.appendChild(createEl('span', 'settings-k', '运行与工具策略'));
+
+    const roundsRow = createEl('div', 'runtime-settings-row');
+    const roundsLabel = createEl('label', 'runtime-settings-field');
+    roundsLabel.appendChild(createEl('span', '', '单轮最大工具轮数'));
+    const roundsInputGroup = createEl('div', 'runtime-settings-input-group');
+    const roundsInput = createEl('input', 'runtime-settings-number');
+    roundsInput.type = 'number';
+    roundsInput.min = '10';
+    roundsInput.max = '200';
+    roundsInput.step = '1';
+    roundsInput.disabled = runtimeBusy;
+    roundsInput.value = String(runtimeDraft.maxToolRounds);
+    roundsInput.setAttribute('aria-label', '单轮最大工具轮数 (10-200)');
+    roundsInput.addEventListener('input', () => {
+      runtimeDraft.maxToolRounds = roundsInput.value;
+      runtimeDraftDirty = true;
+    });
+
+    const saveRoundsBtn = createEl('button', 'ghost-button small-button', runtimeBusy ? '保存中…' : '保存');
+    saveRoundsBtn.type = 'button';
+    saveRoundsBtn.disabled = runtimeBusy;
+    saveRoundsBtn.addEventListener('click', async () => {
+      const parsed = Number(runtimeDraft.maxToolRounds);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 10 || parsed > 200) {
+        runtimeMessage = '请输入 10–200 之间的整数轮数。';
+        runtimeMessageIsError = true;
+        renderSettings();
+        return;
+      }
+      runtimeBusy = true;
+      runtimeMessage = '';
+      runtimeMessageIsError = false;
+      renderSettings();
+      try {
+        const res = await saveRuntimeSettings({ maxToolRounds: parsed });
+        runtimeDraftDirty = false;
+        syncRuntimeDraft(res || { maxToolRounds: parsed, deferredToolsEnabled: runtimeSettings.deferredToolsEnabled });
+        runtimeMessage = `已保存：单轮最大工具轮数 ${runtimeSettings.maxToolRounds}`;
+        runtimeMessageIsError = false;
+        showToast(runtimeMessage, 'success', 1800);
+      } catch (err) {
+        runtimeMessage = `保存失败：${err?.message || '未知错误'}`;
+        runtimeMessageIsError = true;
+        showToast(runtimeMessage, 'error');
+      } finally {
+        runtimeBusy = false;
+        if (getState('settingsOpen')) renderSettings();
+      }
+    });
+
+    roundsInputGroup.append(roundsInput, saveRoundsBtn);
+    roundsRow.append(roundsLabel, roundsInputGroup);
+    runtimeCard.appendChild(roundsRow);
+
+    const deferRow = createEl('label', 'runtime-settings-toggle');
+    const deferCb = document.createElement('input');
+    deferCb.type = 'checkbox';
+    deferCb.disabled = runtimeBusy;
+    deferCb.checked = Boolean(runtimeSettings.deferredToolsEnabled);
+    deferCb.addEventListener('change', async () => {
+      const nextVal = deferCb.checked;
+      runtimeBusy = true;
+      runtimeMessage = '';
+      runtimeMessageIsError = false;
+      renderSettings();
+      try {
+        const res = await saveRuntimeSettings({ deferredToolsEnabled: nextVal });
+        syncRuntimeDraft(res || { maxToolRounds: runtimeSettings.maxToolRounds, deferredToolsEnabled: nextVal });
+        runtimeMessage = runtimeSettings.deferredToolsEnabled
+          ? '已开启按需延迟加载低频工具包。'
+          : '已关闭按需延迟加载低频工具包。';
+        runtimeMessageIsError = false;
+        showToast(runtimeMessage, 'success', 1800);
+      } catch (err) {
+        runtimeMessage = `切换失败：${err?.message || '未知错误'}`;
+        runtimeMessageIsError = true;
+        showToast(runtimeMessage, 'error');
+      } finally {
+        runtimeBusy = false;
+        if (getState('settingsOpen')) renderSettings();
+      }
+    });
+    deferRow.append(deferCb, createEl('span', '', '按需延迟加载低频工具包（cs-demo / cdp）'));
+    runtimeCard.appendChild(deferRow);
+
+    runtimeCard.appendChild(
+      createEl('div', 'runtime-settings-hint', '轮数范围 10–200（默认 60）。开启延迟加载后，仅在需要时激活低频工具以节省上下文 Token。')
+    );
+    if (runtimeMessage) {
+      runtimeCard.appendChild(
+        createEl('div', `runtime-settings-feedback${runtimeMessageIsError ? ' is-error' : ''}`, runtimeMessage)
+      );
+    }
+    agentSection.appendChild(runtimeCard);
+
     settingsBody.appendChild(agentSection);
 
     // Section 2: Appearance / Theme
@@ -1473,11 +1595,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     settingsError = '';
     if (getState('settingsOpen')) renderSettings();
     try {
-      const [healthRes, permRes, mcpRes, cdpRes] = await Promise.allSettled([
+      const [healthRes, permRes, mcpRes, cdpRes, runtimeRes] = await Promise.allSettled([
         getHealth(),
         getPermissions(),
         listMcpServers(),
         getCdpStatus(),
+        getRuntimeSettings(),
       ]);
       const nextPatch = {};
       if (healthRes.status === 'fulfilled' && healthRes.value && typeof healthRes.value === 'object') {
@@ -1515,6 +1638,9 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           tabs,
           tabCount: Number.isFinite(Number(raw.tabCount)) ? Number(raw.tabCount) : tabs.length,
         };
+      }
+      if (runtimeRes.status === 'fulfilled' && runtimeRes.value && typeof runtimeRes.value === 'object') {
+        syncRuntimeDraft(runtimeRes.value);
       }
       if (Object.keys(nextPatch).length > 0) {
         setState(nextPatch);

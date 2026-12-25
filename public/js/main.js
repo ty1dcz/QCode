@@ -4060,11 +4060,11 @@ function boot() {
     if (contextUsageLabel) {
       contextUsageLabel.textContent = `${displayPct}%/${ctxLabel}`;
       if (usedTokens <= 0) {
-        contextUsageLabel.title = `上下文占用：0 / ${ctxWindow.toLocaleString('en-US')} tokens`;
+        contextUsageLabel.title = `上下文占用：0 / ${ctxWindow.toLocaleString('en-US')} tokens（点击查看上下文拆解）`;
       } else if (isLegacyEstimate) {
-        contextUsageLabel.title = `上下文估算（旧会话按累计 token 折算）约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens`;
+        contextUsageLabel.title = `上下文估算（旧会话按累计 token 折算）约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens（点击查看上下文拆解）`;
       } else {
-        contextUsageLabel.title = `当前上下文约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens`;
+        contextUsageLabel.title = `当前上下文约 ${usedTokens.toLocaleString('en-US')} / ${ctxWindow.toLocaleString('en-US')} tokens（点击查看上下文拆解）`;
       }
     }
     if (contextProgressFill) {
@@ -4263,6 +4263,9 @@ function boot() {
         inspector?.refreshStats();
       }
     }
+    if (isSameSession && getState('rightTab') === 'context') {
+      inspector?.refreshContextBreakdown?.();
+    }
     if (gitRes.status === 'fulfilled' && gitRes.value) {
       setState({ git: gitRes.value });
     }
@@ -4407,6 +4410,7 @@ function boot() {
 
     if (getState('rightTab') === 'tree') inspector?.refreshTree();
     if (getState('rightTab') === 'stats') inspector?.refreshStats();
+    if (getState('rightTab') === 'context') inspector?.refreshContextBreakdown?.();
     composer?.setStatus('就绪');
 
     if (!skipWorkspaceSync) {
@@ -4727,12 +4731,43 @@ function boot() {
       case 'message_update':
         if (event.message?.role === 'assistant') composer?.setStatus('正在生成回复…');
         break;
+      case 'llm_trace':
+        if (event.trace) {
+          inspector?.appendLiveTrace?.(event.trace);
+        } else if (getState('rightOpen') && getState('rightTab') === 'stats') {
+          inspector?.refreshTraces?.();
+        }
+        break;
+      case 'loop_warning': {
+        const msg = event.message || '检测到重复调用/连续失败，已提示模型切换策略…';
+        composer?.setStatus(msg);
+        break;
+      }
+      case 'tools_activated': {
+        const list = Array.isArray(event.tools) ? event.tools.filter(Boolean).map(String) : [];
+        if (list.length > 0) {
+          const preview = list.slice(0, 2).join('、');
+          showToast(`已按需激活工具：${preview}${list.length > 2 ? ' 等' : ''}`, 'info', 2600);
+        }
+        if (getState('rightOpen') && getState('rightTab') === 'context') {
+          inspector?.refreshContextBreakdown?.();
+        }
+        break;
+      }
       case 'error':
         composer?.setStatus(`出错：${event.error || event.message || '未知错误'}`);
         break;
       case 'done':
         if (event.leafId) setState({ leafId: event.leafId });
-        composer?.setStatus('就绪');
+        if (event.limitReached === true) {
+          composer?.setStatus(
+            event.limitReason === 'loop_detected'
+              ? '检测到重复工具调用打转，已暂停总结'
+              : '已达到单轮工具调用上限，已整理当前进度'
+          );
+        } else {
+          composer?.setStatus('就绪');
+        }
         break;
       default:
         break;
@@ -5010,6 +5045,10 @@ function boot() {
       if (getState('isStreaming')) return;
       handleSend(prompt);
     },
+    onContinueTurn: () => {
+      if (getState('isStreaming')) return;
+      void handleSend('继续');
+    },
     onForkFromEntry: (entryId) => handleFork(entryId),
     onBranchToEntry: (entryId) => handleBranch(entryId),
     onPreviewArtifact: (artifact) => {
@@ -5224,6 +5263,26 @@ function boot() {
     openInspectorTab('tree');
     inspector?.refreshTree();
   });
+
+  if (contextUsageLabel) {
+    contextUsageLabel.setAttribute('role', 'button');
+    contextUsageLabel.tabIndex = 0;
+    contextUsageLabel.style.cursor = 'pointer';
+    if (!contextUsageLabel.title) {
+      contextUsageLabel.title = '点击查看上下文拆解';
+    }
+    const openContextBreakdown = () => {
+      openInspectorTab('context');
+      inspector?.refreshContext();
+    };
+    contextUsageLabel.addEventListener('click', openContextBreakdown);
+    contextUsageLabel.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        openContextBreakdown();
+      }
+    });
+  }
 
   // Project Workspaces Popover (anchored to #workspace-path or explorer + button)
   let workspacePopoverEl = null;

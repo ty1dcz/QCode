@@ -473,11 +473,19 @@ describe('Scheme A session modes (pure chat vs project)', () => {
       const projCall = mockModel.calls[2];
       const projToolNames = extractToolNames(projCall.tools);
       assert.ok(projToolNames.length > 9, 'Project mode must expose full tool set');
-      for (const expected of ['read', 'write', 'edit', 'run_command', 'load_skill', 'calculator', 'memory_save']) {
+      for (const expected of ['read', 'write', 'edit', 'apply_patch', 'run_command', 'load_skill', 'calculator', 'memory_save', 'tool_search']) {
         assert.ok(projToolNames.includes(expected), `Project mode must expose tool "${expected}"`);
       }
       assert.ok(projToolNames.some((n) => n.startsWith('git_')), 'Project mode must expose git_* tools');
-      assert.ok(projToolNames.some((n) => n.startsWith('cs_demo_')), 'Project mode must expose cs_demo_* tools');
+      assert.ok(
+        !projToolNames.some((n) => n.startsWith('cs_demo_')),
+        'Project mode defers cs_demo_* tools behind tool_search by default',
+      );
+      const projBreakdown = await runtime.getContextBreakdown(projCreated.sessionId);
+      assert.ok(
+        projBreakdown.deferredToolNames.some((n) => n.startsWith('cs_demo_')),
+        'Project mode must keep cs_demo_* tools available as deferred tools',
+      );
 
       const projPrompt = projCall.systemPrompt || '';
       assert.ok(projPrompt.includes(agentsSentinel), 'Project prompt must include AGENTS.md content');

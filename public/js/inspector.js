@@ -20,6 +20,9 @@ import {
   getSessionStats,
   getWorkspaceSkills,
   getWorkspaceContext,
+  getContextBreakdown,
+  getSessionTraces,
+  clearSessionTraces,
 } from './api.js';
 import { renderMarkdown, attachCopyHandler } from './markdown.js';
 
@@ -748,6 +751,18 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
   let treeSeq = 0;
   let statsSeq = 0;
   let contextSeq = 0;
+  let tracesSeq = 0;
+  let breakdownSeq = 0;
+
+  let currentTraces = [];
+  let tracesLoading = false;
+  let tracesError = '';
+  let tracesSessionId = '';
+
+  let currentBreakdown = null;
+  let breakdownLoading = false;
+  let breakdownError = '';
+  let breakdownSessionId = '';
 
   let currentDiffPath = '';
   let diffSelectEl = null;
@@ -1477,6 +1492,290 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
 
   // --- 4. Telemetry & Cache Dashboard Tab (#pane-stats) ---
 
+  const BREAKDOWN_SEGMENT_LABELS = {
+    systemPrompt: '系统提示词',
+    contextFiles: '上下文文件',
+    longTermMemory: '长期记忆',
+    activeTools: '激活工具',
+    conversation: '对话历史',
+    toolResults: '工具结果',
+    compaction: '压缩摘要',
+  };
+
+  function formatTraceError(err) {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    if (typeof err === 'object') {
+      const parts = [];
+      if (err.message) parts.push(String(err.message));
+      if (err.cause) {
+        const causeStr = typeof err.cause === 'string'
+          ? err.cause
+          : (err.cause?.message || formatSnippet(err.cause, 140));
+        if (causeStr && !parts.includes(causeStr)) parts.push(`cause: ${causeStr}`);
+      }
+      if (!parts.length) return formatSnippet(err, 220);
+      return parts.join(' · ');
+    }
+    return String(err);
+  }
+
+  function buildTraceItemNode(trace) {
+    const t = trace && typeof trace === 'object' ? trace : {};
+    const statusNum = Number(t.httpStatus);
+    const hasHttpStatus = Number.isFinite(statusNum) && statusNum > 0;
+    const isErr = Boolean(t.error) || (hasHttpStatus && statusNum >= 400);
+
+    const item = el('div', `trace-item${isErr ? ' is-error' : ''}`);
+
+    const top = el('div', 'trace-item-top');
+    const idGroup = el('div', 'trace-item-id');
+    const roundLabel = Number.isFinite(Number(t.round)) ? `R${t.round}` : 'R?';
+    idGroup.appendChild(el('span', 'trace-round', roundLabel));
+    const modelText = String(t.model || 'unknown');
+    const modelEl = el('span', 'trace-model', modelText);
+    modelEl.title = modelText;
+    idGroup.appendChild(modelEl);
+
+    const badges = el('div', 'trace-badges');
+    if (hasHttpStatus) {
+      const cls = statusNum >= 400 ? 'is-danger' : 'is-ok';
+      badges.appendChild(el('span', `trace-badge ${cls}`, String(statusNum)));
+    } else if (isErr) {
+      badges.appendChild(el('span', 'trace-badge is-danger', 'ERR'));
+    }
+    const retries = Number(t.retryCount || 0);
+    if (Number.isFinite(retries) && retries > 0) {
+      badges.appendChild(el('span', 'trace-badge is-warn', `重试×${retries}`));
+    }
+    if (t.limitReason) {
+      const limitText = t.limitReason === 'loop_detected' ? '循环暂停' : '轮数上限';
+      badges.appendChild(el('span', 'trace-badge is-warn', limitText));
+    }
+    if (Number.isFinite(Number(t.toolCount)) && Number(t.toolCount) > 0) {
+      badges.appendChild(el('span', 'trace-badge', `${Number(t.toolCount)} 工具`));
+    }
+
+    top.append(idGroup, badges);
+    item.appendChild(top);
+
+    const metrics = el('div', 'trace-metrics');
+    const addMetric = (label, cls = '', title = '') => {
+      const span = el('span', cls, label);
+      if (title) span.title = title;
+      metrics.appendChild(span);
+    };
+
+    if (Number.isFinite(Number(t.ttftMs)) && t.ttftMs !== null) {
+      addMetric(`TTFT ${formatMs(Number(t.ttftMs)) || `${Math.round(Number(t.ttftMs))}ms`}`);
+    }
+    if (Number.isFinite(Number(t.tps)) && Number(t.tps) > 0) {
+      const isE2e = t.tpsMode === 'e2e';
+      addMetric(
+        `${isE2e ? '均速' : 'TPS'} ${Number(t.tps).toFixed(1)}`,
+        'trace-metric-strong',
+        isE2e ? '按总耗时计算的端到端均速 (tok/s)' : '按生成阶段计算的流式 TPS (tok/s)'
+      );
+    }
+    if (Number.isFinite(Number(t.durationMs)) && t.durationMs !== null) {
+      addMetric(`耗时 ${formatMs(Number(t.durationMs)) || `${Math.round(Number(t.durationMs))}ms`}`);
+    }
+
+    if (t.promptTokens !== null && t.promptTokens !== undefined || t.completionTokens !== null && t.completionTokens !== undefined) {
+      addMetric(`入 ${formatCompactNum(t.promptTokens ?? 0)} / 出 ${formatCompactNum(t.completionTokens ?? 0)}`);
+    }
+
+    if (t.cacheReported === false) {
+      addMetric('缓存 未返回', '', '上游接口未在 usage 中返回缓存字段');
+    } else if (t.cacheReported === true || Number.isFinite(Number(t.cacheRate))) {
+      const rawRate = Number(t.cacheRate);
+      const pct = Number.isFinite(rawRate)
+        ? (rawRate <= 1 && rawRate > 0 ? rawRate * 100 : rawRate)
+        : (Number(t.promptTokens) > 0 && Number.isFinite(Number(t.cachedTokens))
+          ? (Number(t.cachedTokens) / Number(t.promptTokens)) * 100
+          : 0);
+      const pctStr = pct === 0 || pct === 100 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+      const cachedTok = Number(t.cachedTokens || 0);
+      const cacheText = pct > 0 && cachedTok > 0
+        ? `缓存 ${pctStr} (${formatCompactNum(cachedTok)})`
+        : `缓存 ${pctStr}`;
+      addMetric(
+        cacheText,
+        pct > 0 ? 'trace-metric-cache-hit' : '',
+        pct > 0 ? '上游前缀缓存命中' : '上游接口明确返回 cached_tokens = 0'
+      );
+    } else {
+      addMetric('缓存 未返回', '', '上游接口未在 usage 中返回缓存字段');
+    }
+
+    if (Number.isFinite(Number(t.requestChars)) && Number(t.requestChars) > 0) {
+      addMetric(`请求 ${formatCompactNum(t.requestChars)}字`);
+    }
+    if (t.stopReason) {
+      addMetric(`stop:${t.stopReason}`);
+    }
+
+    if (metrics.childElementCount > 0) {
+      item.appendChild(metrics);
+    }
+
+    const errText = formatTraceError(t.error);
+    if (errText) {
+      item.appendChild(el('div', 'trace-error', errText));
+    }
+
+    return item;
+  }
+
+  function buildTraceSection() {
+    const card = el('div', 'trace-card');
+    card.dataset.traceCard = 'true';
+
+    const head = el('div', 'trace-header');
+    const left = el('div', 'trace-header-left');
+    left.appendChild(el('span', '', '请求 Trace 诊断'));
+    left.appendChild(el('span', 'pane-meta', `${currentTraces.length} 条`));
+
+    const actions = el('div', 'trace-header-actions');
+    const refreshBtn = el('button', 'ghost-button small-button', '刷新');
+    refreshBtn.type = 'button';
+    refreshBtn.title = '刷新请求 Trace';
+    refreshBtn.disabled = tracesLoading;
+    refreshBtn.addEventListener('click', () => refreshTraces());
+
+    const clearBtn = el('button', 'ghost-button small-button', '清空');
+    clearBtn.type = 'button';
+    clearBtn.title = '清空当前会话 Trace 记录';
+    clearBtn.disabled = tracesLoading || !getState('sessionId') || currentTraces.length === 0;
+    clearBtn.addEventListener('click', async () => {
+      const sid = getState('sessionId');
+      if (!sid) return;
+      clearBtn.disabled = true;
+      try {
+        await clearSessionTraces(sid);
+        if (sid === getState('sessionId')) {
+          currentTraces = [];
+          tracesError = '';
+          updateTraceMount();
+        }
+        showToast('已清空请求 Trace 记录', 'success', 1600);
+      } catch (error) {
+        showToast(`清空 Trace 失败：${error.message || '未知错误'}`, 'error');
+        clearBtn.disabled = false;
+      }
+    });
+
+    actions.append(refreshBtn, clearBtn);
+    head.append(left, actions);
+    card.appendChild(head);
+
+    if (!getState('sessionId')) {
+      card.appendChild(el('div', 'trace-empty', '暂无活跃会话。'));
+      return card;
+    }
+
+    if (tracesError) {
+      card.appendChild(el('div', 'trace-error', tracesError));
+      return card;
+    }
+
+    if (tracesLoading && currentTraces.length === 0) {
+      card.appendChild(el('div', 'trace-empty', '正在加载请求 Trace…'));
+      return card;
+    }
+
+    if (!currentTraces.length) {
+      card.appendChild(el('div', 'trace-empty', '当前会话暂无 LLM 请求 Trace，发起对话后自动记录。'));
+      return card;
+    }
+
+    const list = el('div', 'trace-list');
+    // Show most recent calls first.
+    const ordered = [...currentTraces].reverse().slice(0, 50);
+    for (const trace of ordered) {
+      list.appendChild(buildTraceItemNode(trace));
+    }
+    card.appendChild(list);
+    return card;
+  }
+
+  function updateTraceMount() {
+    const pane = panes.stats;
+    if (!pane) return;
+    const existing = pane.querySelector('[data-trace-card="true"]');
+    const nextCard = buildTraceSection();
+    if (existing && existing.parentNode) {
+      existing.replaceWith(nextCard);
+      return;
+    }
+    const wrap = pane.querySelector('.stats-wrap');
+    if (wrap) {
+      wrap.appendChild(nextCard);
+    }
+  }
+
+  async function refreshTraces(sessionIdOverride) {
+    const sessionId = sessionIdOverride || getState('sessionId');
+    if (!sessionId) {
+      currentTraces = [];
+      tracesError = '';
+      tracesLoading = false;
+      tracesSessionId = '';
+      updateTraceMount();
+      return;
+    }
+    const seq = ++tracesSeq;
+    tracesLoading = true;
+    tracesError = '';
+    if (tracesSessionId !== sessionId) {
+      currentTraces = [];
+      tracesSessionId = sessionId;
+    }
+    updateTraceMount();
+
+    try {
+      const data = await getSessionTraces(sessionId);
+      if (seq !== tracesSeq || sessionId !== getState('sessionId')) return;
+      currentTraces = Array.isArray(data?.traces) ? data.traces : [];
+      tracesError = '';
+    } catch (error) {
+      if (seq !== tracesSeq || sessionId !== getState('sessionId')) return;
+      tracesError = error?.message || '获取请求 Trace 失败';
+    } finally {
+      if (seq === tracesSeq) {
+        tracesLoading = false;
+        updateTraceMount();
+      }
+    }
+  }
+
+  function appendLiveTrace(trace) {
+    if (!trace || typeof trace !== 'object') return;
+    const sid = getState('sessionId');
+    if (sid && tracesSessionId && tracesSessionId !== sid) {
+      currentTraces = [];
+      tracesSessionId = sid;
+    } else if (sid && !tracesSessionId) {
+      tracesSessionId = sid;
+    }
+    tracesError = '';
+    const traceId = trace.id;
+    const existingIdx = traceId
+      ? currentTraces.findIndex((item) => item && item.id === traceId)
+      : -1;
+    if (existingIdx >= 0) {
+      currentTraces = currentTraces.map((item, i) => (i === existingIdx ? trace : item));
+    } else {
+      currentTraces = [...currentTraces, trace];
+      if (currentTraces.length > 200) {
+        currentTraces = currentTraces.slice(-200);
+      }
+    }
+    if (panes.stats && !panes.stats.hidden) {
+      updateTraceMount();
+    }
+  }
+
   function buildKpiCard(label, valueText, subText, accentClass = '') {
     const card = el('div', `kpi-card${accentClass ? ` ${accentClass}` : ''}`);
     card.appendChild(el('div', 'kpi-label', label));
@@ -1521,7 +1820,23 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     pane.appendChild(header);
 
     if (turns === 0 && series.length === 0 && totalTokens === 0) {
-      renderEmptyState(pane, ICONS.chart(), '暂无遥测数据', '完成一轮对话后，这里将实时显示 TTFT、TPS、缓存命中率与工具调用分布。');
+      const wrap = el('div', 'stats-wrap');
+      const box = el('div', 'pane-empty');
+      const ic = el('div');
+      ic.style.marginBottom = '8px';
+      ic.style.opacity = '0.55';
+      ic.style.display = 'inline-flex';
+      ic.appendChild(ICONS.chart());
+      const t = el('div', '', '暂无遥测数据');
+      t.style.color = 'var(--text-secondary)';
+      t.style.fontWeight = '600';
+      t.style.marginBottom = '4px';
+      const d = el('div', '', '完成一轮对话后，这里将实时显示 TTFT、TPS、缓存命中率与工具调用分布。');
+      d.style.fontSize = '12px';
+      d.style.color = 'var(--text-muted)';
+      box.append(ic, t, d);
+      wrap.append(box, buildTraceSection());
+      pane.appendChild(wrap);
       return;
     }
 
@@ -1626,6 +1941,7 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     }
 
     wrap.appendChild(toolCard);
+    wrap.appendChild(buildTraceSection());
     pane.appendChild(wrap);
   }
 
@@ -1634,22 +1950,51 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     if (!pane) return;
     const sessionId = sessionIdOverride || getState('sessionId');
     if (!sessionId) {
+      currentTraces = [];
+      tracesError = '';
+      tracesSessionId = '';
       renderEmptyState(pane, ICONS.chart(), '暂无活跃会话', '选择会话后可查看性能与缓存统计。');
       return;
     }
 
     const seq = ++statsSeq;
+    const myTraceSeq = ++tracesSeq;
+    tracesLoading = true;
+    tracesError = '';
+    if (tracesSessionId !== sessionId) {
+      currentTraces = [];
+      tracesSessionId = sessionId;
+    }
     if (!pane.querySelector('.stats-kpi-grid')) {
       renderLoadingState(pane, '正在汇总性能统计…');
     }
 
     try {
-      const data = await getSessionStats(sessionId);
+      const [statsRes, tracesRes] = await Promise.allSettled([
+        getSessionStats(sessionId),
+        getSessionTraces(sessionId),
+      ]);
       if (seq !== statsSeq) return;
-      setState({ stats: data });
-      renderStatsData(data);
+
+      if (myTraceSeq === tracesSeq) {
+        if (tracesRes.status === 'fulfilled') {
+          currentTraces = Array.isArray(tracesRes.value?.traces) ? tracesRes.value.traces : [];
+          tracesError = '';
+        } else {
+          tracesError = tracesRes.reason?.message || '获取请求 Trace 失败';
+        }
+        tracesLoading = false;
+      }
+
+      if (statsRes.status === 'fulfilled') {
+        setState({ stats: statsRes.value });
+        renderStatsData(statsRes.value);
+      } else {
+        renderErrorState(pane, statsRes.reason?.message || '获取会话统计失败', () => refreshStats(sessionId));
+      }
     } catch (error) {
       if (seq !== statsSeq) return;
+      tracesLoading = false;
       renderErrorState(pane, error.message || '获取会话统计失败', () => refreshStats(sessionId));
     }
   }
@@ -1799,6 +2144,190 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     return btn;
   }
 
+  function buildContextBreakdownCard() {
+    const card = el('div', 'ctx-breakdown-card');
+    card.dataset.ctxBreakdownCard = 'true';
+
+    const head = el('div', 'ctx-breakdown-head');
+    const headLeft = el('div', 'ctx-breakdown-head-left');
+    headLeft.appendChild(el('span', '', '上下文构成拆解'));
+    const savedTokens = Number(currentBreakdown?.deferredSavedTokens || 0);
+    if (Number.isFinite(savedTokens) && savedTokens > 0) {
+      const savedBadge = el(
+        'span',
+        'ctx-breakdown-saved-badge',
+        `已节省 ~${formatCompactNum(savedTokens)} tok`
+      );
+      const deferredNames = Array.isArray(currentBreakdown?.deferredToolNames)
+        ? currentBreakdown.deferredToolNames
+        : [];
+      if (deferredNames.length > 0) {
+        savedBadge.title = `按需延迟加载节省约 ${formatNum(savedTokens)} tokens：${deferredNames.join(', ')}`;
+      } else {
+        savedBadge.title = `按需延迟加载低频工具包节省约 ${formatNum(savedTokens)} tokens`;
+      }
+      headLeft.appendChild(savedBadge);
+    }
+    head.append(headLeft, makeIconRefreshButton('刷新上下文拆解', () => refreshContextBreakdown()));
+    card.appendChild(head);
+
+    const body = el('div', 'ctx-breakdown-body');
+    const sessionId = getState('sessionId');
+    if (!sessionId) {
+      body.appendChild(el('div', 'ctx-breakdown-empty', '暂无活跃会话，发送消息后可查看上下文 Token 构成拆解。'));
+      card.appendChild(body);
+      return card;
+    }
+
+    if (breakdownError) {
+      body.appendChild(el('div', 'ctx-breakdown-error', `拆解加载失败：${breakdownError}`));
+      card.appendChild(body);
+      return card;
+    }
+
+    if (breakdownLoading && !currentBreakdown) {
+      body.appendChild(el('div', 'ctx-breakdown-empty', '正在计算上下文构成…'));
+      card.appendChild(body);
+      return card;
+    }
+
+    if (!currentBreakdown) {
+      body.appendChild(el('div', 'ctx-breakdown-empty', '点击右上角刷新以读取当前会话上下文拆解。'));
+      card.appendChild(body);
+      return card;
+    }
+
+    const b = currentBreakdown;
+    const windowTok = Number(b.contextWindowTokens || 0);
+    const contextTok = Number(b.contextTokens ?? b.totalEstimatedTokens ?? 0);
+    const lastPromptTok = Number(b.lastPromptTokens || 0);
+    const totalEstTok = Number(b.totalEstimatedTokens || 0);
+    const segments = Array.isArray(b.segments) ? b.segments : [];
+
+    const summaryRow = el('div', 'ctx-breakdown-summary');
+    const totalSpan = el(
+      'span',
+      'ctx-breakdown-total',
+      windowTok > 0
+        ? `${formatCompactNum(contextTok)} / ${formatCompactNum(windowTok)}`
+        : `估算 ${formatCompactNum(totalEstTok || contextTok)} tok`
+    );
+    const rightMeta = lastPromptTok > 0
+      ? `上轮实测 ${formatCompactNum(lastPromptTok)} tok`
+      : `本地估算 ${formatCompactNum(totalEstTok)} tok`;
+    summaryRow.append(totalSpan, el('span', '', rightMeta));
+    body.appendChild(summaryRow);
+
+    // Stacked proportion bar
+    const bar = el('div', 'ctx-breakdown-bar');
+    bar.setAttribute('role', 'img');
+    bar.setAttribute('aria-label', '上下文 Token 占比条');
+    for (const seg of segments) {
+      const pctVal = Number(seg?.pct || 0);
+      const tokVal = Number(seg?.tokens || 0);
+      if (tokVal <= 0 && pctVal <= 0) continue;
+      const key = String(seg.key || 'other');
+      const segEl = el('div', `ctx-breakdown-seg seg-${key}`);
+      const widthPct = Math.max(pctVal > 0 ? pctVal : 0, tokVal > 0 ? 1.5 : 0);
+      segEl.style.width = `${widthPct.toFixed(2)}%`;
+      const label = seg.label || BREAKDOWN_SEGMENT_LABELS[key] || key;
+      segEl.title = `${label}：${formatNum(tokVal)} tok (${pctVal.toFixed(1)}%)`;
+      bar.appendChild(segEl);
+    }
+    body.appendChild(bar);
+
+    // Per-segment legend rows
+    if (segments.length > 0) {
+      const rows = el('div', 'ctx-breakdown-rows');
+      for (const seg of segments) {
+        const key = String(seg.key || 'other');
+        const label = seg.label || BREAKDOWN_SEGMENT_LABELS[key] || key;
+        const tokVal = Number(seg.tokens || 0);
+        const pctVal = Number(seg.pct || 0);
+        const row = el('div', 'ctx-breakdown-row');
+        row.title = `${label}：约 ${formatNum(tokVal)} tokens`;
+        const dot = el('span', `ctx-breakdown-dot seg-${key}`);
+        const labelEl = el('span', 'ctx-breakdown-label', label);
+        const tokEl = el('span', 'ctx-breakdown-tokens', formatCompactNum(tokVal));
+        const pctEl = el('span', 'ctx-breakdown-pct', `${pctVal >= 10 || pctVal === 0 ? Math.round(pctVal) : pctVal.toFixed(1)}%`);
+        row.append(dot, labelEl, tokEl, pctEl);
+        rows.appendChild(row);
+      }
+      body.appendChild(rows);
+    }
+
+    // Active vs Deferred tool count row
+    const activeCount = Number(b.activeToolCount || 0);
+    const deferredCount = Number(b.deferredToolCount || 0);
+    const deferredNames = Array.isArray(b.deferredToolNames) ? b.deferredToolNames : [];
+    const toolsMeta = el('div', 'ctx-breakdown-tools-meta');
+    const countsText = `激活工具 ${activeCount} · 延迟工具 ${deferredCount}`;
+    const countsEl = el('span', '', countsText);
+    if (deferredNames.length > 0) {
+      countsEl.title = `延迟加载工具：${deferredNames.join(', ')}`;
+    }
+    toolsMeta.appendChild(countsEl);
+    if (savedTokens > 0) {
+      const savedText = el('span', 'ctx-breakdown-saved-badge', `已节省 ~${formatCompactNum(savedTokens)} tok`);
+      toolsMeta.appendChild(savedText);
+    }
+    body.appendChild(toolsMeta);
+
+    card.appendChild(body);
+    return card;
+  }
+
+  function updateContextBreakdownMount() {
+    const pane = panes.context;
+    if (!pane || contextMode !== 'overview') return;
+    const existing = pane.querySelector('[data-ctx-breakdown-card="true"]');
+    const nextCard = buildContextBreakdownCard();
+    if (existing && existing.parentNode) {
+      existing.replaceWith(nextCard);
+      return;
+    }
+    const wrap = pane.querySelector('.context-wrap');
+    if (wrap) {
+      wrap.prepend(nextCard);
+    }
+  }
+
+  async function refreshContextBreakdown(sessionIdOverride) {
+    const sessionId = sessionIdOverride || getState('sessionId');
+    if (!sessionId) {
+      currentBreakdown = null;
+      breakdownError = '';
+      breakdownLoading = false;
+      breakdownSessionId = '';
+      updateContextBreakdownMount();
+      return;
+    }
+
+    const seq = ++breakdownSeq;
+    breakdownLoading = true;
+    breakdownError = '';
+    if (breakdownSessionId !== sessionId) {
+      currentBreakdown = null;
+      breakdownSessionId = sessionId;
+    }
+    updateContextBreakdownMount();
+
+    try {
+      const data = await getContextBreakdown(sessionId);
+      if (seq !== breakdownSeq || sessionId !== getState('sessionId')) return;
+      currentBreakdown = data && typeof data === 'object' ? data : null;
+      breakdownError = '';
+    } catch (error) {
+      if (seq !== breakdownSeq || sessionId !== getState('sessionId')) return;
+      breakdownError = error?.message || '获取上下文拆解失败';
+    } finally {
+      if (seq === breakdownSeq) {
+        breakdownLoading = false;
+        updateContextBreakdownMount();
+      }
+    }
+  }
+
   function renderContextOverview(pane) {
     pane.textContent = '';
 
@@ -1816,6 +2345,9 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     pane.appendChild(header);
 
     const wrap = el('div', 'context-wrap');
+
+    // Card 0: Context Token Breakdown
+    wrap.appendChild(buildContextBreakdownCard());
 
     // Card 1: Enabled Tool Packs Summary
     const packCard = el('div', 'context-card');
@@ -1943,16 +2475,40 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     }
 
     const seq = ++contextSeq;
+    const myBreakdownSeq = ++breakdownSeq;
+    const sessionId = getState('sessionId');
+    breakdownLoading = Boolean(sessionId);
+    breakdownError = '';
+    if (breakdownSessionId !== sessionId) {
+      currentBreakdown = null;
+      breakdownSessionId = sessionId || '';
+    }
     if (!pane.querySelector('.context-wrap')) {
       renderLoadingState(pane, '正在读取上下文与技能…');
     }
 
     try {
-      const [skillsRes, contextRes] = await Promise.allSettled([
+      const [skillsRes, contextRes, breakdownRes] = await Promise.allSettled([
         getWorkspaceSkills(),
         getWorkspaceContext(),
+        sessionId ? getContextBreakdown(sessionId) : Promise.resolve(null),
       ]);
       if (seq !== contextSeq) return;
+
+      if (myBreakdownSeq === breakdownSeq) {
+        if (!sessionId) {
+          currentBreakdown = null;
+          breakdownError = '';
+        } else if (breakdownRes.status === 'fulfilled') {
+          currentBreakdown = breakdownRes.value && typeof breakdownRes.value === 'object'
+            ? breakdownRes.value
+            : null;
+          breakdownError = '';
+        } else {
+          breakdownError = breakdownRes.reason?.message || '获取上下文拆解失败';
+        }
+        breakdownLoading = false;
+      }
 
       const patch = {};
       if (skillsRes.status === 'fulfilled' && skillsRes.value) {
@@ -2029,7 +2585,10 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     renderDiff,
     refreshTree,
     refreshStats,
+    refreshTraces,
+    appendLiveTrace,
     refreshContext,
+    refreshContextBreakdown,
     resetForWorkspaceSwitch,
   };
 }

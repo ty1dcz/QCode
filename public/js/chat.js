@@ -731,7 +731,8 @@ export function initChat({
   onResolveApproval,
   onRollbackCheckpoint,
   onRevertHunk,
-  onResolvePlan
+  onResolvePlan,
+  onContinueTurn
 } = {}) {
   const messagesEl = document.querySelector('#messages');
   const scrollContainer = document.querySelector('#messages-scroll') || messagesEl;
@@ -2236,6 +2237,45 @@ export function initChat({
     };
   }
 
+  function syncLimitContinueButtons(disabled) {
+    if (!messagesEl) return;
+    for (const btn of messagesEl.querySelectorAll('.limit-continue-btn')) {
+      btn.disabled = Boolean(disabled);
+    }
+  }
+
+  function renderLimitContinueBar(assistantMsg, { limitReason = 'max_rounds' } = {}) {
+    if (!assistantMsg?.metricsEl || !assistantMsg.node) return null;
+    if (assistantMsg.node.querySelector('.limit-continue-bar')) return null;
+
+    const isLoop = limitReason === 'loop_detected';
+    const bar = document.createElement('div');
+    bar.className = `limit-continue-bar${isLoop ? ' is-loop' : ''}`;
+
+    const textEl = document.createElement('span');
+    textEl.className = 'limit-continue-text';
+    textEl.textContent = isLoop
+      ? '检测到重复工具调用打转，已暂停总结'
+      : '已达到单轮工具调用上限，已整理当前进度';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'limit-continue-btn';
+    btn.textContent = '继续执行';
+    btn.disabled = Boolean(activeStream);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (btn.disabled || activeStream) return;
+      btn.disabled = true;
+      onContinueTurn?.();
+    });
+
+    bar.append(textEl, btn);
+    assistantMsg.metricsEl.before(bar);
+    scrollToBottom(false);
+    return bar;
+  }
+
   function renderHistory(history = []) {
     if (!messagesEl) return;
     if (!Array.isArray(history) || !history.length) {
@@ -2300,6 +2340,11 @@ export function initChat({
             toolRounds: inferredToolRounds
           });
         }
+        if (item.metrics?.limitReached) {
+          renderLimitContinueBar(msg, {
+            limitReason: item.metrics?.limitReason || 'max_rounds'
+          });
+        }
       } else if (
         item.role === 'compactionSummary' ||
         item.role === 'compaction' ||
@@ -2330,6 +2375,7 @@ export function initChat({
       addUserMessage(text, { queuedKind, entryId, attachments });
     }
     const now = performance.now();
+    syncLimitContinueButtons(true);
     const assistantMsg = addAssistantMessage('正在思考…');
     activeStream = {
       assistantMsg,
@@ -2414,6 +2460,12 @@ export function initChat({
       case 'agent_start':
       case 'turn_end':
       case 'agent_end':
+        if (data.limitReached === true) {
+          renderLimitContinueBar(s.assistantMsg, {
+            limitReason: data.limitReason || 'max_rounds'
+          });
+        }
+        break;
       case 'queue_update':
         break;
       case 'turn_start':
@@ -2565,6 +2617,11 @@ export function initChat({
             s.assistantMsg.content.textContent = '已停止生成';
           }
         }
+        if (data.limitReached === true) {
+          renderLimitContinueBar(s.assistantMsg, {
+            limitReason: data.limitReason || 'max_rounds'
+          });
+        }
         break;
       }
       case 'approval_required':
@@ -2598,6 +2655,21 @@ export function initChat({
       case 'model_fallback':
         appendModelFallbackNotice(s.assistantMsg, data);
         break;
+      case 'loop_warning': {
+        const countSuffix = Number.isFinite(Number(data.count)) && Number(data.count) > 0
+          ? ` ×${Number(data.count)}`
+          : '';
+        const toolPart = data.toolName ? `（${data.toolName}${countSuffix}）` : '';
+        const detail = data.message
+          ? String(data.message)
+          : `检测到重复调用/连续失败${toolPart}，已提示模型切换策略…`;
+        appendSimpleStatusNotice(s.assistantMsg, {
+          badge: '循环防护提示',
+          detail,
+          tone: 'warn'
+        });
+        break;
+      }
       case 'hooks_result':
         appendHooksResultNotice(s.assistantMsg, data);
         break;
@@ -2650,6 +2722,11 @@ export function initChat({
         setError(data.message || (data.limitReached ? '已达到工具调用轮数上限' : '服务端错误'), {
           limitReached: Boolean(data.limitReached)
         });
+        if (data.limitReached === true) {
+          renderLimitContinueBar(s.assistantMsg, {
+            limitReason: data.limitReason || 'max_rounds'
+          });
+        }
         break;
       }
 
@@ -2732,6 +2809,7 @@ export function initChat({
     assistantMsg.thinking.finalize();
     markRunningChipsStopped(assistantMsg, isAborted);
     expirePendingApprovalCards(isAborted ? '已中断' : '已过期');
+    syncLimitContinueButtons(false);
 
     if (isAborted) {
       if (!renderer.hasContent() && assistantMsg.content.textContent === '正在思考…') {

@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { createPathHelpers } from './core.js';
+import { createApplyPatchTool } from './apply-patch.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -17,11 +18,22 @@ const DEFAULT_RG_MAX_RESULTS = 100;
 const MAX_RG_MAX_RESULTS = 500;
 const MAX_RG_CONTEXT_LINES = 10;
 
-const DEFAULT_IGNORED_DIRS = new Set([
+export const DEFAULT_IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
   '.agent-data',
-  '.agent-uploads'
+  '.agent-uploads',
+  'target',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  'coverage',
+  '__pycache__',
+  '.venv',
+  '.gradle',
+  '.idea',
+  '.mvn'
 ]);
 
 const PROTECTED_INTERNAL_DIRS = new Set([
@@ -106,7 +118,140 @@ function toPosix(value) {
 }
 
 /**
- * Find and cache the ripgrep (`rg`) binary path via `spawnSync('rg', ['--version'])`.
+ * Reset the cached ripgrep binary path so the next lookup re-probes the system.
+ */
+export function resetRipgrepCache() {
+  cachedRipgrepBinary = undefined;
+}
+
+/**
+ * Probe whether a ripgrep executable responds cleanly to `--version`.
+ * @param {string} candidate
+ * @returns {boolean}
+ */
+function probeRipgrepCandidate(candidate) {
+  try {
+    const probe = spawnSync(candidate, ['--version'], {
+      windowsHide: true,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000
+    });
+    return !probe.error && probe.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build prioritized absolute candidate paths for ripgrep across Windows, macOS, and Linux.
+ * @returns {string[]}
+ */
+function getRipgrepCandidatePaths() {
+  const exe = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  const candidates = [];
+
+  if (process.env.Q_TOOLS_BIN) {
+    candidates.push(join(process.env.Q_TOOLS_BIN, exe));
+  }
+  candidates.push(join(process.cwd(), 'tools-bin', exe));
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const userProfile = process.env.USERPROFILE || '';
+    const chocoInstall = process.env.ChocolateyInstall || 'C:\\ProgramData\\chocolatey';
+
+    const editorSubpaths = [
+      ['resources', 'app', 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', 'rg.exe'],
+      ['resources', 'app', 'node_modules', '@vscode', 'ripgrep', 'bin', 'rg.exe']
+    ];
+    const editorRoots = [
+      localAppData ? join(localAppData, 'Programs', 'Microsoft VS Code') : '',
+      localAppData ? join(localAppData, 'Programs', 'Microsoft VS Code Insiders') : '',
+      localAppData ? join(localAppData, 'Programs', 'cursor') : '',
+      localAppData ? join(localAppData, 'Programs', 'Cursor') : '',
+      localAppData ? join(localAppData, 'Programs', 'Windsurf') : '',
+      localAppData ? join(localAppData, 'Programs', 'Antigravity') : '',
+      join(programFiles, 'Microsoft VS Code'),
+      join(programFiles, 'Microsoft VS Code Insiders'),
+      join(programFiles, 'Cursor'),
+      join(programFiles, 'Windsurf'),
+      join(programFiles, 'Antigravity'),
+      join(programFilesX86, 'Microsoft VS Code')
+    ].filter(Boolean);
+
+    for (const rootDir of editorRoots) {
+      for (const subpath of editorSubpaths) {
+        candidates.push(join(rootDir, ...subpath));
+      }
+    }
+
+    if (userProfile) {
+      candidates.push(
+        join(userProfile, 'scoop', 'shims', 'rg.exe'),
+        join(userProfile, 'scoop', 'apps', 'ripgrep', 'current', 'rg.exe'),
+        join(userProfile, '.cargo', 'bin', 'rg.exe')
+      );
+    }
+    candidates.push(join(chocoInstall, 'bin', 'rg.exe'));
+    if (localAppData) {
+      candidates.push(join(localAppData, 'Microsoft', 'WinGet', 'Links', 'rg.exe'));
+    }
+  } else {
+    const home = process.env.HOME || '';
+    candidates.push(
+      '/opt/homebrew/bin/rg',
+      '/usr/local/bin/rg',
+      '/usr/bin/rg'
+    );
+    if (home) {
+      candidates.push(join(home, '.cargo', 'bin', 'rg'));
+    }
+    const macBundles = [
+      '/Applications/Visual Studio Code.app',
+      '/Applications/Visual Studio Code - Insiders.app',
+      '/Applications/Cursor.app',
+      '/Applications/Windsurf.app',
+      '/Applications/Antigravity.app'
+    ];
+    for (const app of macBundles) {
+      candidates.push(
+        join(app, 'Contents', 'Resources', 'app', 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', 'rg'),
+        join(app, 'Contents', 'Resources', 'app', 'node_modules', '@vscode', 'ripgrep', 'bin', 'rg')
+      );
+    }
+    const linuxDirs = [
+      '/usr/share/code',
+      '/usr/share/cursor',
+      '/usr/share/windsurf',
+      '/usr/share/antigravity'
+    ];
+    for (const dir of linuxDirs) {
+      candidates.push(
+        join(dir, 'resources', 'app', 'node_modules.asar.unpacked', '@vscode', 'ripgrep', 'bin', 'rg'),
+        join(dir, 'resources', 'app', 'node_modules', '@vscode', 'ripgrep', 'bin', 'rg')
+      );
+    }
+  }
+
+  const seen = new Set();
+  const unique = [];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  return unique;
+}
+
+/**
+ * Find and cache the ripgrep (`rg`) binary path by checking `PATH` first, then standard
+ * tool/editor bundled locations (`tools-bin`, `Q_TOOLS_BIN`, VS Code/Cursor/Windsurf/Antigravity,
+ * Scoop, Chocolatey, WinGet, Homebrew, etc.).
  * Returns the resolved path (or `'rg'`) if available, otherwise `null`.
  * @returns {string | null}
  */
@@ -115,18 +260,7 @@ export function findRipgrepBinary() {
     return cachedRipgrepBinary;
   }
 
-  try {
-    const probe = spawnSync('rg', ['--version'], {
-      windowsHide: true,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 3000
-    });
-    if (probe.error || probe.status !== 0) {
-      cachedRipgrepBinary = null;
-      return null;
-    }
-
+  if (probeRipgrepCandidate('rg')) {
     const locator = process.platform === 'win32' ? 'where.exe' : 'which';
     try {
       const located = spawnSync(locator, ['rg'], {
@@ -148,10 +282,17 @@ export function findRipgrepBinary() {
 
     cachedRipgrepBinary = 'rg';
     return cachedRipgrepBinary;
-  } catch {
-    cachedRipgrepBinary = null;
-    return null;
   }
+
+  for (const candidate of getRipgrepCandidatePaths()) {
+    if (existsSync(candidate) && probeRipgrepCandidate(candidate)) {
+      cachedRipgrepBinary = candidate;
+      return cachedRipgrepBinary;
+    }
+  }
+
+  cachedRipgrepBinary = null;
+  return null;
 }
 
 /**
@@ -211,12 +352,11 @@ export async function searchWithRipgrep(
     '--json',
     '--no-heading',
     '--color', 'never',
-    '--smart-case',
-    '--glob', '!.git/**',
-    '--glob', '!node_modules/**',
-    '--glob', '!.agent-data/**',
-    '--glob', '!.agent-uploads/**'
+    '--smart-case'
   ];
+  for (const dir of DEFAULT_IGNORED_DIRS) {
+    args.push('--glob', `!${dir}/**`);
+  }
 
   if (!regex) {
     args.push('--fixed-strings');
@@ -600,7 +740,7 @@ async function resolveNearestRealpath(targetPath) {
 
 /**
  * Create the coding tool pack:
- * `glob`, `delete_file`, `move_file`, `start_background_command`, `process_status`,
+ * `apply_patch`, `glob`, `delete_file`, `move_file`, `start_background_command`, `process_status`,
  * `process_input`, `process_kill`, `list_processes`, `git_log`, `git_blame`,
  * `git_branch`, `git_stage`, `git_commit`.
  *
@@ -689,10 +829,11 @@ export function createCodingPack({
   };
 
   return [
+    createApplyPatchTool({ workspaceRoot: workspace }),
     {
       name: 'glob',
       label: 'Glob Files',
-      description: 'Find files matching a glob pattern (**, *, ?, {a,b}) inside the workspace, skipping .git, node_modules, .agent-data, and .agent-uploads by default (max 300 results).',
+      description: 'Find files matching a glob pattern (**, *, ?, {a,b}) inside the workspace, skipping default build/cache/internal directories (e.g. .git, node_modules, target, dist, build) by default (max 300 results).',
       promptSnippet: 'glob: Match workspace file paths using **, *, ?, {a,b} (capped at 300 results).',
       parameters: {
         type: 'object',

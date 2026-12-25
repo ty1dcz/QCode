@@ -35,23 +35,36 @@ jobs:
       - name: Resolve and validate release version
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
+          $rootPkg = Get-Content -Raw 'package.json' | ConvertFrom-Json
           $desktopPkg = Get-Content -Raw 'desktop/package.json' | ConvertFrom-Json
+          $rootVersion = [string]$rootPkg.version
           $version = [string]$desktopPkg.version
+          if (-not $rootVersion) {
+            throw 'Missing version in package.json'
+          }
           if (-not $version) {
             throw 'Missing version in desktop/package.json'
           }
+          if ($rootVersion -ne $version) {
+            throw "Version mismatch: package.json ($rootVersion) does not match desktop/package.json ($version). Keep both versions in sync before releasing."
+          }
 
-          if ('${{ github.event_name }}' -eq 'push') {
-            $tag = '${{ github.ref_name }}'
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
             if ($tag -ne "v$version") {
-              throw "Git tag ($tag) does not match desktop/package.json version (v$version). Bump desktop/package.json before tagging."
+              throw "Git tag ($tag) does not match package.json/desktop/package.json version (v$version). Bump both versions before tagging."
             }
           } else {
-            $inputTag = '${{ github.event.inputs.tag }}'.Trim()
+            $inputTag = [string]$env:INPUT_TAG
+            $inputTag = $inputTag.Trim()
             $tag = if ($inputTag) { $inputTag } else { "v$version" }
             if ($tag -ne "v$version") {
-              throw "Requested tag ($tag) does not match desktop/package.json version (v$version)."
+              throw "Requested tag ($tag) does not match package.json/desktop/package.json version (v$version)."
             }
           }
 
@@ -75,11 +88,14 @@ jobs:
 
       - name: Verify release artifacts
         shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          $v = '${{ steps.meta.outputs.version }}'
+          $v = $env:VERSION
+          $exeName = "Q-Setup-$v-x64.exe"
           $required = @(
-            "desktop/dist/Q-Setup-$v-x64.exe",
-            "desktop/dist/Q-Setup-$v-x64.exe.blockmap",
+            "desktop/dist/$exeName",
+            "desktop/dist/$exeName.blockmap",
             "desktop/dist/latest.yml"
           )
           foreach ($file in $required) {
@@ -89,8 +105,17 @@ jobs:
             $item = Get-Item $file
             Write-Host ("OK: {0} ({1:N2} MB)" -f $item.FullName, ($item.Length / 1MB))
           }
+          $latestContent = Get-Content -Raw 'desktop/dist/latest.yml'
           Write-Host "--- latest.yml ---"
-          Get-Content 'desktop/dist/latest.yml'
+          Write-Host $latestContent
+          $escapedVersion = [regex]::Escape($v)
+          $escapedExe = [regex]::Escape($exeName)
+          if ($latestContent -notmatch "(?m)^version:\s*['""]?$escapedVersion['""]?\s*$") {
+            throw "latest.yml version does not match expected version '$v'"
+          }
+          if ($latestContent -notmatch "(?m)^path:\s*['""]?$escapedExe['""]?\s*$") {
+            throw "latest.yml path does not match expected installer '$exeName'"
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -1,10 +1,10 @@
 import { appendFile, mkdir, readdir, readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CORE_MAX_WRITE_BYTES, createCoreTools, createPathHelpers } from './core.js';
-import { searchWithRipgrep } from './pack-coding.js';
+import { DEFAULT_IGNORED_DIRS, searchWithRipgrep } from './pack-coding.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_SEARCH_READ_BYTES = 120 * 1024;
@@ -26,6 +26,108 @@ function formatLocalDate(date) {
     hour12: false,
     timeZoneName: 'short'
   }).format(date);
+}
+
+/**
+ * Convert a basic gitignore wildcard fragment (`*`, `?`, `**`) into a regex source string.
+ * @param {string} pattern
+ * @returns {string}
+ */
+function gitignoreGlobToRegex(pattern) {
+  let out = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+      continue;
+    }
+    if (ch === '?') {
+      out += '[^/]';
+      continue;
+    }
+    if (/[\\^$+?.()|[\]{}]/.test(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/**
+ * Load and compile basic top-level `.gitignore` rules from `root`.
+ * Supports comments (`#`), blank lines, trailing `/` directory patterns,
+ * leading `/` root-anchored patterns, `*.ext`, and simple wildcards.
+ * @param {string} root
+ * @returns {Promise<(relPosix: string, name: string, isDir: boolean) => boolean>}
+ */
+async function loadGitignoreMatcher(root) {
+  let raw = '';
+  try {
+    raw = await readFile(join(root, '.gitignore'), 'utf8');
+  } catch {
+    return () => false;
+  }
+
+  const flags = process.platform === 'win32' ? 'i' : '';
+  const rules = [];
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) {
+      continue;
+    }
+    let pattern = trimmed.replace(/\\/g, '/');
+    const dirOnly = pattern.endsWith('/');
+    if (dirOnly) {
+      pattern = pattern.slice(0, -1);
+    }
+    if (!pattern) continue;
+
+    const anchored = pattern.startsWith('/');
+    if (anchored) {
+      pattern = pattern.slice(1);
+    }
+    if (!pattern) continue;
+
+    const hasSlash = pattern.includes('/');
+    const regexBody = gitignoreGlobToRegex(pattern);
+    const regex = anchored || hasSlash
+      ? new RegExp(`^${regexBody}(?:/.*)?$`, flags)
+      : new RegExp(`^${regexBody}$`, flags);
+
+    rules.push({
+      dirOnly,
+      matchFullPath: anchored || hasSlash,
+      regex
+    });
+  }
+
+  if (rules.length === 0) {
+    return () => false;
+  }
+
+  return (relPosix, name, isDir) => {
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue;
+      if (rule.matchFullPath) {
+        if (rule.regex.test(relPosix)) return true;
+      } else if (rule.regex.test(name)) {
+        return true;
+      }
+    }
+    return false;
+  };
 }
 
 /**
@@ -137,6 +239,8 @@ export function createFilesPack({
       }
     }
 
+    const isGitignored = await loadGitignoreMatcher(root);
+
     const walk = async (directory) => {
       if (results.length >= maxResults || scannedFiles >= maxFiles) return;
       let entries;
@@ -148,10 +252,14 @@ export function createFilesPack({
       for (const entry of entries) {
         if (results.length >= maxResults || scannedFiles >= maxFiles) return;
         const target = join(directory, entry.name);
+        const relPosix = relative(root, target).replace(/\\/g, '/');
         if (entry.isDirectory()) {
+          if (DEFAULT_IGNORED_DIRS.has(entry.name)) continue;
+          if (isGitignored(relPosix, entry.name, true)) continue;
           await walk(target);
           continue;
         }
+        if (isGitignored(relPosix, entry.name, false)) continue;
         scannedFiles += 1;
         if (fileName && !entry.name.toLowerCase().includes(fileName)) continue;
         if (!query) {

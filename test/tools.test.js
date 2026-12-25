@@ -349,7 +349,8 @@ describe('createTools & ExtensionHost', () => {
   it('filters packs via enabledPacks while keeping core 4 tools always registered', () => {
     assert.deepEqual(AVAILABLE_PACKS, ['files', 'web', 'data', 'cs-demo', 'coding', 'intel', 'cdp']);
     const allTools = createTools({ workspaceRoot: tmpdir(), enabledPacks: 'all' });
-    assert.equal(allTools.tools.length, 56);
+    assert.equal(allTools.tools.length, 57);
+    assert.equal(allTools.registry.has('apply_patch'), true);
     assert.equal(allTools.registry.has('save_memory'), false);
     assert.equal(allTools.registry.has('search_memory'), false);
     assert.equal(allTools.registry.has('cs_demo_env'), true);

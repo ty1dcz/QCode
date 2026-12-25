@@ -39,6 +39,7 @@ function sanitizeErrorFragment(value, maxLength = 200) {
   const normalized = String(value ?? '')
     .replace(/\s+/g, ' ')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/\bsk-[A-Za-z0-9._-]{8,}/g, '[redacted]')
     .trim();
   if (normalized.length <= maxLength) return normalized;
   return `${normalized.slice(0, maxLength - 3)}...`;
@@ -432,15 +433,41 @@ export class ModelClient {
    * @param {string} [opts.systemPrompt]
    * @param {'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'} [opts.reasoningEffort]
    * @param {AbortSignal} [opts.signal]
+   * @param {(meta: { retryCount: number, httpStatus: number | null, requestChars: number, toolCount: number, model: string }) => void} [opts.onMeta]
    * @returns {AsyncGenerator<import('./types.js').ModelStreamEvent, void, unknown>}
    */
-  async *stream({ messages = [], tools = [], systemPrompt, reasoningEffort, signal } = {}) {
+  async *stream({ messages = [], tools = [], systemPrompt, reasoningEffort, signal, onMeta } = {}) {
+    const safeOnMeta = typeof onMeta === 'function' ? onMeta : null;
+    const openAiTools = toOpenAiTools(tools);
+    const toolCount = openAiTools ? openAiTools.length : 0;
+    let lastHttpStatus = null;
+    let transientAttempt = 0;
+    let requestChars = 0;
+    let metaReported = false;
+    const reportMeta = (override = {}) => {
+      if (!safeOnMeta) return;
+      metaReported = true;
+      try {
+        safeOnMeta({
+          retryCount: override.retryCount ?? transientAttempt,
+          httpStatus: override.httpStatus !== undefined ? override.httpStatus : lastHttpStatus,
+          requestChars: override.requestChars ?? requestChars,
+          toolCount: override.toolCount ?? toolCount,
+          model: this.model
+        });
+      } catch {
+        // Ignore diagnostic callback errors so streaming is unaffected.
+      }
+    };
+
     if (signal?.aborted) {
+      reportMeta();
       throw new DOMException('Request aborted', 'AbortError');
     }
 
     if (!this.apiKey && !isLoopbackBaseUrl(this.baseUrl)) {
       // 没有 API Key 时返回可读提示，让网页仍然能正常启动和交互。
+      reportMeta({ retryCount: 0, httpStatus: null, requestChars: 0 });
       yield { type: 'text_delta', delta: MISSING_KEY_NOTICE };
       yield {
         type: 'done',
@@ -467,7 +494,7 @@ export class ModelClient {
     const requestBody = {
       model: this.model,
       messages: wireMessages,
-      tools: toOpenAiTools(tools),
+      tools: openAiTools,
       temperature: this.temperature,
       stream: true,
       // OpenAI 兼容接口会在最后一个 SSE chunk 返回 usage；不支持时下面会自动重试。
@@ -483,244 +510,257 @@ export class ModelClient {
       ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {})
     };
 
-    let transientAttempt = 0;
-    while (true) {
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
+    let serializedBody = JSON.stringify(requestBody);
+    requestChars = serializedBody.length;
 
-      const { controller: attemptController, detach } = linkAbortController(signal);
-      let shouldRetry = false;
-      let retryDelayMs = 0;
-
-      try {
-        let response;
-        for (let stripAttempt = 0; stripAttempt < 3; stripAttempt += 1) {
-          try {
-            response = await this.fetchImpl(url, {
-              method: 'POST',
-              headers,
-              signal: attemptController.signal,
-              body: JSON.stringify(requestBody)
-            });
-          } catch (err) {
-            if (isAbortError(err, signal)) {
-              throw err?.name === 'AbortError' ? err : createAbortError();
-            }
-            if (isTransientModelError(err) && transientAttempt < this.maxRetries) {
-              shouldRetry = true;
-              retryDelayMs = this._getRetryDelayMs(transientAttempt);
-              break;
-            }
-            throw new Error(formatModelNetworkError(err), { cause: err });
-          }
-
-          if (response.ok) break;
-
-          const errorText = await readErrorMessage(response);
-          if (response.status === 400) {
-            let stripped = false;
-            if (requestBody.stream_options && /stream_options|include_usage|unknown field|unsupported/i.test(errorText)) {
-              delete requestBody.stream_options;
-              stripped = true;
-            }
-            if (requestBody.reasoning_effort && /reasoning_effort|reasoning|unknown field|unsupported|invalid.*effort|enum/i.test(errorText)) {
-              delete requestBody.reasoning_effort;
-              stripped = true;
-            }
-            if (stripped) continue;
-          }
-
-          if (isTransientModelError(null, response.status) && transientAttempt < this.maxRetries) {
-            shouldRetry = true;
-            retryDelayMs = this._getRetryDelayMs(transientAttempt, response.headers?.get?.('retry-after'));
-            break;
-          }
-
-          throw new Error(errorText || `Model request failed (${response.status})`);
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw createAbortError();
         }
 
-        if (!shouldRetry) {
-          if (!response || !response.ok) {
-            const errorText = response ? await readErrorMessage(response) : '';
-            throw new Error(errorText || `Model request failed (${response?.status || 'unknown'})`);
-          }
+        const { controller: attemptController, detach } = linkAbortController(signal);
+        let shouldRetry = false;
+        let retryDelayMs = 0;
 
-          if (!response.body) {
-            throw new Error('Model response did not include a readable stream body.');
-          }
-
-          // Chat Completions 的流式响应是 SSE，每一段数据以 data: 开头。
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          let content = '';
-          let thinking = '';
-          /** @type {Array<{ id: string, name: string, arguments: string }>} */
-          const toolCallBuilders = [];
-          /** @type {import('./types.js').NormalizedUsage | null} */
-          let usage = null;
-          /** @type {string | null} */
-          let finishReason = null;
-
-          /**
-           * 解析单个 SSE 事件块并返回需要向下游 yield 的增量事件。
-           * @param {string} rawEvent
-           * @returns {import('./types.js').ModelStreamEvent[]}
-           */
-          const parseEventBlock = (rawEvent) => {
-            const dataLines = rawEvent
-              .split(/\r?\n/)
-              .filter((line) => line.startsWith('data:'))
-              .map((line) => line.slice(5).trim());
-            if (dataLines.length === 0) return [];
-
-            const payload = dataLines.join('\n').trim();
-            if (!payload || payload === '[DONE]') return [];
-
-            const parsed = JSON.parse(payload);
-            if (parsed.usage) usage = normalizeUsage(parsed.usage);
-
-            const choice = parsed.choices?.[0];
-            if (choice?.finish_reason) finishReason = choice.finish_reason;
-
-            const delta = choice?.delta || {};
-            /** @type {import('./types.js').ModelStreamEvent[]} */
-            const emitted = [];
-
-            const reasoningDelta = delta.reasoning_content ?? delta.reasoning ?? delta.thinking;
-            if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) {
-              thinking += reasoningDelta;
-              emitted.push({ type: 'thinking_delta', delta: reasoningDelta });
-            }
-
-            if (delta.content) {
-              content += delta.content;
-              emitted.push({ type: 'text_delta', delta: delta.content });
-            }
-
-            // 工具调用的 name 和 arguments 也可能被拆成多段，需要拼接起来。
-            for (const partial of delta.tool_calls || []) {
-              const index = Number.isInteger(partial.index) ? partial.index : 0;
-              const current = toolCallBuilders[index] || { id: '', name: '', arguments: '' };
-              /** @type {{ type: 'toolcall_delta', index: number, id?: string, name?: string, argumentsDelta?: string }} */
-              const deltaEvent = { type: 'toolcall_delta', index };
-
-              if (partial.id) {
-                current.id = partial.id;
-                deltaEvent.id = partial.id;
+        try {
+          let response;
+          for (let stripAttempt = 0; stripAttempt < 3; stripAttempt += 1) {
+            serializedBody = JSON.stringify(requestBody);
+            requestChars = serializedBody.length;
+            try {
+              response = await this.fetchImpl(url, {
+                method: 'POST',
+                headers,
+                signal: attemptController.signal,
+                body: serializedBody
+              });
+            } catch (err) {
+              lastHttpStatus = null;
+              if (isAbortError(err, signal)) {
+                throw err?.name === 'AbortError' ? err : createAbortError();
               }
-              if (partial.function?.name) {
-                current.name += partial.function.name;
-                deltaEvent.name = partial.function.name;
-              }
-              if (partial.function?.arguments) {
-                current.arguments += partial.function.arguments;
-                deltaEvent.argumentsDelta = partial.function.arguments;
-              }
-
-              toolCallBuilders[index] = current;
-              emitted.push(deltaEvent);
-            }
-
-            return emitted;
-          };
-
-          let streamDone = false;
-          let yieldedDelta = false;
-          /** @type {any} */
-          let streamError = null;
-          try {
-            while (true) {
-              if (signal?.aborted) {
-                throw createAbortError();
-              }
-              /** @type {ReadableStreamReadResult<Uint8Array>} */
-              let chunk;
-              try {
-                chunk = await readWithIdleTimeout(reader, this.streamIdleTimeoutMs, attemptController);
-              } catch (err) {
-                streamError = err;
+              if (isTransientModelError(err) && transientAttempt < this.maxRetries) {
+                shouldRetry = true;
+                retryDelayMs = this._getRetryDelayMs(transientAttempt);
                 break;
               }
-              const { value, done } = chunk;
-              if (done) streamDone = true;
-              buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-              const events = buffer.split(/\r?\n\r?\n/);
-              buffer = events.pop() || '';
-              for (const rawEvent of events) {
-                for (const evt of parseEventBlock(rawEvent)) {
+              throw new Error(formatModelNetworkError(err), { cause: err });
+            }
+
+            lastHttpStatus = Number.isFinite(response?.status) ? response.status : null;
+            if (response.ok) break;
+
+            const errorText = await readErrorMessage(response);
+            if (response.status === 400) {
+              let stripped = false;
+              if (requestBody.stream_options && /stream_options|include_usage|unknown field|unsupported/i.test(errorText)) {
+                delete requestBody.stream_options;
+                stripped = true;
+              }
+              if (requestBody.reasoning_effort && /reasoning_effort|reasoning|unknown field|unsupported|invalid.*effort|enum/i.test(errorText)) {
+                delete requestBody.reasoning_effort;
+                stripped = true;
+              }
+              if (stripped) continue;
+            }
+
+            if (isTransientModelError(null, response.status) && transientAttempt < this.maxRetries) {
+              shouldRetry = true;
+              retryDelayMs = this._getRetryDelayMs(transientAttempt, response.headers?.get?.('retry-after'));
+              break;
+            }
+
+            throw new Error(errorText || `Model request failed (${response.status})`);
+          }
+
+          if (!shouldRetry) {
+            if (!response || !response.ok) {
+              const errorText = response ? await readErrorMessage(response) : '';
+              throw new Error(errorText || `Model request failed (${response?.status || 'unknown'})`);
+            }
+
+            if (!response.body) {
+              throw new Error('Model response did not include a readable stream body.');
+            }
+
+            // Chat Completions 的流式响应是 SSE，每一段数据以 data: 开头。
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let content = '';
+            let thinking = '';
+            /** @type {Array<{ id: string, name: string, arguments: string }>} */
+            const toolCallBuilders = [];
+            /** @type {import('./types.js').NormalizedUsage | null} */
+            let usage = null;
+            /** @type {string | null} */
+            let finishReason = null;
+
+            /**
+             * 解析单个 SSE 事件块并返回需要向下游 yield 的增量事件。
+             * @param {string} rawEvent
+             * @returns {import('./types.js').ModelStreamEvent[]}
+             */
+            const parseEventBlock = (rawEvent) => {
+              const dataLines = rawEvent
+                .split(/\r?\n/)
+                .filter((line) => line.startsWith('data:'))
+                .map((line) => line.slice(5).trim());
+              if (dataLines.length === 0) return [];
+
+              const payload = dataLines.join('\n').trim();
+              if (!payload || payload === '[DONE]') return [];
+
+              const parsed = JSON.parse(payload);
+              if (parsed.usage) usage = normalizeUsage(parsed.usage);
+
+              const choice = parsed.choices?.[0];
+              if (choice?.finish_reason) finishReason = choice.finish_reason;
+
+              const delta = choice?.delta || {};
+              /** @type {import('./types.js').ModelStreamEvent[]} */
+              const emitted = [];
+
+              const reasoningDelta = delta.reasoning_content ?? delta.reasoning ?? delta.thinking;
+              if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) {
+                thinking += reasoningDelta;
+                emitted.push({ type: 'thinking_delta', delta: reasoningDelta });
+              }
+
+              if (delta.content) {
+                content += delta.content;
+                emitted.push({ type: 'text_delta', delta: delta.content });
+              }
+
+              // 工具调用的 name 和 arguments 也可能被拆成多段，需要拼接起来。
+              for (const partial of delta.tool_calls || []) {
+                const index = Number.isInteger(partial.index) ? partial.index : 0;
+                const current = toolCallBuilders[index] || { id: '', name: '', arguments: '' };
+                /** @type {{ type: 'toolcall_delta', index: number, id?: string, name?: string, argumentsDelta?: string }} */
+                const deltaEvent = { type: 'toolcall_delta', index };
+
+                if (partial.id) {
+                  current.id = partial.id;
+                  deltaEvent.id = partial.id;
+                }
+                if (partial.function?.name) {
+                  current.name += partial.function.name;
+                  deltaEvent.name = partial.function.name;
+                }
+                if (partial.function?.arguments) {
+                  current.arguments += partial.function.arguments;
+                  deltaEvent.argumentsDelta = partial.function.arguments;
+                }
+
+                toolCallBuilders[index] = current;
+                emitted.push(deltaEvent);
+              }
+
+              return emitted;
+            };
+
+            let streamDone = false;
+            let yieldedDelta = false;
+            /** @type {any} */
+            let streamError = null;
+            try {
+              while (true) {
+                if (signal?.aborted) {
+                  throw createAbortError();
+                }
+                /** @type {ReadableStreamReadResult<Uint8Array>} */
+                let chunk;
+                try {
+                  chunk = await readWithIdleTimeout(reader, this.streamIdleTimeoutMs, attemptController);
+                } catch (err) {
+                  streamError = err;
+                  break;
+                }
+                const { value, done } = chunk;
+                if (done) streamDone = true;
+                buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+                const events = buffer.split(/\r?\n\r?\n/);
+                buffer = events.pop() || '';
+                for (const rawEvent of events) {
+                  for (const evt of parseEventBlock(rawEvent)) {
+                    if (evt.type === 'thinking_delta' || evt.type === 'text_delta' || evt.type === 'toolcall_delta') {
+                      yieldedDelta = true;
+                    }
+                    yield evt;
+                  }
+                }
+                if (done) break;
+              }
+
+              if (!streamError && buffer.trim()) {
+                for (const evt of parseEventBlock(buffer)) {
                   if (evt.type === 'thinking_delta' || evt.type === 'text_delta' || evt.type === 'toolcall_delta') {
                     yieldedDelta = true;
                   }
                   yield evt;
                 }
               }
-              if (done) break;
-            }
-
-            if (!streamError && buffer.trim()) {
-              for (const evt of parseEventBlock(buffer)) {
-                if (evt.type === 'thinking_delta' || evt.type === 'text_delta' || evt.type === 'toolcall_delta') {
-                  yieldedDelta = true;
-                }
-                yield evt;
+            } finally {
+              if (!streamDone) {
+                await reader.cancel().catch(() => {});
+              }
+              try {
+                reader.releaseLock();
+              } catch {
+                // reader may already be released or canceled
               }
             }
-          } finally {
-            if (!streamDone) {
-              await reader.cancel().catch(() => {});
-            }
-            try {
-              reader.releaseLock();
-            } catch {
-              // reader may already be released or canceled
-            }
-          }
 
-          if (streamError) {
-            if (isAbortError(streamError, signal)) {
-              throw streamError?.name === 'AbortError' ? streamError : createAbortError();
-            }
-            if (!yieldedDelta && isTransientModelError(streamError) && transientAttempt < this.maxRetries) {
-              shouldRetry = true;
-              retryDelayMs = this._getRetryDelayMs(transientAttempt);
+            if (streamError) {
+              if (isAbortError(streamError, signal)) {
+                throw streamError?.name === 'AbortError' ? streamError : createAbortError();
+              }
+              if (!yieldedDelta && isTransientModelError(streamError) && transientAttempt < this.maxRetries) {
+                shouldRetry = true;
+                retryDelayMs = this._getRetryDelayMs(transientAttempt);
+              } else {
+                throw new Error(formatModelNetworkError(streamError), { cause: streamError });
+              }
             } else {
-              throw new Error(formatModelNetworkError(streamError), { cause: streamError });
+              const toolCalls = toolCallBuilders
+                .filter(Boolean)
+                .map((builder, idx) => ({
+                  id: builder.id || `call_${idx + 1}`,
+                  name: builder.name,
+                  arguments: safeParseArguments(builder.arguments),
+                  rawArguments: builder.arguments
+                }));
+
+              reportMeta();
+              yield {
+                type: 'done',
+                message: createAssistantMessage({
+                  content,
+                  toolCalls,
+                  usage,
+                  thinking: thinking || undefined,
+                  stopReason: mapStopReason(finishReason, toolCalls.length > 0)
+                })
+              };
+              return;
             }
-          } else {
-            const toolCalls = toolCallBuilders
-              .filter(Boolean)
-              .map((builder, idx) => ({
-                id: builder.id || `call_${idx + 1}`,
-                name: builder.name,
-                arguments: safeParseArguments(builder.arguments),
-                rawArguments: builder.arguments
-              }));
-
-            yield {
-              type: 'done',
-              message: createAssistantMessage({
-                content,
-                toolCalls,
-                usage,
-                thinking: thinking || undefined,
-                stopReason: mapStopReason(finishReason, toolCalls.length > 0)
-              })
-            };
-            return;
           }
+        } finally {
+          detach();
         }
-      } finally {
-        detach();
-      }
 
-      if (shouldRetry) {
-        transientAttempt += 1;
-        await sleepWithSignal(retryDelayMs, signal);
-        continue;
+        if (shouldRetry) {
+          transientAttempt += 1;
+          await sleepWithSignal(retryDelayMs, signal);
+          continue;
+        }
+        return;
       }
-      return;
+    } finally {
+      if (!metaReported) {
+        reportMeta();
+      }
     }
   }
 
