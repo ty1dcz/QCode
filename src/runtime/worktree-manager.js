@@ -53,14 +53,44 @@ function toPosixPath(value) {
 }
 
 /**
- * Normalize a filesystem path for case-consistent comparisons on Windows.
+ * Resolve symlinks and Windows 8.3 short paths on the deepest existing prefix of `targetPath`.
+ *
+ * @param {string} targetPath
+ * @returns {string}
+ */
+function realpathWithMissingTail(targetPath) {
+  const resolved = path.resolve(String(targetPath ?? ''));
+  const missingParts = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return missingParts.length > 0
+        ? path.join(real, ...missingParts.reverse())
+        : real;
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+        return resolved;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      missingParts.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Normalize a filesystem path (symlinks, Windows 8.3 short names, and casing) for comparisons.
  *
  * @param {string} targetPath
  * @returns {string}
  */
 function canonicalForCompare(targetPath) {
-  const resolved = path.resolve(String(targetPath ?? ''));
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const real = realpathWithMissingTail(targetPath);
+  return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
 /**

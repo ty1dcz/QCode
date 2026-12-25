@@ -24,14 +24,29 @@ function git(cwd, args) {
 }
 
 /**
- * Compare two filesystem paths case-insensitively on Windows.
+ * Resolve symlinks and Windows 8.3 short paths when comparing filesystem paths.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function canonicalPath(value) {
+  const resolved = path.resolve(value);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Compare two filesystem paths canonically (and case-insensitively on Windows).
  *
  * @param {string} a
  * @param {string} b
  */
 function samePath(a, b) {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
+  const ra = canonicalPath(a);
+  const rb = canonicalPath(b);
   return process.platform === 'win32'
     ? ra.toLowerCase() === rb.toLowerCase()
     : ra === rb;
