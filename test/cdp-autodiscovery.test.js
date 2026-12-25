@@ -8,9 +8,11 @@ import {
   validateCdpEndpoint,
   parseDevToolsActivePort,
   discoverLocalCdpEndpoints,
-  createCdpManager
+  createCdpManager,
+  createCdpPack
 } from '../src/tools/pack-cdp.js';
 import { normalizeCdpStatus } from '../public/js/agent-modals.js';
+import { extractContextTokensFromMetrics } from '../public/js/state.js';
 
 describe('CDP endpoint validation and DevToolsActivePort auto-discovery', () => {
   test('validateCdpEndpoint preserves ws/wss browser paths while keeping http origins normalized', () => {
@@ -148,5 +150,59 @@ describe('CDP endpoint validation and DevToolsActivePort auto-discovery', () => 
     assert.equal(normalized.endpoint, 'ws://127.0.0.1:9222/devtools/browser/abc');
     assert.equal(normalized.allowInChat, true);
     assert.equal(normalized.note, 'allow dialog');
+  });
+
+  test('cdp_navigate strips ANSI escape codes from Playwright error logs', async () => {
+    const fakeManager = {
+      getActivePage: async () => ({
+        goto: async () => {
+          throw new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:63803/\nCall log:\n\u001b[2m  - navigating to "http://127.0.0.1:63803/"\u001b[22m\n');
+        },
+        url: () => 'about:blank'
+      }),
+      handlePotentialDisconnect: () => false
+    };
+    const tools = createCdpPack({ cdpManager: fakeManager });
+    const nav = tools.find((t) => t.name === 'cdp_navigate');
+    const res = await nav.execute({ url: 'http://127.0.0.1:63803/' });
+    assert.equal(res.isError, true);
+    assert.equal(/\u001b\[/.test(res.content), false);
+    assert.equal(/\u001b\[/.test(res.details?.error || ''), false);
+    assert.match(res.content, /navigating to "http:\/\/127\.0\.0\.1:63803\/"/);
+  });
+
+  test('extractContextTokensFromMetrics prefers single-round contextTokens/lastPromptTokens over cumulative sums', () => {
+    assert.equal(
+      extractContextTokensFromMetrics(
+        { promptTokens: 286702, completionTokens: 3711, lastPromptTokens: 33514, contextTokens: 33750 },
+        null,
+        { allowCumulativeFallback: false }
+      ),
+      33750
+    );
+    assert.equal(
+      extractContextTokensFromMetrics(
+        { promptTokens: 286702, completionTokens: 3711, lastPromptTokens: 33514 },
+        null,
+        { allowCumulativeFallback: false }
+      ),
+      33514
+    );
+    assert.equal(
+      extractContextTokensFromMetrics(
+        { promptTokens: 286702, completionTokens: 3711 },
+        null,
+        { allowCumulativeFallback: false }
+      ),
+      0
+    );
+    assert.equal(
+      extractContextTokensFromMetrics(
+        { promptTokens: 12000, completionTokens: 300 },
+        null,
+        { allowCumulativeFallback: true }
+      ),
+      12300
+    );
   });
 });

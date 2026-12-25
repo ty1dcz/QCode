@@ -4,6 +4,7 @@ import {
   getState,
   setState,
   showToast,
+  extractContextTokensFromMetrics,
 } from './state.js';
 
 export function initSessionController({
@@ -261,6 +262,7 @@ export function initSessionController({
       tree,
       leafId: tree?.leafId || null,
       stats,
+      liveContext: null,
       sessionMode: sessionMeta.mode,
       sessionWorkspaceId: sessionMeta.workspaceId,
       sessionWorkspaceName: sessionMeta.workspaceName,
@@ -335,6 +337,7 @@ export function initSessionController({
         tree: null,
         leafId: null,
         stats: null,
+        liveContext: null,
         sessionTitle: '新对话',
         sessionMode: createdMode,
         sessionWorkspaceId: createdWsId,
@@ -405,6 +408,7 @@ export function initSessionController({
       tree: null,
       leafId: null,
       stats: null,
+      liveContext: null,
       sessionTitle: '新对话',
       sessionMode: nextMode,
       sessionWorkspaceId: nextWsId,
@@ -608,6 +612,16 @@ export function initSessionController({
       case 'message_update':
         if (event.message?.role === 'assistant') composer?.setStatus('正在生成回复…');
         break;
+      case 'message_end': {
+        if (event.role === 'assistant' || event.message?.role === 'assistant') {
+          const msg = event.message || {};
+          const tokens = extractContextTokensFromMetrics(msg.metrics, msg.usage, { allowCumulativeFallback: true });
+          if (tokens > 0) {
+            setState({ liveContext: { sessionId: getState('sessionId'), tokens } });
+          }
+        }
+        break;
+      }
       case 'llm_trace':
         if (event.trace) {
           inspector?.appendLiveTrace?.(event.trace);
@@ -649,6 +663,14 @@ export function initSessionController({
         break;
       case 'done':
         if (event.leafId) setState({ leafId: event.leafId });
+        if (!event.aborted) {
+          const doneTokens = extractContextTokensFromMetrics(event.metrics, event.usage, {
+            allowCumulativeFallback: false,
+          });
+          if (doneTokens > 0) {
+            setState({ liveContext: { sessionId: getState('sessionId'), tokens: doneTokens } });
+          }
+        }
         if (event.limitReached === true) {
           lastDoneLimitReason = event.limitReason === 'loop_detected' ? 'loop_detected' : 'max_rounds';
           composer?.setStatus(

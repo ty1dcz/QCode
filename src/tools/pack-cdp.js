@@ -28,6 +28,7 @@ const MAX_EVAL_RESULT_BYTES = 16 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const VALID_WAIT_UNTIL = new Set(['load', 'domcontentloaded', 'networkidle', 'commit']);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const SAFE_WS_PATH_RE = /^\/[A-Za-z0-9._~!$&'()*+,;=:@/-]*$/;
 const ACTIVE_PORT_WS_PATH_RE = /^\/devtools\/browser\/[A-Za-z0-9._-]+$/;
 const AUTO_DETECTED_NOTE = '已检测到本机浏览器原生远程调试（DevToolsActivePort，直连 WebSocket 模式）。点击「连接」或调用 cdp_connect 时，浏览器可能会弹出「允许远程调试」确认框，点允许即可。';
@@ -1116,6 +1117,15 @@ export function createCdpManager({
 }
 
 /**
+ * Strip ANSI SGR/CSI escape sequences (e.g. Playwright Call log styling) for clean UI display.
+ * @param {unknown} text
+ * @returns {string}
+ */
+function stripAnsi(text) {
+  return String(text ?? '').replace(ANSI_ESCAPE_RE, '');
+}
+
+/**
  * Format an error caught during a CDP tool call, resetting state if the browser detached.
  * @param {any} cdpManager
  * @param {unknown} err
@@ -1125,7 +1135,7 @@ export function createCdpManager({
  */
 function formatActionError(cdpManager, err, actionLabel, { includeLaunchHint = false } = {}) {
   const detached = Boolean(cdpManager?.handlePotentialDisconnect?.(err));
-  const rawMessage = err instanceof Error ? err.message : String(err);
+  const rawMessage = stripAnsi(err instanceof Error ? err.message : String(err));
   const parts = [`${actionLabel} failed: ${rawMessage}`];
   if (detached) {
     parts.push('The browser CDP connection appears to have detached. Call cdp_connect to re-attach.');

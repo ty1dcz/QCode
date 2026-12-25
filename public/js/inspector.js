@@ -1420,7 +1420,7 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
             } else {
               const sid = getState('sessionId');
               const res = await branchSession(sid, entry.id);
-              if (res?.history) setState({ history: res.history });
+              if (res?.history) setState({ history: res.history, liveContext: null });
               showToast(`已切换分支至节点 #${String(entry.id).slice(0, 8)}`, 'success');
             }
             await refreshTree();
@@ -2312,6 +2312,15 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     }
   }
 
+  function syncLiveContextFromBreakdown(sessionId, data) {
+    if (!sessionId || !data || typeof data !== 'object') return;
+    if (sessionId !== getState('sessionId')) return;
+    const tokens = Number(data.contextTokens ?? data.lastPromptTokens ?? data.totalEstimatedTokens ?? 0);
+    if (Number.isFinite(tokens) && tokens > 0) {
+      setState({ liveContext: { sessionId, tokens: Math.round(tokens) } });
+    }
+  }
+
   async function refreshContextBreakdown(sessionIdOverride) {
     const sessionId = sessionIdOverride || getState('sessionId');
     if (!sessionId) {
@@ -2337,6 +2346,7 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
       if (seq !== breakdownSeq || sessionId !== getState('sessionId')) return;
       currentBreakdown = data && typeof data === 'object' ? data : null;
       breakdownError = '';
+      syncLiveContextFromBreakdown(sessionId, currentBreakdown);
     } catch (error) {
       if (seq !== breakdownSeq || sessionId !== getState('sessionId')) return;
       breakdownError = error?.message || '获取上下文拆解失败';
@@ -2524,6 +2534,7 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
             ? breakdownRes.value
             : null;
           breakdownError = '';
+          syncLiveContextFromBreakdown(sessionId, currentBreakdown);
         } else {
           breakdownError = breakdownRes.reason?.message || '获取上下文拆解失败';
         }

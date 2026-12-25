@@ -424,10 +424,21 @@ function boot() {
   function updateContextUsageBar() {
     const history = getState('history');
     const stats = getState('stats');
+    const liveContext = getState('liveContext');
+    const activeSessionId = getState('sessionId');
     let usedTokens = 0;
     let isLegacyEstimate = false;
 
-    if (Array.isArray(history)) {
+    if (
+      liveContext &&
+      String(liveContext.sessionId || '') === String(activeSessionId || '') &&
+      Number.isFinite(Number(liveContext.tokens)) &&
+      Number(liveContext.tokens) > 0
+    ) {
+      usedTokens = Math.round(Number(liveContext.tokens));
+    }
+
+    if (!usedTokens && Array.isArray(history)) {
       for (let i = history.length - 1; i >= 0; i -= 1) {
         const item = history[i];
         if (!item || item.role !== 'assistant') continue;
@@ -970,6 +981,10 @@ function boot() {
   });
 
   subscribe('stats', () => {
+    updateContextUsageBar();
+  });
+
+  subscribe(['liveContext', 'sessionId'], () => {
     updateContextUsageBar();
   });
 

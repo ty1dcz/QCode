@@ -63,6 +63,7 @@ function buildDefaultState() {
     contextFiles: [],
     tree: null,
     stats: null,
+    liveContext: null,
     previewFile: null,
     diffData: null,
     isStreaming: false,
@@ -416,4 +417,30 @@ export function getCacheBadgeMeta(metrics, usage, cacheHit) {
 
 export function formatCacheLabel(metrics, usage, cacheHit) {
   return getCacheBadgeMeta(metrics, usage, cacheHit).label;
+}
+
+/**
+ * Extract single-round active context token count from message/turn metrics or usage.
+ * Prefers `contextTokens` and `lastPromptTokens` so multi-round cumulative sums never inflate the meter.
+ * @param {any} metrics
+ * @param {any} usage
+ * @param {{ allowCumulativeFallback?: boolean }} [options]
+ * @returns {number}
+ */
+export function extractContextTokensFromMetrics(metrics, usage, { allowCumulativeFallback = false } = {}) {
+  const m = metrics && typeof metrics === 'object' ? metrics : {};
+  const u = usage && typeof usage === 'object' ? usage : {};
+  const contextTok = Number(m.contextTokens ?? u.contextTokens ?? u.context_tokens);
+  if (Number.isFinite(contextTok) && contextTok > 0) return Math.round(contextTok);
+  const lastPromptTok = Number(m.lastPromptTokens ?? u.lastPromptTokens ?? u.last_prompt_tokens);
+  if (Number.isFinite(lastPromptTok) && lastPromptTok > 0) return Math.round(lastPromptTok);
+  if (allowCumulativeFallback) {
+    const promptTok = Number(m.promptTokens ?? u.prompt_tokens ?? u.promptTokens ?? 0);
+    const completionTok = Number(m.completionTokens ?? u.completion_tokens ?? u.completionTokens ?? 0);
+    const combined = (Number.isFinite(promptTok) ? promptTok : 0) + (Number.isFinite(completionTok) ? completionTok : 0);
+    if (combined > 0) return Math.round(combined);
+    const totalTok = Number(m.totalTokens ?? u.total_tokens ?? u.totalTokens ?? 0);
+    if (Number.isFinite(totalTok) && totalTok > 0) return Math.round(totalTok);
+  }
+  return 0;
 }
