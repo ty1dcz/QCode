@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { CORE_MAX_WRITE_BYTES, createPathHelpers } from './core.js';
 
@@ -11,6 +11,11 @@ const PROTECTED_INTERNAL_DIRS = new Set([
 const MAX_DIFF_LINES = 200;
 const MAX_DIFF_BYTES = 16 * 1024;
 const DIFF_CONTEXT_LINES = 3;
+const NEAREST_HINT_MAX_LINES = 3;
+const NEAREST_HINT_LINE_LEN = 100;
+const NEAREST_HINT_MAX_SCAN_LINES = 5000;
+const NEAREST_HINT_MAX_COMMON_HITS = 50;
+const NEAREST_HINT_MIN_TOKEN_JACCARD = 0.4;
 
 /**
  * Check whether `targetPath` is equal to or nested inside `baseDir`.
@@ -247,12 +252,266 @@ function buildReplacementLines(fileLines, start, newLines, hunkOps, tier, oldBas
 }
 
 /**
+ * Truncate a single line cleanly for compact error hints.
+ * @param {string} line
+ * @returns {string}
+ */
+function truncateHintLine(line) {
+  return line.length > NEAREST_HINT_LINE_LEN
+    ? `${line.slice(0, NEAREST_HINT_LINE_LEN - 3)}...`
+    : line;
+}
+
+/**
+ * Extract lowercase alphanumeric/underscore tokens from a line for similarity fallback.
+ * @param {string} text
+ * @returns {Set<string>}
+ */
+function tokenizeForHint(text) {
+  const tokens = text.toLowerCase().match(/[a-z0-9_]+/g);
+  return new Set(tokens || []);
+}
+
+/**
+ * Compute Jaccard similarity between two token sets.
+ * @param {Set<string>} a
+ * @param {Set<string>} b
+ * @returns {number}
+ */
+function tokenJaccard(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const tok of a) {
+    if (b.has(tok)) intersection += 1;
+  }
+  return intersection / (a.size + b.size - intersection);
+}
+
+/**
+ * Find a compact nearest-match hint (up to 3 lines) when a hunk fails to match.
+ * Uses an inverted index of trimmed non-blank lines first, falling back to token overlap
+ * when no trimmed line matches identically.
+ * @param {string[]} fileLines
+ * @param {string[]} oldLines
+ * @param {boolean} [preferEof=false]
+ * @returns {string}
+ */
+function findNearestMatchHint(fileLines, oldLines, preferEof = false) {
+  if (fileLines.length === 0 || oldLines.length === 0) return '';
+  const oldTrimmed = oldLines.map((l) => l.trim());
+  const nonBlankOld = [];
+  for (let k = 0; k < oldTrimmed.length; k += 1) {
+    if (oldTrimmed[k].length > 0) nonBlankOld.push({ k, text: oldTrimmed[k] });
+  }
+  if (nonBlankOld.length === 0) return '';
+
+  // Step 1: Inverted index vote for candidate window start indices.
+  /** @type {Map<string, number[]>} */
+  const lineIndex = new Map();
+  for (let i = 0; i < fileLines.length; i += 1) {
+    const t = fileLines[i].trim();
+    if (!t) continue;
+    let bucket = lineIndex.get(t);
+    if (!bucket) {
+      bucket = [];
+      lineIndex.set(t, bucket);
+    }
+    bucket.push(i);
+  }
+
+  const hasRareLine = nonBlankOld.some(({ text }) => {
+    const len = lineIndex.get(text)?.length || 0;
+    return len > 0 && len <= NEAREST_HINT_MAX_COMMON_HITS;
+  });
+
+  /** @type {Map<number, number>} */
+  const votes = new Map();
+  for (const { k, text } of nonBlankOld) {
+    const positions = lineIndex.get(text);
+    if (!positions) continue;
+    if (hasRareLine && positions.length > NEAREST_HINT_MAX_COMMON_HITS) continue;
+    if (positions.length > 200) continue;
+    for (const pos of positions) {
+      const start = pos - k;
+      votes.set(start, (votes.get(start) || 0) + 1);
+    }
+  }
+
+  if (votes.size > 0) {
+    const topCandidates = [...votes.entries()]
+      .sort((a, b) => b[1] - a[1] || (preferEof ? b[0] - a[0] : a[0] - b[0]))
+      .slice(0, 25);
+
+    let best = null;
+    for (const [rawStart] of topCandidates) {
+      const start = Math.max(0, Math.min(fileLines.length - 1, rawStart));
+      const windowEnd = Math.min(fileLines.length, start + oldLines.length);
+      /** @type {Map<string, number>} */
+      const windowCounts = new Map();
+      for (let i = start; i < windowEnd; i += 1) {
+        const t = fileLines[i].trim();
+        if (!t) continue;
+        windowCounts.set(t, (windowCounts.get(t) || 0) + 1);
+      }
+
+      let matchedCount = 0;
+      let positionalCount = 0;
+      for (let k = 0; k < oldTrimmed.length; k += 1) {
+        const t = oldTrimmed[k];
+        if (!t) continue;
+        const avail = windowCounts.get(t) || 0;
+        if (avail > 0) {
+          matchedCount += 1;
+          windowCounts.set(t, avail - 1);
+        }
+        const fileLine = fileLines[start + k];
+        if (fileLine !== undefined && fileLine.trim() === t) {
+          positionalCount += 1;
+        }
+      }
+
+      if (
+        !best ||
+        matchedCount > best.matchedCount ||
+        (matchedCount === best.matchedCount && positionalCount > best.positionalCount) ||
+        (matchedCount === best.matchedCount && positionalCount === best.positionalCount &&
+          (preferEof ? start > best.start : start < best.start))
+      ) {
+        best = { start, matchedCount, positionalCount };
+      }
+    }
+
+    if (best && best.matchedCount > 0) {
+      const showCount = Math.min(NEAREST_HINT_MAX_LINES, Math.max(1, oldLines.length), fileLines.length - best.start);
+      const snippet = [];
+      for (let offset = 0; offset < showCount; offset += 1) {
+        const idx = best.start + offset;
+        snippet.push(`  ${idx + 1}: ${truncateHintLine(fileLines[idx])}`);
+      }
+      return `\nNearest match near line ${best.start + 1} (${best.matchedCount}/${nonBlankOld.length} non-blank lines matched):\n${snippet.join('\n')}`;
+    }
+  }
+
+  // Step 2: Lightweight token-overlap fallback for near-miss lines (typos / changed literals).
+  if (fileLines.length <= NEAREST_HINT_MAX_SCAN_LINES) {
+    const target = nonBlankOld[0];
+    const targetTokens = tokenizeForHint(target.text);
+    if (targetTokens.size === 0) return '';
+    let bestScore = 0;
+    let bestIdx = -1;
+    for (let i = 0; i < fileLines.length; i += 1) {
+      const trimmed = fileLines[i].trim();
+      if (!trimmed) continue;
+      const score = tokenJaccard(targetTokens, tokenizeForHint(trimmed));
+      if (score > bestScore || (score === bestScore && preferEof && i > bestIdx)) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1 && bestScore >= NEAREST_HINT_MIN_TOKEN_JACCARD) {
+      const anchorStart = Math.max(0, bestIdx - target.k);
+      const showCount = Math.min(NEAREST_HINT_MAX_LINES, Math.max(1, oldLines.length), fileLines.length - anchorStart);
+      const snippet = [];
+      for (let offset = 0; offset < showCount; offset += 1) {
+        const idx = anchorStart + offset;
+        snippet.push(`  ${idx + 1}: ${truncateHintLine(fileLines[idx])}`);
+      }
+      return `\nNearest match near line ${bestIdx + 1}:\n${snippet.join('\n')}`;
+    }
+  }
+
+  return '';
+}
+
+/**
+ * Test whether `oldLines` matches `fileLines` at a single fixed `start` index
+ * using the 3-tier tolerant comparison (exact -> trimEnd -> indentShift).
+ * @param {string[]} fileLines
+ * @param {number} start
+ * @param {string[]} oldLines
+ * @param {string[]} newLines
+ * @param {Array<{ type: 'context' | 'remove' | 'add', text: string }> | null} hunkOps
+ */
+function matchWindowAt(fileLines, start, oldLines, newLines, hunkOps) {
+  const count = oldLines.length;
+
+  // Tier 1: Exact line match.
+  let exactOk = true;
+  for (let k = 0; k < count; k += 1) {
+    if (fileLines[start + k] !== oldLines[k]) {
+      exactOk = false;
+      break;
+    }
+  }
+  if (exactOk) {
+    return {
+      start,
+      end: start + count,
+      replacementLines: buildReplacementLines(fileLines, start, newLines, hunkOps, 'exact', '', ''),
+      tier: 'exact'
+    };
+  }
+
+  // Tier 2: Trailing-whitespace-trimmed line match.
+  let trimOk = true;
+  for (let k = 0; k < count; k += 1) {
+    if (fileLines[start + k].trimEnd() !== oldLines[k].trimEnd()) {
+      trimOk = false;
+      break;
+    }
+  }
+  if (trimOk) {
+    return {
+      start,
+      end: start + count,
+      replacementLines: buildReplacementLines(fileLines, start, newLines, hunkOps, 'trimEnd', '', ''),
+      tier: 'trimEnd'
+    };
+  }
+
+  // Tier 3: Common-indentation-shifted line match.
+  if (oldLines.some((line) => line.trim().length > 0)) {
+    const window = fileLines.slice(start, start + count);
+    let blankOk = true;
+    for (let k = 0; k < count; k += 1) {
+      if ((window[k].trim().length === 0) !== (oldLines[k].trim().length === 0)) {
+        blankOk = false;
+        break;
+      }
+    }
+    if (blankOk) {
+      const oldBase = getCommonIndent(oldLines);
+      const fileBase = getCommonIndent(window);
+      let contentOk = true;
+      for (let k = 0; k < count; k += 1) {
+        if (oldLines[k].trim().length === 0) continue;
+        if (window[k].slice(fileBase.length).trimEnd() !== oldLines[k].slice(oldBase.length).trimEnd()) {
+          contentOk = false;
+          break;
+        }
+      }
+      if (contentOk) {
+        return {
+          start,
+          end: start + count,
+          replacementLines: buildReplacementLines(fileLines, start, newLines, hunkOps, 'indentShift', oldBase, fileBase),
+          tier: 'indentShift'
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Match `oldLines` against `fileLines` using 3-tier strict-unique tolerant matching:
+ *   0. When `endOfFile` is true, check anchored match at EOF first (strictly unique at EOF).
  *   1. Exact line match (LF-normalized)
  *   2. Trailing-whitespace-trimmed line match
  *   3. Common-indentation-shifted line match
  *
- * Returns `{ start, end, replacementLines, tier }` or `{ error }`.
+ * Returns `{ start, end, replacementLines, tier, anchoredEof? }` or `{ error }`.
  *
  * @param {object} params
  * @param {string[]} params.fileLines
@@ -261,12 +520,16 @@ function buildReplacementLines(fileLines, start, newLines, hunkOps, tier, oldBas
  * @param {Array<{ type: 'context' | 'remove' | 'add', text: string }> | null} params.hunkOps
  * @param {string} params.shownPath
  * @param {number} params.hunkNumber
+ * @param {boolean} [params.endOfFile]
  */
-function matchLinesTolerant({ fileLines, oldLines, newLines, hunkOps, shownPath, hunkNumber }) {
+function matchLinesTolerant({ fileLines, oldLines, newLines, hunkOps, shownPath, hunkNumber, endOfFile = false }) {
   const count = oldLines.length;
   if (count === 0) {
     if (fileLines.length === 0) {
       return { start: 0, end: 0, replacementLines: newLines, tier: 'exact' };
+    }
+    if (endOfFile) {
+      return { start: fileLines.length, end: fileLines.length, replacementLines: newLines, tier: 'exact', anchoredEof: true };
     }
     return {
       error: `Hunk #${hunkNumber} in ${shownPath} has no context or removed lines to anchor the insertion. Add context lines.`
@@ -280,6 +543,14 @@ function matchLinesTolerant({ fileLines, oldLines, newLines, hunkOps, shownPath,
   }
 
   const maxStart = fileLines.length - count;
+
+  // Tier 0: EOF-anchored match when `*** End of File` is set.
+  if (endOfFile) {
+    const eofMatch = matchWindowAt(fileLines, maxStart, oldLines, newLines, hunkOps);
+    if (eofMatch) {
+      return { ...eofMatch, anchoredEof: true };
+    }
+  }
 
   // Tier 1: Exact line match (LF-normalized).
   const exactMatches = [];
@@ -386,8 +657,12 @@ function matchLinesTolerant({ fileLines, oldLines, newLines, hunkOps, shownPath,
   }
 
   const preview = oldLines.slice(0, 3).map((l) => l.trim()).join(' | ').slice(0, 120);
+  const modes = endOfFile
+    ? 'EOF-anchored, exact, trailing-whitespace-trimmed, and indentation-shifted'
+    : 'exact, trailing-whitespace-trimmed, and indentation-shifted';
+  const hint = findNearestMatchHint(fileLines, oldLines, endOfFile);
   return {
-    error: `Hunk #${hunkNumber} in ${shownPath} failed: no matching lines found (tried exact, trailing-whitespace-trimmed, and indentation-shifted). First lines: ${preview}`
+    error: `Hunk #${hunkNumber} in ${shownPath} failed: no matching lines found (tried ${modes}). First lines: ${preview}${hint}`
   };
 }
 
@@ -396,13 +671,15 @@ function matchLinesTolerant({ fileLines, oldLines, newLines, hunkOps, shownPath,
  *   *** Begin Patch
  *   *** Add File: <path>
  *   *** Update File: <path>
+ *   *** Move to: <new_path>   (optional, immediately after Update File)
+ *   *** End of File           (optional, anchors the preceding hunk at EOF)
  *   *** Delete File: <path>
  *   *** End Patch
  *
  * @param {string} patchText
  * @returns {{ ops?: Array<any>, error?: string }}
  */
-function parseCodexPatch(patchText) {
+export function parseCodexPatch(patchText) {
   if (typeof patchText !== 'string' || !patchText.trim()) {
     return { error: 'patch must be a non-empty string.' };
   }
@@ -470,39 +747,69 @@ function parseCodexPatch(patchText) {
         return { error: `Line ${i + 1}: "*** Update File:" is missing a file path.` };
       }
       i += 1;
+
+      let moveTo;
+      if (i < endIdx && lines[i].startsWith('*** Move to:')) {
+        moveTo = lines[i].slice('*** Move to:'.length).trim();
+        if (!moveTo) {
+          return { error: `Line ${i + 1} in Update File "${filePath}": "*** Move to:" is missing a file path.` };
+        }
+        i += 1;
+        if (i < endIdx && lines[i].startsWith('*** Move to:')) {
+          return { error: `Line ${i + 1} in Update File "${filePath}": duplicate "*** Move to:" directive.` };
+        }
+      }
+
       const hunks = [];
       let currentHunk = null;
 
       const flushHunk = () => {
-        if (!currentHunk) return;
+        if (!currentHunk) return false;
         // Drop accidental trailing blank separator lines only if they were unprefixed empty lines.
         while (currentHunk.ops.length > 0 && currentHunk.ops[currentHunk.ops.length - 1].implicitBlank) {
           currentHunk.ops.pop();
         }
-        if (currentHunk.ops.length > 0) {
-          hunks.push({ hunkOps: currentHunk.ops });
+        const hadOps = currentHunk.ops.length > 0;
+        if (hadOps) {
+          const entry = { hunkOps: currentHunk.ops };
+          if (currentHunk.endOfFile) {
+            entry.endOfFile = true;
+          }
+          hunks.push(entry);
         }
         currentHunk = null;
+        return hadOps;
       };
 
       while (i < endIdx) {
         const cur = lines[i];
         if (cur.trim() === '*** End of File') {
+          if (!currentHunk) {
+            return { error: `Line ${i + 1} in Update File "${filePath}": "*** End of File" must follow hunk lines.` };
+          }
+          currentHunk.endOfFile = true;
+          const hadOps = flushHunk();
+          if (!hadOps) {
+            return { error: `Line ${i + 1} in Update File "${filePath}": "*** End of File" must follow hunk lines.` };
+          }
           i += 1;
           continue;
+        }
+        if (cur.startsWith('*** Move to:')) {
+          return { error: `Line ${i + 1} in Update File "${filePath}": "*** Move to:" must appear immediately after "*** Update File:".` };
         }
         if (cur.startsWith('*** ')) {
           break;
         }
         if (cur.startsWith('@@')) {
           flushHunk();
-          currentHunk = { ops: [] };
+          currentHunk = { ops: [], endOfFile: false };
           i += 1;
           continue;
         }
         if (cur.startsWith(' ') || cur.startsWith('-') || cur.startsWith('+')) {
           if (!currentHunk) {
-            currentHunk = { ops: [] };
+            currentHunk = { ops: [], endOfFile: false };
           }
           const prefix = cur[0];
           currentHunk.ops.push({
@@ -523,10 +830,14 @@ function parseCodexPatch(patchText) {
       }
 
       flushHunk();
-      if (hunks.length === 0) {
+      if (hunks.length === 0 && !moveTo) {
         return { error: `Update File "${filePath}" contains no hunks.` };
       }
-      ops.push({ action: 'update', path: filePath, hunks });
+      const updateOp = { action: 'update', path: filePath, hunks };
+      if (moveTo) {
+        updateOp.moveTo = moveTo;
+      }
+      ops.push(updateOp);
       continue;
     }
 
@@ -586,12 +897,21 @@ function parseStructuredFiles(files) {
     if (hasContent) {
       return { error: `files[${i}] (${entry.path}): "update" action must use hunks[] instead of content.` };
     }
-    if (!Array.isArray(entry.hunks) || entry.hunks.length === 0) {
+    const hasMoveTo = entry.moveTo !== undefined;
+    let moveTo;
+    if (hasMoveTo) {
+      if (typeof entry.moveTo !== 'string' || !entry.moveTo.trim()) {
+        return { error: `files[${i}] (${entry.path}): moveTo must be a non-empty string.` };
+      }
+      moveTo = entry.moveTo;
+    }
+    const hunksList = entry.hunks === undefined && hasMoveTo ? [] : entry.hunks;
+    if (!Array.isArray(hunksList) || (hunksList.length === 0 && !hasMoveTo)) {
       return { error: `files[${i}] (${entry.path}): "update" action requires a non-empty hunks[] array.` };
     }
     const normalizedHunks = [];
-    for (let h = 0; h < entry.hunks.length; h += 1) {
-      const hunk = entry.hunks[h];
+    for (let h = 0; h < hunksList.length; h += 1) {
+      const hunk = hunksList[h];
       if (!hunk || typeof hunk.oldText !== 'string' || hunk.oldText.length === 0) {
         return { error: `files[${i}].hunks[${h}] (${entry.path}): oldText must be a non-empty string.` };
       }
@@ -600,7 +920,11 @@ function parseStructuredFiles(files) {
       }
       normalizedHunks.push({ oldText: hunk.oldText, newText: hunk.newText });
     }
-    ops.push({ action: 'update', path: entry.path, hunks: normalizedHunks });
+    const updateOp = { action: 'update', path: entry.path, hunks: normalizedHunks };
+    if (moveTo !== undefined) {
+      updateOp.moveTo = moveTo;
+    }
+    ops.push(updateOp);
   }
 
   return { ops };
@@ -608,13 +932,19 @@ function parseStructuredFiles(files) {
 
 /**
  * Compute a compact unified diff and line-change counts between `oldLines` and `newLines`
- * for an update operation using exact changed line spans.
- * @param {string} posixPath
+ * for an update (or update + move) operation using exact changed line spans.
+ * @param {string} oldPosixPath
  * @param {string[]} oldLines
  * @param {string[]} newLines
+ * @param {string} [newPosixPath]
  * @returns {{ diffLines: string[], additions: number, deletions: number }}
  */
-function buildUpdateDiff(posixPath, oldLines, newLines) {
+function buildUpdateDiff(oldPosixPath, oldLines, newLines, newPosixPath = oldPosixPath) {
+  const isRename = newPosixPath !== oldPosixPath;
+  const renameHeaders = isRename
+    ? [`rename from ${oldPosixPath}`, `rename to ${newPosixPath}`]
+    : [];
+
   // Trim common prefix and suffix to locate changed core windows without O(n*m) DP.
   let prefix = 0;
   const minLen = Math.min(oldLines.length, newLines.length);
@@ -635,6 +965,18 @@ function buildUpdateDiff(posixPath, oldLines, newLines) {
   const deletions = oldEnd - prefix;
 
   if (additions === 0 && deletions === 0) {
+    if (isRename) {
+      return {
+        diffLines: [
+          `--- a/${oldPosixPath}`,
+          `+++ b/${newPosixPath}`,
+          'similarity index 100%',
+          ...renameHeaders
+        ],
+        additions: 0,
+        deletions: 0
+      };
+    }
     return { diffLines: [], additions: 0, deletions: 0 };
   }
 
@@ -648,8 +990,9 @@ function buildUpdateDiff(posixPath, oldLines, newLines) {
   const newHeaderStart = newCount === 0 ? ctxStart : ctxStart + 1;
 
   const diffLines = [
-    `--- a/${posixPath}`,
-    `+++ b/${posixPath}`,
+    ...renameHeaders,
+    `--- a/${oldPosixPath}`,
+    `+++ b/${newPosixPath}`,
     `@@ -${oldHeaderStart},${oldCount} +${newHeaderStart},${newCount} @@`
   ];
   for (let i = ctxStart; i < prefix; i += 1) diffLines.push(` ${oldLines[i]}`);
@@ -658,6 +1001,36 @@ function buildUpdateDiff(posixPath, oldLines, newLines) {
   for (let i = oldEnd; i < oldCtxEnd; i += 1) diffLines.push(` ${oldLines[i]}`);
 
   return { diffLines, additions, deletions };
+}
+
+/**
+ * Create parent directories for `filePath`, recording any newly created directories
+ * shallowest-first so reverse iteration cleans them up deepest-first on rollback.
+ * @param {string} filePath
+ * @param {string[]} createdDirs
+ */
+async function ensureParentDir(filePath, createdDirs) {
+  const dir = dirname(filePath);
+  const toCreate = [];
+  let cursor = dir;
+  while (true) {
+    try {
+      await lstat(cursor);
+      break;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') break;
+      toCreate.push(cursor);
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  if (toCreate.length > 0) {
+    await mkdir(dir, { recursive: true });
+    for (let i = toCreate.length - 1; i >= 0; i -= 1) {
+      createdDirs.push(toCreate[i]);
+    }
+  }
 }
 
 /**
@@ -776,7 +1149,7 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
       properties: {
         patch: {
           type: 'string',
-          description: 'Codex-style patch string (*** Begin Patch / *** Add File: / *** Update File: / *** Delete File: / *** End Patch with @@ hunks).'
+          description: 'Codex-style patch string (*** Begin Patch / *** Add File: / *** Update File: / *** Move to: / *** Delete File: / *** End of File / *** End Patch with @@ hunks).'
         },
         files: {
           type: 'array',
@@ -786,6 +1159,7 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
             properties: {
               path: { type: 'string', description: 'File path relative to workspace.' },
               action: { type: 'string', enum: ['update', 'add', 'delete'], description: 'Operation type (default: "update" when hunks provided, "add" when content provided).' },
+              moveTo: { type: 'string', description: 'Optional destination path relative to workspace for update action.' },
               content: { type: 'string', description: 'Full file content for add action.' },
               hunks: {
                 type: 'array',
@@ -931,9 +1305,9 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
           };
         }
 
-        let originalRaw;
+        let originalBuffer;
         try {
-          originalRaw = await readFile(target, 'utf8');
+          originalBuffer = await readFile(target);
         } catch (error) {
           return {
             content: `Failed to read ${posixPath}: ${error?.message || String(error)}. No files were modified.`,
@@ -942,9 +1316,8 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
           };
         }
 
-        const { normalized, lines: fileLines, eol } = splitFileContent(originalRaw);
-
         if (op.action === 'delete') {
+          const { lines: fileLines } = splitFileContent(originalBuffer.toString('utf8'));
           const diffLines = [
             `--- a/${posixPath}`,
             '+++ /dev/null',
@@ -956,11 +1329,99 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
             target,
             shownPath,
             posixPath,
+            originalBuffer,
             additions: 0,
             deletions: fileLines.length
           });
           continue;
         }
+
+        // Validate optional `moveTo` destination for update operations.
+        let isMove = false;
+        let destTarget = target;
+        let destShownPath = shownPath;
+        let destPosixPath = posixPath;
+        if (op.moveTo !== undefined) {
+          const destValidated = await validatePath(op.moveTo);
+          if (destValidated.error) {
+            return {
+              content: `${destValidated.error} No files were modified.`,
+              details: { failedPath: op.moveTo, movedFrom: posixPath },
+              isError: true
+            };
+          }
+          const destKey = process.platform === 'win32'
+            ? destValidated.target.toLowerCase()
+            : destValidated.target;
+
+          if (destKey !== dedupeKey) {
+            if (seenPaths.has(destKey)) {
+              return {
+                content: `Move destination ${destValidated.posixPath} collides with another operation in the same patch. No files were modified.`,
+                details: { failedPath: destValidated.posixPath, movedFrom: posixPath },
+                isError: true
+              };
+            }
+            let destExists = false;
+            try {
+              await lstat(destValidated.target);
+              destExists = true;
+            } catch (error) {
+              if (error?.code !== 'ENOENT') {
+                return {
+                  content: `Failed to inspect move destination ${destValidated.posixPath}: ${error?.message || String(error)}. No files were modified.`,
+                  details: { failedPath: destValidated.posixPath, movedFrom: posixPath },
+                  isError: true
+                };
+              }
+            }
+            if (destExists) {
+              return {
+                content: `Cannot move ${posixPath} to ${destValidated.posixPath}: destination already exists. No files were modified.`,
+                details: { failedPath: destValidated.posixPath, movedFrom: posixPath, code: 'EEXIST' },
+                isError: true
+              };
+            }
+            seenPaths.add(destKey);
+            isMove = true;
+            destTarget = destValidated.target;
+            destShownPath = destValidated.shownPath;
+            destPosixPath = destValidated.posixPath;
+          }
+        }
+
+        // Pure move (no hunks): preserve exact bytes (safe even for non-UTF8 content).
+        if (op.hunks.length === 0) {
+          if (isMove) {
+            allDiffLines.push(
+              `--- a/${posixPath}`,
+              `+++ b/${destPosixPath}`,
+              'similarity index 100%',
+              `rename from ${posixPath}`,
+              `rename to ${destPosixPath}`
+            );
+          }
+          plan.push({
+            action: 'update',
+            target,
+            shownPath,
+            posixPath,
+            destTarget,
+            destShownPath,
+            destPosixPath,
+            isMove,
+            noWrite: !isMove,
+            originalBuffer,
+            content: originalBuffer,
+            tiers: [],
+            additions: 0,
+            deletions: 0
+          });
+          continue;
+        }
+
+        const originalRaw = originalBuffer.toString('utf8');
+        const { normalized, lines: fileLines, eol } = splitFileContent(originalRaw);
 
         // action === 'update': resolve all hunks into character-offset edits on `normalized`.
         const lineStarts = computeLineStarts(fileLines);
@@ -992,11 +1453,13 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
               newLines,
               hunkOps: hunk.hunkOps,
               shownPath: posixPath,
-              hunkNumber
+              hunkNumber,
+              endOfFile: Boolean(hunk.endOfFile)
             });
             if (matched.error) {
+              const sep = matched.error.includes('\n') ? '\n' : ' ';
               return {
-                content: `${matched.error} No files were modified.`,
+                content: `${matched.error}${sep}No files were modified.`,
                 details: { failedPath: posixPath, hunkIndex: h },
                 isError: true
               };
@@ -1006,8 +1469,14 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
             const startOffset = matched.start < fileLines.length ? lineStarts[matched.start] : normalized.length;
             const endOffset = matched.end < fileLines.length ? lineStarts[matched.end] : normalized.length;
             const spanHasTrailingNl = matched.end < fileLines.length || normalized.endsWith('\n');
+            const needsLeadingNl =
+              matched.start === fileLines.length &&
+              matched.end === fileLines.length &&
+              normalized.length > 0 &&
+              !normalized.endsWith('\n') &&
+              matched.replacementLines.length > 0;
             const newText = matched.replacementLines.length > 0
-              ? `${matched.replacementLines.join('\n')}${spanHasTrailingNl ? '\n' : ''}`
+              ? `${needsLeadingNl ? '\n' : ''}${matched.replacementLines.join('\n')}${spanHasTrailingNl ? '\n' : ''}`
               : '';
             resolvedEdits.push({ hunkNumber, startOffset, endOffset, newText });
             continue;
@@ -1051,8 +1520,9 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
             hunkNumber
           });
           if (matched.error) {
+            const sep = matched.error.includes('\n') ? '\n' : ' ';
             return {
-              content: `${matched.error} No files were modified.`,
+              content: `${matched.error}${sep}No files were modified.`,
               details: { failedPath: posixPath, hunkIndex: h },
               isError: true
             };
@@ -1101,7 +1571,7 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
         }
 
         const { lines: updatedLines } = splitFileContent(updatedLf);
-        const { diffLines, additions, deletions } = buildUpdateDiff(posixPath, fileLines, updatedLines);
+        const { diffLines, additions, deletions } = buildUpdateDiff(posixPath, fileLines, updatedLines, destPosixPath);
         allDiffLines.push(...diffLines);
 
         plan.push({
@@ -1109,7 +1579,13 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
           target,
           shownPath,
           posixPath,
-          content: finalContent,
+          destTarget,
+          destShownPath,
+          destPosixPath,
+          isMove,
+          noWrite: false,
+          originalBuffer,
+          content: Buffer.from(finalContent, 'utf8'),
           eol,
           tiers: [...tiersUsed],
           additions,
@@ -1117,21 +1593,85 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
         });
       }
 
-      // Phase 2: All validations & computations succeeded — commit changes to disk.
+      // Phase 2: All validations & computations succeeded — commit atomically with rollback on failure.
+      /** @type {Array<() => Promise<void>>} */
+      const rollbackActions = [];
+      /** @type {string[]} */
+      const createdDirs = [];
       const filesSummary = [];
-      for (const item of plan) {
-        if (item.action === 'add' || item.action === 'update') {
-          await mkdir(dirname(item.target), { recursive: true });
-          await writeFile(item.target, item.content, 'utf8');
-        } else if (item.action === 'delete') {
-          await unlink(item.target);
+      let activePath = null;
+
+      try {
+        for (const item of plan) {
+          activePath = item.isMove ? item.destPosixPath : item.posixPath;
+          if (item.action === 'add') {
+            await ensureParentDir(item.target, createdDirs);
+            await writeFile(item.target, item.content, { encoding: 'utf8', flag: 'wx' });
+            rollbackActions.push(async () => { await unlink(item.target); });
+          } else if (item.action === 'update') {
+            if (item.isMove) {
+              await ensureParentDir(item.destTarget, createdDirs);
+              await writeFile(item.destTarget, item.content, { flag: 'wx' });
+              rollbackActions.push(async () => { await unlink(item.destTarget); });
+              await unlink(item.target);
+              rollbackActions.push(async () => { await writeFile(item.target, item.originalBuffer); });
+            } else if (!item.noWrite) {
+              await ensureParentDir(item.target, createdDirs);
+              await writeFile(item.target, item.content);
+              rollbackActions.push(async () => { await writeFile(item.target, item.originalBuffer); });
+            }
+          } else if (item.action === 'delete') {
+            await unlink(item.target);
+            rollbackActions.push(async () => { await writeFile(item.target, item.originalBuffer); });
+          }
+
+          if (item.isMove) {
+            filesSummary.push({
+              path: item.destPosixPath,
+              action: item.action,
+              additions: item.additions,
+              deletions: item.deletions,
+              movedFrom: item.posixPath,
+              moveTo: item.destPosixPath
+            });
+          } else {
+            filesSummary.push({
+              path: item.posixPath,
+              action: item.action,
+              additions: item.additions,
+              deletions: item.deletions
+            });
+          }
         }
-        filesSummary.push({
-          path: item.posixPath,
-          action: item.action,
-          additions: item.additions,
-          deletions: item.deletions
-        });
+      } catch (error) {
+        const rollbackErrors = [];
+        for (let r = rollbackActions.length - 1; r >= 0; r -= 1) {
+          try {
+            await rollbackActions[r]();
+          } catch (rbErr) {
+            rollbackErrors.push(rbErr?.message || String(rbErr));
+          }
+        }
+        for (let d = createdDirs.length - 1; d >= 0; d -= 1) {
+          try {
+            await rmdir(createdDirs[d]);
+          } catch {
+            // Directory may already be removed or non-empty.
+          }
+        }
+        const suffix = rollbackErrors.length > 0
+          ? ` Rollback encountered errors: ${rollbackErrors.join('; ')}`
+          : ' All prior changes were rolled back.';
+        return {
+          content: `Failed to apply patch at ${activePath || 'commit'}: ${error?.message || String(error)}.${suffix}`,
+          details: {
+            failedPath: activePath,
+            code: error?.code,
+            rolledBack: rollbackErrors.length === 0,
+            ...(rollbackErrors.length > 0 ? { rollbackErrors } : {})
+          },
+          isError: true
+        };
       }
 
       const diff = capDiffOutput(allDiffLines);
@@ -1139,6 +1679,9 @@ export function createApplyPatchTool({ workspaceRoot = process.cwd() } = {}) {
       const totalDel = filesSummary.reduce((sum, f) => sum + f.deletions, 0);
       const headline = `Applied patch to ${filesSummary.length} file(s) (+${totalAdd} -${totalDel}):`;
       const listLines = filesSummary.map((f) => {
+        if (f.movedFrom && f.moveTo) {
+          return `  R ${f.movedFrom} -> ${f.moveTo} (+${f.additions} -${f.deletions})`;
+        }
         const tag = f.action === 'add' ? 'A' : (f.action === 'delete' ? 'D' : 'M');
         return `  ${tag} ${f.path} (+${f.additions} -${f.deletions})`;
       });

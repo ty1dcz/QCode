@@ -36,6 +36,9 @@ export class Agent {
    * @param {(name: string) => Promise<import('../ai/types.js').ToolDefinition | null | undefined> | import('../ai/types.js').ToolDefinition | null | undefined} [options.resolveToolByName]
    * @param {(tools: import('../ai/types.js').ToolDefinition[]) => Promise<void> | void} [options.onActivateTools]
    * @param {number} [options.toolTimeoutMs]
+   * @param {(toolName: string, args: any) => boolean} [options.isParallelSafeTool]
+   * @param {boolean} [options.parallelToolCalls]
+   * @param {number} [options.maxParallelTools]
    * @param {string} [options.cwd]
    */
   constructor(options = {}) {
@@ -45,6 +48,9 @@ export class Agent {
     this.resolveToolByName = options.resolveToolByName;
     this.onActivateTools = options.onActivateTools;
     this.toolTimeoutMs = options.toolTimeoutMs;
+    this.isParallelSafeTool = options.isParallelSafeTool;
+    this.parallelToolCalls = options.parallelToolCalls;
+    this.maxParallelTools = options.maxParallelTools;
     this.cwd = options.cwd ?? process.cwd();
 
     this.state = {
@@ -151,6 +157,9 @@ export class Agent {
           resolveToolByName: this.resolveToolByName,
           onActivateTools: this.onActivateTools,
           toolTimeoutMs: this.toolTimeoutMs,
+          isParallelSafeTool: this.isParallelSafeTool,
+          parallelToolCalls: this.parallelToolCalls,
+          maxParallelTools: this.maxParallelTools,
           cwd: this.cwd,
           getSteeringMessages: () => {
             const items = this._steeringQueue;

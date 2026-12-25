@@ -348,7 +348,10 @@ describe('agentLoop v2 primitives', () => {
 
     assert.equal(msg.content, 'ok');
     assert.equal(metas.length, 1);
-    assert.deepEqual(Object.keys(metas[0]).sort(), ['httpStatus', 'model', 'requestChars', 'retryCount', 'toolCount']);
+    assert.deepEqual(
+      Object.keys(metas[0]).sort(),
+      ['httpStatus', 'model', 'rateLimits', 'requestChars', 'retryCount', 'toolCount', 'turnState']
+    );
     assert.equal(metas[0].retryCount, 1);
     assert.equal(metas[0].httpStatus, 200);
     assert.equal(metas[0].toolCount, 1);

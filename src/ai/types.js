@@ -127,10 +127,33 @@
  */
 
 /**
+ * @typedef {Object} RateLimitSnapshot
+ * @property {number | null} remainingRequests
+ * @property {number | null} remainingTokens
+ * @property {string | null} resetRequests
+ * @property {string | null} resetTokens
+ * @property {number | null} limitRequests
+ * @property {number | null} limitTokens
+ */
+
+/**
+ * @typedef {Object} TurnContextMeta
+ * @property {number} retryCount
+ * @property {number | null} httpStatus
+ * @property {number} requestChars
+ * @property {number} toolCount
+ * @property {string} model
+ * @property {string | null} turnState
+ * @property {RateLimitSnapshot | null} rateLimits
+ */
+
+/**
  * @typedef {| { type: 'text_delta', delta: string }
  *   | { type: 'thinking_delta', delta: string }
  *   | { type: 'toolcall_delta', index: number, id?: string, name?: string, argumentsDelta?: string }
- *   | { type: 'done', message: AssistantAgentMessage }} ModelStreamEvent
+ *   | { type: 'toolcall_done', index: number, toolCall: ToolCall }
+ *   | { type: 'error', message: string, code?: string }
+ *   | { type: 'done', message: AssistantAgentMessage, responseId?: string }} ModelStreamEvent
  */
 
 /**
@@ -281,13 +304,49 @@ export function createCustomMessage({
 }
 
 /**
+ * 创建单次模型请求的标准化元数据快照（不包含任何鉴权请求头）。
+ * @param {Object} [opts]
+ * @param {number} [opts.retryCount]
+ * @param {number | null} [opts.httpStatus]
+ * @param {number} [opts.requestChars]
+ * @param {number} [opts.toolCount]
+ * @param {string} [opts.model]
+ * @param {string | null} [opts.turnState]
+ * @param {RateLimitSnapshot | null} [opts.rateLimits]
+ * @returns {TurnContextMeta}
+ */
+export function createTurnContextMeta({
+  retryCount = 0,
+  httpStatus = null,
+  requestChars = 0,
+  toolCount = 0,
+  model = '',
+  turnState = null,
+  rateLimits = null
+} = {}) {
+  return {
+    retryCount: Number.isFinite(retryCount) ? Math.max(0, Math.floor(retryCount)) : 0,
+    httpStatus: Number.isFinite(httpStatus) ? Number(httpStatus) : null,
+    requestChars: Number.isFinite(requestChars) ? Math.max(0, Math.floor(requestChars)) : 0,
+    toolCount: Number.isFinite(toolCount) ? Math.max(0, Math.floor(toolCount)) : 0,
+    model: String(model ?? ''),
+    turnState: typeof turnState === 'string' && turnState.length > 0 ? turnState : null,
+    rateLimits: rateLimits && typeof rateLimits === 'object' ? rateLimits : null
+  };
+}
+
+/**
  * 不同供应商对缓存 token 的字段命名不同，这里统一成应用自己的格式。
  * @param {Record<string, any> | null | undefined} raw
  * @returns {NormalizedUsage | null}
  */
 export function normalizeUsage(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const promptDetails = raw.prompt_tokens_details || raw.promptTokensDetails || {};
+  const promptDetails = raw.prompt_tokens_details
+    || raw.promptTokensDetails
+    || raw.input_tokens_details
+    || raw.inputTokensDetails
+    || {};
   const cacheReadTokens = raw.cache_read_input_tokens
     ?? raw.cache_read_tokens
     ?? raw.cache_read

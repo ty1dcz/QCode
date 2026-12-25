@@ -5,8 +5,17 @@ import { randomUUID } from 'node:crypto';
 export const SESSION_WORK_MODES = Object.freeze(['build', 'plan']);
 const TODO_STATUSES = Object.freeze(['pending', 'in_progress', 'completed', 'failed']);
 const VALID_TODO_STATUS_SET = new Set(TODO_STATUSES);
+const PLAN_STEP_STATUSES = Object.freeze(['pending', 'in_progress', 'completed']);
+const VALID_PLAN_STEP_STATUS_SET = new Set(PLAN_STEP_STATUSES);
+const PLAN_CHECKBOX_MAP = Object.freeze({
+  pending: '[ ]',
+  in_progress: '[~]',
+  completed: '[x]',
+  failed: '[!]'
+});
 const MAX_TODO_ITEMS = 50;
 const MAX_TODO_TITLE_CHARS = 500;
+const MAX_PLAN_EXPLANATION_CHARS = 2_000;
 const MAX_PLAN_TITLE_CHARS = 200;
 const MAX_PLAN_CONTENT_CHARS = 100_000;
 const WORK_MODE_META_PREFIX = 'session_work_mode:';
@@ -15,6 +24,7 @@ const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS session_todos (
   session_id TEXT PRIMARY KEY,
   items_json TEXT NOT NULL DEFAULT '[]',
+  explanation TEXT,
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS session_plans (
@@ -90,6 +100,150 @@ function requireSessionId(sessionId) {
 }
 
 /**
+ * Ensure older `session_todos` tables have the nullable `explanation` column.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @returns {boolean}
+ */
+function ensureTodoExplanationColumn(db) {
+  try {
+    const columns = db.prepare('PRAGMA table_info(session_todos)').all();
+    if (columns.some((col) => col.name === 'explanation')) {
+      return true;
+    }
+    db.exec('ALTER TABLE session_todos ADD COLUMN explanation TEXT');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Normalize an optional plan/todo explanation string.
+ * @param {any} raw
+ * @returns {string | null}
+ */
+function normalizeExplanation(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new Error('explanation must be a string.');
+  }
+  const trimmed = raw.trim().slice(0, MAX_PLAN_EXPLANATION_CHARS);
+  return trimmed || null;
+}
+
+/**
+ * Attach a non-enumerable `explanation` property to a todo array when present
+ * so array semantics, `JSON.stringify`, and deep equality stay intact.
+ * @template T
+ * @param {T[]} items
+ * @param {string | null | undefined} explanation
+ * @returns {T[] & { explanation?: string }}
+ */
+function attachExplanation(items, explanation) {
+  if (typeof explanation === 'string' && explanation) {
+    Object.defineProperty(items, 'explanation', {
+      value: explanation,
+      enumerable: false,
+      configurable: true
+    });
+  }
+  return items;
+}
+
+/**
+ * Validate Codex-style `update_plan` step entries.
+ * Enforces non-empty steps, valid statuses (`pending | in_progress | completed`),
+ * max length (`MAX_TODO_ITEMS`), and at most one `in_progress` step.
+ * @param {any} plan
+ * @returns {Array<{ step: string, status: 'pending' | 'in_progress' | 'completed' }>}
+ */
+function normalizePlanSteps(plan) {
+  if (!Array.isArray(plan)) {
+    const err = new Error('plan must be an array.');
+    err.code = 'INVALID_PLAN';
+    throw err;
+  }
+  if (plan.length > MAX_TODO_ITEMS) {
+    const err = new Error(`Plan cannot exceed ${MAX_TODO_ITEMS} steps (got ${plan.length}).`);
+    err.code = 'INVALID_PLAN';
+    throw err;
+  }
+
+  let inProgressCount = 0;
+  const normalized = plan.map((entry, idx) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      const err = new Error(`Plan step #${idx + 1} must be an object.`);
+      err.code = 'INVALID_PLAN';
+      throw err;
+    }
+    const step = typeof entry.step === 'string' ? entry.step.trim().slice(0, MAX_TODO_TITLE_CHARS) : '';
+    if (!step) {
+      const err = new Error(`Plan step #${idx + 1}: step must be a non-empty string.`);
+      err.code = 'INVALID_PLAN';
+      throw err;
+    }
+    const rawStatus = typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : '';
+    if (!VALID_PLAN_STEP_STATUS_SET.has(rawStatus)) {
+      const err = new Error(
+        `Plan step #${idx + 1}: invalid status "${entry.status}". Expected one of: ${PLAN_STEP_STATUSES.join(', ')}.`
+      );
+      err.code = 'INVALID_PLAN';
+      throw err;
+    }
+    if (rawStatus === 'in_progress') {
+      inProgressCount += 1;
+    }
+    return { step, status: /** @type {'pending' | 'in_progress' | 'completed'} */ (rawStatus) };
+  });
+
+  if (inProgressCount > 1) {
+    const err = new Error(`At most one plan step can be "in_progress" at a time (found ${inProgressCount}).`);
+    err.code = 'MULTIPLE_IN_PROGRESS';
+    throw err;
+  }
+
+  return normalized;
+}
+
+/**
+ * Format a plan/todo checklist and optional explanation as Markdown.
+ * Accepts items using `step`, `title`, `content`, or `text`.
+ * @param {Array<{ step?: string, title?: string, content?: string, text?: string, status?: string }>} todos
+ * @param {string | null | undefined} [explanation]
+ * @returns {string}
+ */
+export function formatPlanMarkdown(todos, explanation) {
+  const rawExplanation = explanation === undefined ? todos?.explanation : explanation;
+  const cleanExplanation = typeof rawExplanation === 'string' ? rawExplanation.trim() : '';
+  const lines = [];
+  if (cleanExplanation) {
+    lines.push(cleanExplanation);
+  }
+
+  const list = Array.isArray(todos) ? todos : [];
+  const stepLines = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : 'pending';
+    const marker = PLAN_CHECKBOX_MAP[status] ?? '[ ]';
+    const rawLabel = item.step ?? item.title ?? item.content ?? item.text ?? '';
+    const label = String(rawLabel).trim();
+    if (!label) continue;
+    stepLines.push(`- ${marker} ${label}`);
+  }
+
+  if (lines.length > 0) {
+    lines.push('');
+  }
+  if (stepLines.length === 0) {
+    lines.push('_No plan steps._');
+  } else {
+    lines.push(...stepLines);
+  }
+  return lines.join('\n');
+}
+
+/**
  * Safely parse stored todo items JSON.
  * @param {string | null | undefined} raw
  * @returns {Array<{ id: string, title: string, status: string }>}
@@ -135,11 +289,14 @@ export function createPlanTodoManager({ dbHandle } = {}) {
   if (db) {
     db.exec(SCHEMA_SQL);
   }
+  const hasExplanationColumn = db ? ensureTodoExplanationColumn(db) : false;
 
   /** @type {Map<string, 'build' | 'plan'>} */
   const workModes = new Map();
   /** @type {Map<string, Array<{ id: string, title: string, status: string }>>} */
   const memoryTodos = new Map();
+  /** @type {Map<string, string | null>} */
+  const memoryTodoExplanations = new Map();
   /** @type {Map<string, Array<{ id: string, sessionId: string, title: string, content: string, status: string, createdAt: string, resolvedAt: string | null }>>} */
   const memoryPlansBySession = new Map();
   /** @type {Map<string, { id: string, sessionId: string, title: string, content: string, status: string, createdAt: string, resolvedAt: string | null }>} */
@@ -200,36 +357,69 @@ export function createPlanTodoManager({ dbHandle } = {}) {
   };
 
   /**
-   * Get the todo checklist for a session.
+   * Read the optional explanation stored with a session's latest plan/todo update.
    * @param {string} sessionId
-   * @returns {Array<{ id: string, title: string, status: string }>}
+   * @returns {string | null}
+   */
+  const getTodoExplanation = (sessionId) => {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return null;
+
+    if (db) {
+      if (!hasExplanationColumn) return null;
+      const row = db
+        .prepare('SELECT explanation FROM session_todos WHERE session_id = ?')
+        .get(sid);
+      return typeof row?.explanation === 'string' && row.explanation.trim()
+        ? row.explanation.trim()
+        : null;
+    }
+
+    const stored = memoryTodoExplanations.get(sid);
+    return typeof stored === 'string' && stored.trim() ? stored.trim() : null;
+  };
+
+  /**
+   * Get the todo checklist for a session.
+   * When an explanation was stored (e.g. via `update_plan`), it is attached as a
+   * non-enumerable `.explanation` property on the returned array.
+   * @param {string} sessionId
+   * @returns {Array<{ id: string, title: string, status: string }> & { explanation?: string }}
    */
   const getTodos = (sessionId) => {
     const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!sid) return [];
 
     if (db) {
-      const row = db
-        .prepare('SELECT items_json FROM session_todos WHERE session_id = ?')
-        .get(sid);
-      return parseTodoItemsJson(row?.items_json);
+      const row = hasExplanationColumn
+        ? db.prepare('SELECT items_json, explanation FROM session_todos WHERE session_id = ?').get(sid)
+        : db.prepare('SELECT items_json FROM session_todos WHERE session_id = ?').get(sid);
+      const items = parseTodoItemsJson(row?.items_json);
+      const explanation = typeof row?.explanation === 'string' && row.explanation.trim()
+        ? row.explanation.trim()
+        : null;
+      return attachExplanation(items, explanation);
     }
 
     const stored = memoryTodos.get(sid);
-    return stored ? stored.map((item) => ({ ...item })) : [];
+    const items = stored ? stored.map((item) => ({ ...item })) : [];
+    const explanation = memoryTodoExplanations.get(sid) || null;
+    return attachExplanation(items, explanation);
   };
 
   /**
    * Validate and replace the todo checklist for a session (max 50 items).
    * @param {string} sessionId
    * @param {Array<{ id?: string, title: string, status?: string }>} items
-   * @returns {Array<{ id: string, title: string, status: string }>}
+   * @param {{ explanation?: string | null }} [options]
+   * @returns {Array<{ id: string, title: string, status: string }> & { explanation?: string }}
    */
-  const setTodos = (sessionId, items) => {
+  const setTodos = (sessionId, items, options = {}) => {
     const sid = requireSessionId(sessionId);
     if (!Array.isArray(items)) {
       throw new Error('items must be an array.');
     }
+    const explanation = normalizeExplanation(options?.explanation);
 
     const capped = items.slice(0, MAX_TODO_ITEMS);
     const normalized = capped.map((entry, idx) => {
@@ -254,18 +444,34 @@ export function createPlanTodoManager({ dbHandle } = {}) {
 
     const now = new Date().toISOString();
     if (db) {
-      db.prepare(`
-        INSERT INTO session_todos (session_id, items_json, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET
-          items_json = excluded.items_json,
-          updated_at = excluded.updated_at
-      `).run(sid, JSON.stringify(normalized), now);
+      if (hasExplanationColumn) {
+        db.prepare(`
+          INSERT INTO session_todos (session_id, items_json, explanation, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            items_json = excluded.items_json,
+            explanation = excluded.explanation,
+            updated_at = excluded.updated_at
+        `).run(sid, JSON.stringify(normalized), explanation, now);
+      } else {
+        db.prepare(`
+          INSERT INTO session_todos (session_id, items_json, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            items_json = excluded.items_json,
+            updated_at = excluded.updated_at
+        `).run(sid, JSON.stringify(normalized), now);
+      }
     } else {
       memoryTodos.set(sid, normalized.map((item) => ({ ...item })));
+      if (explanation) {
+        memoryTodoExplanations.set(sid, explanation);
+      } else {
+        memoryTodoExplanations.delete(sid);
+      }
     }
 
-    return normalized.map((item) => ({ ...item }));
+    return attachExplanation(normalized.map((item) => ({ ...item })), explanation);
   };
 
   /**
@@ -413,6 +619,7 @@ export function createPlanTodoManager({ dbHandle } = {}) {
     getWorkMode,
     setWorkMode,
     getTodos,
+    getTodoExplanation,
     setTodos,
     submitPlan,
     getLatestPlan,
@@ -432,7 +639,7 @@ function formatTodoSummary(items) {
 }
 
 /**
- * Create the `todo_write`, `todo_read`, and `submit_plan` tool definitions wired
+ * Create the `todo_write`, `todo_read`, `update_plan`, and `submit_plan` tool definitions wired
  * to a `createPlanTodoManager()` instance.
  *
  * @param {{ manager: ReturnType<typeof createPlanTodoManager>, getSessionId?: (ctx?: any) => string | null | undefined, getEmit?: (ctx?: any) => ((event: any) => void) | null | undefined }} options
@@ -542,11 +749,124 @@ export function createPlanTodoTools({ manager, getSessionId, getEmit } = {}) {
       if (!sessionId) return noSessionResult();
 
       const items = manager.getTodos(sessionId);
+      const explanation = typeof manager.getTodoExplanation === 'function'
+        ? manager.getTodoExplanation(sessionId)
+        : (typeof items?.explanation === 'string' && items.explanation.trim() ? items.explanation.trim() : null);
+      const details = { ok: true, sessionId, count: items.length, items };
+      let content = formatTodoSummary(items);
+      if (explanation) {
+        details.explanation = explanation;
+        content = items.length === 0
+          ? `${explanation}\n${content}`
+          : `Explanation: ${explanation}\n${content}`;
+      }
       return {
-        content: formatTodoSummary(items),
-        details: { ok: true, sessionId, count: items.length, items },
+        content,
+        details,
         isError: false
       };
+    }
+  };
+
+  const updatePlanTool = {
+    name: 'update_plan',
+    label: 'Update Plan',
+    description: 'Update the task plan checklist (Codex-compatible). Provide an optional explanation and ordered steps with status pending, in_progress, or completed. At most one step may be in_progress at a time.',
+    promptSnippet: 'update_plan: Update the session plan (explanation?, plan: [{ step, status: pending | in_progress | completed }], max 1 in_progress, max 50).',
+    parameters: {
+      type: 'object',
+      properties: {
+        explanation: {
+          type: 'string',
+          description: 'Optional explanation of why the plan changed or current progress.'
+        },
+        plan: {
+          type: 'array',
+          maxItems: MAX_TODO_ITEMS,
+          description: 'The ordered list of plan steps (max 50 steps, at most one in_progress).',
+          items: {
+            type: 'object',
+            properties: {
+              step: { type: 'string', description: 'Short non-empty description of the step.' },
+              status: {
+                type: 'string',
+                enum: [...PLAN_STEP_STATUSES],
+                description: 'Status of the step.'
+              }
+            },
+            required: ['step', 'status'],
+            additionalProperties: false
+          }
+        }
+      },
+      required: ['plan'],
+      additionalProperties: false
+    },
+    execute: async (args = {}, ctx = {}) => {
+      if (!manager || typeof manager.setTodos !== 'function') {
+        return {
+          content: 'Plan/todo manager is not available.',
+          details: { ok: false, code: 'MANAGER_UNAVAILABLE' },
+          isError: true
+        };
+      }
+      const sessionId = resolveSessionId(ctx);
+      if (!sessionId) return noSessionResult();
+
+      try {
+        const explanation = normalizeExplanation(args?.explanation);
+        const planSteps = normalizePlanSteps(args?.plan);
+
+        // Reuse IDs for unchanged step labels so UI rows stay stable across updates.
+        const existingItems = typeof manager.getTodos === 'function' ? manager.getTodos(sessionId) : [];
+        const existingIdsByTitle = new Map();
+        for (const item of existingItems) {
+          if (!item?.title || !item?.id) continue;
+          const bucket = existingIdsByTitle.get(item.title) || [];
+          bucket.push(item.id);
+          existingIdsByTitle.set(item.title, bucket);
+        }
+
+        const nextItems = planSteps.map(({ step, status }) => {
+          const reusedId = existingIdsByTitle.get(step)?.shift();
+          return {
+            ...(reusedId ? { id: reusedId } : {}),
+            title: step,
+            status
+          };
+        });
+
+        const items = manager.setTodos(sessionId, nextItems, { explanation });
+        const event = { type: 'todo_update', sessionId, items };
+        if (explanation) {
+          event.explanation = explanation;
+        }
+        emitEvent(ctx, event);
+
+        const details = {
+          ok: true,
+          sessionId,
+          count: items.length,
+          items,
+          plan: planSteps
+        };
+        if (explanation) {
+          details.explanation = explanation;
+        }
+        return {
+          content: `Updated plan (${items.length} step${items.length === 1 ? '' : 's'}):\n${formatPlanMarkdown(planSteps, explanation)}`,
+          details,
+          isError: false
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = error && typeof error === 'object' && 'code' in error ? error.code : 'INVALID_PLAN';
+        return {
+          content: `Failed to update plan: ${message}`,
+          details: { ok: false, code, error: message },
+          isError: true
+        };
+      }
     }
   };
 
@@ -598,5 +918,5 @@ export function createPlanTodoTools({ manager, getSessionId, getEmit } = {}) {
     }
   };
 
-  return [todoWriteTool, todoReadTool, submitPlanTool];
+  return [todoWriteTool, todoReadTool, updatePlanTool, submitPlanTool];
 }

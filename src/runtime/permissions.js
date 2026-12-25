@@ -11,8 +11,21 @@ import {
   DEFAULT_BLOCKED_PATTERNS,
   createSafetyGuardExtension
 } from '../../extensions/safety-guard.js';
+import {
+  SANDBOX_MODES,
+  APPROVAL_POLICIES,
+  mapPermissionToCodexPolicy,
+  evaluateCommandPolicy
+} from './exec-policy.js';
 
-export { DEFAULT_BLOCKED_PATTERNS, createSafetyGuardExtension };
+export {
+  DEFAULT_BLOCKED_PATTERNS,
+  createSafetyGuardExtension,
+  SANDBOX_MODES,
+  APPROVAL_POLICIES,
+  mapPermissionToCodexPolicy,
+  evaluateCommandPolicy
+};
 
 /**
  * Supported permission modes.
@@ -32,7 +45,7 @@ const CDP_MUTATING_TOOLS = new Set([
   'cdp_type',
   'cdp_eval'
 ]);
-const PLAN_ALLOWED_TOOLS = new Set(['todo_write', 'todo_read', 'submit_plan']);
+const PLAN_ALLOWED_TOOLS = new Set(['todo_write', 'update_plan', 'todo_read', 'submit_plan']);
 
 /**
  * Tools that only inspect state and are always allowed in every mode (including `read-only` and `plan`).
@@ -64,6 +77,7 @@ export const READ_ONLY_TOOLS = new Set([
   'find_symbols',
   'find_references',
   'repo_map',
+  'view_image',
   'process_status',
   'list_processes',
   'todo_read',
@@ -317,16 +331,25 @@ function safeEmit(emitEvent, event) {
 /**
  * Create a Human-in-the-Loop permission and approval manager.
  *
- * @param {{ initialMode?: string, approvalTimeoutMs?: number }} [options]
+ * @param {{
+ *   initialMode?: string,
+ *   approvalTimeoutMs?: number,
+ *   allowReadOnlyShell?: boolean,
+ *   execPolicyRules?: Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>
+ * }} [options]
  */
 export function createPermissionManager({
   initialMode = 'auto',
-  approvalTimeoutMs = 120_000
+  approvalTimeoutMs = 120_000,
+  allowReadOnlyShell = false,
+  execPolicyRules = []
 } = {}) {
   let mode = normalizePermissionMode(initialMode, 'auto');
   const timeoutMs = Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0
     ? approvalTimeoutMs
     : 120_000;
+  const defaultAllowReadOnlyShell = Boolean(allowReadOnlyShell);
+  const defaultExecPolicyRules = Array.isArray(execPolicyRules) ? execPolicyRules : [];
 
   /** @type {Map<string, Set<string>>} */
   const sessionApprovals = new Map();
@@ -352,6 +375,14 @@ export function createPermissionManager({
    */
   function getMode() {
     return mode;
+  }
+
+  /**
+   * Return the Codex-equivalent `{ sandboxMode, approvalPolicy }` for the current mode.
+   * @returns {{ sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access', approvalPolicy: 'untrusted' | 'on-request' | 'never' }}
+   */
+  function getCodexPolicy() {
+    return mapPermissionToCodexPolicy(mode);
   }
 
   /**
@@ -465,6 +496,8 @@ export function createPermissionManager({
    *   args?: any,
    *   mode?: string,
    *   planMode?: boolean,
+   *   allowReadOnlyShell?: boolean,
+   *   customRules?: Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>,
    *   emitEvent?: (event: any) => void,
    *   signal?: AbortSignal
    * }} params
@@ -476,6 +509,8 @@ export function createPermissionManager({
     args,
     mode: overrideMode,
     planMode = false,
+    allowReadOnlyShell: overrideAllowReadOnlyShell,
+    customRules,
     emitEvent,
     signal
   } = {}) {
@@ -484,6 +519,14 @@ export function createPermissionManager({
     const effectiveMode = overrideMode !== undefined
       ? normalizePermissionMode(overrideMode, mode)
       : mode;
+    const effectiveAllowReadOnlyShell = overrideAllowReadOnlyShell !== undefined
+      ? Boolean(overrideAllowReadOnlyShell)
+      : defaultAllowReadOnlyShell;
+    const effectiveCustomRules = Array.isArray(customRules)
+      ? customRules
+      : defaultExecPolicyRules;
+    const isShellCommandTool = SHELL_COMMAND_TOOLS.has(name);
+    const shellCommand = isShellCommandTool && typeof args?.command === 'string' ? args.command : '';
 
     if (planMode === true) {
       if (READ_ONLY_TOOLS.has(name) || PLAN_ALLOWED_TOOLS.has(name)) {
@@ -500,6 +543,37 @@ export function createPermissionManager({
       if (READ_ONLY_TOOLS.has(name)) {
         return { allowed: true, decision: 'allow' };
       }
+      if (isShellCommandTool && effectiveAllowReadOnlyShell) {
+        const blocked = matchBlockedCommand(name, args);
+        const policy = evaluateCommandPolicy(shellCommand, {
+          mode: effectiveMode,
+          customRules: effectiveCustomRules
+        });
+        if (blocked && policy.decision === 'forbidden') {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `[safety-guard] blocked by execpolicy: ${blocked.reason}`
+          };
+        }
+        if (blocked) {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `[safety-guard] ${blocked.reason}`
+          };
+        }
+        if (policy.decision === 'forbidden') {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `blocked by execpolicy: ${policy.reason}`
+          };
+        }
+        if (policy.decision === 'allow') {
+          return { allowed: true, decision: 'allow' };
+        }
+      }
       return {
         allowed: false,
         decision: 'deny',
@@ -509,6 +583,34 @@ export function createPermissionManager({
 
     if (effectiveMode === 'auto') {
       const blocked = matchBlockedCommand(name, args);
+      if (isShellCommandTool) {
+        const policy = evaluateCommandPolicy(shellCommand, {
+          mode: effectiveMode,
+          customRules: effectiveCustomRules
+        });
+        if (blocked && policy.decision === 'forbidden') {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `[safety-guard] blocked by execpolicy: ${blocked.reason}`
+          };
+        }
+        if (blocked) {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `[safety-guard] ${blocked.reason}`
+          };
+        }
+        if (policy.decision === 'forbidden') {
+          return {
+            allowed: false,
+            decision: 'deny',
+            reason: `blocked by execpolicy: ${policy.reason}`
+          };
+        }
+        return { allowed: true, decision: 'allow' };
+      }
       if (blocked) {
         return {
           allowed: false,
@@ -525,7 +627,36 @@ export function createPermissionManager({
     }
 
     const blocked = matchBlockedCommand(name, args);
-    if (blocked) {
+    if (isShellCommandTool) {
+      const policy = evaluateCommandPolicy(shellCommand, {
+        mode: effectiveMode,
+        customRules: effectiveCustomRules
+      });
+      if (blocked && policy.decision === 'forbidden') {
+        return {
+          allowed: false,
+          decision: 'deny',
+          reason: `[safety-guard] blocked by execpolicy: ${blocked.reason}`
+        };
+      }
+      if (blocked) {
+        return {
+          allowed: false,
+          decision: 'deny',
+          reason: `[safety-guard] ${blocked.reason}`
+        };
+      }
+      if (policy.decision === 'forbidden') {
+        return {
+          allowed: false,
+          decision: 'deny',
+          reason: `blocked by execpolicy: ${policy.reason}`
+        };
+      }
+      if (policy.decision === 'allow') {
+        return { allowed: true, decision: 'allow' };
+      }
+    } else if (blocked) {
       return {
         allowed: false,
         decision: 'deny',
@@ -625,6 +756,7 @@ export function createPermissionManager({
   return {
     getMode,
     setMode,
+    getCodexPolicy,
     clearSessionApprovals,
     listPendingApprovals,
     resolveApproval,

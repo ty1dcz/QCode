@@ -12,12 +12,13 @@ import { createSessionStore, SqliteSessionStore } from './session-store.js';
 import { openAppDatabase } from './sqlite-db.js';
 import { createMemoryRepository, createRenderJobStore } from './sqlite-store.js';
 import { createMemoryExtension, formatMemoriesPromptSection } from './memory.js';
-import { assembleSystemPrompt, loadContextFiles } from './prompt-loader.js';
+import { assembleSystemPrompt, formatEnvironmentContext, loadContextFiles } from './prompt-loader.js';
 import { createSkillsExtension } from './skills.js';
 import { createTools } from '../tools/index.js';
 import { hydrateAttachmentsForLlm, stripInlineDataForStorage } from './uploads.js';
 import {
   PERMISSION_MODES,
+  READ_ONLY_TOOLS,
   createPermissionManager,
   createSafetyGuardExtension
 } from './permissions.js';
@@ -613,11 +614,24 @@ export class AgentRuntime {
     }
     extraPromptSections.push(...host.getPromptSections());
 
+    const codexPolicy = this.permissionManager.getCodexPolicy();
+    const projectEnvContext = formatEnvironmentContext({
+      cwd: resolvedRoot,
+      platform: process.platform,
+      shell: process.platform === 'win32' ? 'powershell' : (process.env.SHELL || 'sh'),
+      approvalPolicy: codexPolicy.approvalPolicy,
+      sandboxMode: codexPolicy.sandboxMode,
+      currentDate: new Date().toISOString().slice(0, 10),
+      workspaceName: this._getActiveWorkspaceName(),
+      sessionMode: 'project'
+    });
+
     const systemPrompt = assembleSystemPrompt({
       basePrompt: this.config.systemPrompt,
       contextFiles,
       tools: activeProjectTools,
       cwd: resolvedRoot,
+      environmentContext: projectEnvContext,
       extraSections: extraPromptSections
     });
 
@@ -1758,6 +1772,7 @@ export class AgentRuntime {
           transformContext: runTransformContext,
           convertToLlm: defaultConvertToLlm,
           cwd: activeCwd,
+          ...(sessionMode === 'project' ? { isParallelSafeTool: (name) => READ_ONLY_TOOLS.has(name) } : {}),
           ...(resolveToolByName ? { resolveToolByName } : {})
         });
         state.agent = agent;

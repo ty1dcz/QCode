@@ -2,6 +2,10 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative as relativePath, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
+import {
+  formatHeadTailBuffers,
+  formattedTruncateText
+} from '../core/output-truncation.js';
 
 export const CORE_MAX_READ_BYTES = 24 * 1024;
 export const CORE_DEFAULT_READ_LINES = 400;
@@ -9,8 +13,8 @@ export const CORE_MAX_READ_LINES = 2000;
 export const CORE_MAX_WRITE_BYTES = 200 * 1024;
 export const CORE_DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 export const CORE_MAX_COMMAND_OUTPUT_BYTES = 24 * 1024;
-const CORE_COMMAND_HEAD_BYTES = 8 * 1024;
-const CORE_COMMAND_TAIL_BYTES = 16 * 1024;
+const CORE_COMMAND_HEAD_BYTES = 12 * 1024;
+const CORE_COMMAND_TAIL_BYTES = 12 * 1024;
 
 /**
  * Create shared workspace path helpers.
@@ -93,83 +97,8 @@ function sliceUtf8Bytes(text, maxBytes) {
 }
 
 /**
- * Trim any incomplete multi-byte UTF-8 sequence at the end of `buf`.
- * @param {Buffer} buf
- * @returns {Buffer}
- */
-function trimIncompleteUtf8End(buf) {
-  if (!buf.length) return buf;
-  let i = buf.length - 1;
-  while (i >= 0 && (buf[i] & 0b1100_0000) === 0b1000_0000) {
-    i -= 1;
-  }
-  if (i < 0) return Buffer.alloc(0);
-  const lead = buf[i];
-  let expectedLen = 1;
-  if ((lead & 0b1000_0000) === 0) expectedLen = 1;
-  else if ((lead & 0b1110_0000) === 0b1100_0000) expectedLen = 2;
-  else if ((lead & 0b1111_0000) === 0b1110_0000) expectedLen = 3;
-  else if ((lead & 0b1111_1000) === 0b1111_0000) expectedLen = 4;
-  else return buf.subarray(0, i);
-  return buf.length - i < expectedLen ? buf.subarray(0, i) : buf;
-}
-
-/**
- * Trim any leading UTF-8 continuation bytes at the start of `buf`.
- * @param {Buffer} buf
- * @returns {Buffer}
- */
-function trimIncompleteUtf8Start(buf) {
-  let start = 0;
-  while (start < buf.length && (buf[start] & 0b1100_0000) === 0b1000_0000) {
-    start += 1;
-  }
-  return buf.subarray(start);
-}
-
-/**
- * Decode bounded head/tail buffers into valid UTF-8, inserting an omission marker if bytes were dropped.
- * @param {Buffer} headBuf
- * @param {Buffer} tailBuf
- * @param {number} totalBytes
- * @returns {{ text: string, truncated: boolean, omittedBytes: number }}
- */
-function formatHeadTailUtf8(headBuf, tailBuf, totalBytes) {
-  if (totalBytes <= headBuf.length + tailBuf.length) {
-    return {
-      text: Buffer.concat([headBuf, tailBuf]).toString('utf8'),
-      truncated: false,
-      omittedBytes: 0
-    };
-  }
-  const cleanHead = trimIncompleteUtf8End(headBuf);
-  const cleanTail = trimIncompleteUtf8Start(tailBuf);
-  const omittedBytes = Math.max(0, totalBytes - cleanHead.length - cleanTail.length);
-  return {
-    text: `${cleanHead.toString('utf8')}\n... [omitted ${omittedBytes} bytes] ...\n${cleanTail.toString('utf8')}`,
-    truncated: true,
-    omittedBytes
-  };
-}
-
-/**
- * Keep the first `headBytes` and last `tailBytes` of UTF-8 text without splitting multi-byte characters.
- * @param {string} text
- * @param {number} [headBytes]
- * @param {number} [tailBytes]
- * @returns {string}
- */
-function sliceUtf8HeadTail(text, headBytes = CORE_COMMAND_HEAD_BYTES, tailBytes = CORE_COMMAND_TAIL_BYTES) {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.length <= headBytes + tailBytes) return text;
-  const cleanHead = trimIncompleteUtf8End(buf.subarray(0, headBytes));
-  const cleanTail = trimIncompleteUtf8Start(buf.subarray(buf.length - tailBytes));
-  const omittedBytes = Math.max(0, buf.length - cleanHead.length - cleanTail.length);
-  return `${cleanHead.toString('utf8')}\n... [omitted ${omittedBytes} bytes] ...\n${cleanTail.toString('utf8')}`;
-}
-
-/**
- * Create a streaming buffer that retains only the first `headBytes` and last `tailBytes`.
+ * Create a streaming buffer that retains only the first `headBytes` and last `tailBytes`
+ * while tracking exact original byte and line counts for Codex-style truncation headers.
  * @param {number} [headBytes]
  * @param {number} [tailBytes]
  */
@@ -182,8 +111,20 @@ function createHeadTailState(headBytes = CORE_COMMAND_HEAD_BYTES, tailBytes = CO
     tailChunks: [],
     tailLen: 0,
     totalBytes: 0,
+    newlineCount: 0,
+    lastByte: -1,
     truncated: false
   };
+}
+
+/**
+ * Compute exact logical line count from a streaming head+tail state.
+ * @param {ReturnType<typeof createHeadTailState>} state
+ * @returns {number}
+ */
+function getHeadTailLineCount(state) {
+  if (state.totalBytes === 0) return 0;
+  return state.newlineCount + 1 - (state.lastByte === 10 ? 1 : 0);
 }
 
 /**
@@ -195,6 +136,10 @@ function appendHeadTail(state, chunk) {
   const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
   if (!buf.length) return;
   state.totalBytes += buf.length;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 10) state.newlineCount += 1;
+  }
+  state.lastByte = buf[buf.length - 1];
   let offset = 0;
 
   if (state.headLen < state.headBytes) {
@@ -228,13 +173,24 @@ function appendHeadTail(state, chunk) {
 }
 
 /**
- * Materialize the UTF-8 string captured in a head+tail state.
+ * Concatenate head and tail buffers captured in a head+tail state.
  * @param {ReturnType<typeof createHeadTailState>} state
+ * @returns {{ headBuf: Buffer, tailBuf: Buffer, totalLines: number }}
  */
-function finalizeHeadTail(state) {
+function getHeadTailBuffers(state) {
   const headBuf = state.headChunks.length === 1 ? state.headChunks[0] : Buffer.concat(state.headChunks, state.headLen);
   const tailBuf = state.tailChunks.length === 1 ? state.tailChunks[0] : Buffer.concat(state.tailChunks, state.tailLen);
-  return formatHeadTailUtf8(headBuf, tailBuf, state.totalBytes);
+  return { headBuf, tailBuf, totalLines: getHeadTailLineCount(state) };
+}
+
+/**
+ * Materialize the UTF-8 string captured in a head+tail state using Codex-style truncation.
+ * @param {ReturnType<typeof createHeadTailState>} state
+ * @param {number} [maxBytes]
+ */
+function finalizeHeadTail(state, maxBytes = CORE_MAX_COMMAND_OUTPUT_BYTES) {
+  const { headBuf, tailBuf, totalLines } = getHeadTailBuffers(state);
+  return formatHeadTailBuffers(headBuf, tailBuf, state.totalBytes, totalLines, { maxBytes });
 }
 
 /**
@@ -672,25 +628,82 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
           clearTimeout(timer);
           if (signal) signal.removeEventListener('abort', onAbort);
 
-          const stdoutRes = finalizeHeadTail(stdoutState);
-          const stderrRes = finalizeHeadTail(stderrState);
+          const stdoutRes = finalizeHeadTail(stdoutState, CORE_MAX_COMMAND_OUTPUT_BYTES);
+          const stderrRes = finalizeHeadTail(stderrState, CORE_MAX_COMMAND_OUTPUT_BYTES);
+          const spawnErrorMsg = spawnError
+            ? (spawnError instanceof Error ? spawnError.message : String(spawnError))
+            : '';
 
           let stderr = stderrRes.text;
-          if (spawnError) {
-            const msg = spawnError instanceof Error ? spawnError.message : String(spawnError);
-            stderr = stderr ? `${stderr}\n${msg}` : msg;
+          if (spawnErrorMsg) {
+            stderr = stderr ? `${stderr}\n${spawnErrorMsg}` : spawnErrorMsg;
           }
           const stdout = stdoutRes.text;
           const ok = !spawnError && !timedOut && !aborted && exitCode === 0;
-          const bodyParts = [];
-          if (stdout) bodyParts.push(stdout.trimEnd());
-          if (stderr) bodyParts.push(`[stderr]\n${stderr.trimEnd()}`);
-          let body = bodyParts.join('\n');
+          const hasStdout = stdoutState.totalBytes > 0;
+          const hasStderr = stderrState.totalBytes > 0 || Boolean(spawnErrorMsg);
+
+          let body = '';
           let combinedTruncated = false;
-          if (Buffer.byteLength(body, 'utf8') > CORE_MAX_COMMAND_OUTPUT_BYTES) {
-            body = sliceUtf8HeadTail(body, CORE_COMMAND_HEAD_BYTES, CORE_COMMAND_TAIL_BYTES);
-            combinedTruncated = true;
+
+          if (!stdoutRes.truncated && !stderrRes.truncated) {
+            const bodyParts = [];
+            if (stdout) bodyParts.push(stdout.trimEnd());
+            if (stderr) bodyParts.push(`[stderr]\n${stderr.trimEnd()}`);
+            const rawBody = bodyParts.join('\n');
+            const trunc = formattedTruncateText(rawBody, { maxBytes: CORE_MAX_COMMAND_OUTPUT_BYTES });
+            body = trunc.text;
+            combinedTruncated = trunc.truncated;
+          } else if (hasStdout && !hasStderr) {
+            body = stdoutRes.text.trimEnd();
+            combinedTruncated = stdoutRes.truncated;
+          } else if (!hasStdout && hasStderr) {
+            const prefix = '[stderr]\n';
+            const prefixBytes = Buffer.byteLength(prefix, 'utf8');
+            if (stderrState.truncated && !spawnErrorMsg) {
+              const { headBuf, tailBuf, totalLines } = getHeadTailBuffers(stderrState);
+              const res = formatHeadTailBuffers(headBuf, tailBuf, stderrState.totalBytes, totalLines, {
+                maxBytes: CORE_MAX_COMMAND_OUTPUT_BYTES - prefixBytes
+              });
+              body = `${prefix}${res.text.trimEnd()}`;
+              combinedTruncated = res.truncated;
+            } else {
+              const trunc = formattedTruncateText(`${prefix}${stderr.trimEnd()}`, { maxBytes: CORE_MAX_COMMAND_OUTPUT_BYTES });
+              body = trunc.text;
+              combinedTruncated = trunc.truncated;
+            }
+          } else {
+            // Both streams have output and at least one overflowed during streaming:
+            // format a single warning header spanning stdout head through stderr tail.
+            const stdoutBufs = getHeadTailBuffers(stdoutState);
+            const stderrBufs = getHeadTailBuffers(stderrState);
+            const sep = Buffer.from('\n[stderr]\n', 'utf8');
+            const stderrTail = stderrState.truncated
+              ? stderrBufs.tailBuf
+              : Buffer.concat([stderrBufs.headBuf, stderrBufs.tailBuf]);
+            const tailParts = [];
+            if (!stderrState.truncated && stdoutBufs.tailBuf.length > 0 && stderrTail.length < CORE_COMMAND_TAIL_BYTES) {
+              const room = CORE_COMMAND_TAIL_BYTES - stderrTail.length;
+              tailParts.push(stdoutBufs.tailBuf.subarray(Math.max(0, stdoutBufs.tailBuf.length - room)));
+            }
+            tailParts.push(sep, stderrTail);
+            if (spawnErrorMsg) tailParts.push(Buffer.from(`\n${spawnErrorMsg}`, 'utf8'));
+            const combinedTail = Buffer.concat(tailParts);
+            const extraBytes = sep.length + (spawnErrorMsg ? Buffer.byteLength(`\n${spawnErrorMsg}`, 'utf8') : 0);
+            const totalCombinedBytes = stdoutState.totalBytes + stderrState.totalBytes + extraBytes;
+            const stderrExtraLines = spawnErrorMsg ? (spawnErrorMsg.match(/\n/g)?.length ?? 0) + 1 : 0;
+            const totalCombinedLines = stdoutBufs.totalLines + 1 + stderrBufs.totalLines + stderrExtraLines;
+            const res = formatHeadTailBuffers(
+              stdoutBufs.headBuf,
+              combinedTail,
+              totalCombinedBytes,
+              totalCombinedLines,
+              { maxBytes: CORE_MAX_COMMAND_OUTPUT_BYTES }
+            );
+            body = res.text;
+            combinedTruncated = res.truncated;
           }
+
           const parts = [];
           if (body) parts.push(body);
           if (aborted) parts.push(`[aborted after signal]`);

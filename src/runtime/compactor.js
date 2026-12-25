@@ -11,24 +11,34 @@ const MISSING_KEY_NOTICE_MARKERS = ['尚未配置 API Key', '未配置 OPENAI_AP
 
 const HEADING_GOALS = '## 目标';
 const HEADING_DONE = '## 已完成与改动文件';
-const HEADING_DECISIONS = '## 关键决策与约束';
-const HEADING_NEXT = '## 待解决 / 下一步';
+const HEADING_USER_GOAL = '## User Goal';
+const HEADING_KEY_DECISIONS = '## Key Decisions';
+const HEADING_FILES = '## Files Read / Modified';
+const HEADING_COMMANDS = '## Commands & Verification';
+const HEADING_ERRORS = '## Errors / Blockers';
+const HEADING_NEXT_STEP = '## Next Concrete Step';
 
-const SECTION_HEADINGS = [
-  HEADING_GOALS,
-  HEADING_DONE,
-  HEADING_DECISIONS,
-  HEADING_NEXT
+const HANDOFF_HEADINGS = [
+  HEADING_USER_GOAL,
+  HEADING_KEY_DECISIONS,
+  HEADING_FILES,
+  HEADING_COMMANDS,
+  HEADING_ERRORS,
+  HEADING_NEXT_STEP
 ];
 
 const COMPACTION_SYSTEM_PROMPT = [
-  '你是对话上下文压缩器。请将提供的历史对话与工具记录压缩为一份高信息密度、可直接用于续接工作的结构化摘要。',
-  '严格使用以下四个 Markdown 二级标题，不要添加多余开场白或结束语：',
-  HEADING_GOALS,
-  HEADING_DONE,
-  HEADING_DECISIONS,
-  HEADING_NEXT,
-  '要求：在 `## 目标` 下务必原文保留用户最早且最核心的实质性任务目标（最多约 600 字符），不要因后续大量工具调用或“继续/ok”等简短追问而丢失；同时保留具体文件路径、关键符号名、命令、报错信息、已确认约束与未完成事项；删除寒暄、重复输出和无关日志；控制在简洁要点内。'
+  'You are a coding session context compactor creating a structured handoff summary so the next turn can resume seamlessly without re-reading prior history.',
+  'Strictly use the following six Markdown H2 headings, with no preamble or closing remarks:',
+  ...HANDOFF_HEADINGS,
+  'Requirements:',
+  '- Under `## User Goal`, preserve the user\'s earliest substantive goal verbatim (up to ~600 chars) so later tool calls or short continuations ("continue", "ok", "继续") never erase it.',
+  '- Under `## Key Decisions`, record confirmed architectural choices, constraints, conventions, and explicit prohibitions.',
+  '- Under `## Files Read / Modified`, list exact file paths and distinguish read/inspected files from created/modified/deleted files.',
+  '- Under `## Commands & Verification`, list key commands/tests executed and their pass/fail status (preserve any `original token count` note from truncated outputs).',
+  '- Under `## Errors / Blockers`, capture concrete error messages, failing tests, or unresolved blockers.',
+  '- Under `## Next Concrete Step`, state the single most actionable next step (or `None` if complete).',
+  '- Remove greetings, redundant logs, and verbose raw dumps; keep bullets dense and factual.'
 ].join('\n');
 
 const PATH_ARG_KEYS = [
@@ -51,6 +61,9 @@ const PATH_ARG_KEYS = [
 ];
 
 const DECISION_PATTERN = /(决定|约束|必须|不要|禁止|保留|兼容|约定|默认|阈值|采用|切换|回退|方案|decide|decision|constraint|must\b|should not|do not|never\b|keep\b|compat|convention|fallback|require)/i;
+const MODIFY_TOOL_RE = /^(?:write|write_file|edit|edit_file|replace|patch|apply_patch|create|create_file|delete|delete_file|remove|rm|rename|mv|move|mkdir)/i;
+const COMMAND_TOOL_RE = /^(?:run_command|bash|shell|exec|terminal|cmd|powershell|command|sh|test)/i;
+const COMMAND_ARG_KEYS = ['CommandLine', 'command', 'cmd', 'script'];
 
 /**
  * 判断消息是否为工具结果消息（兼容 canonical `toolResult` 和旧格式 `tool`）。
@@ -107,23 +120,142 @@ function singleLineTruncate(value, maxLen = 140) {
 }
 
 /**
- * 多行截断，长输出优先保留头部与尾部以保留关键报错或结论。
+ * 估算文本本体 token 数（剔除单条消息包装开销）。
+ * @param {string} text
+ * @returns {number}
+ */
+function estimateTextTokens(text) {
+  if (!text) return 0;
+  return Math.max(1, estimateTokens([{ role: 'toolResult', content: text }]) - 4);
+}
+
+/**
+ * 按 UTF-8 字节边界安全截取 Buffer 头部，避免截断多字节字符产生乱码。
+ * @param {Buffer} buf
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function sliceUtf8SafeHead(buf, maxBytes) {
+  if (maxBytes <= 0) return '';
+  if (buf.length <= maxBytes) return buf.toString('utf8');
+  let end = maxBytes;
+  while (end > 0 && end < buf.length && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/**
+ * 按 UTF-8 字节边界安全截取 Buffer 尾部，避免截断多字节字符产生乱码。
+ * @param {Buffer} buf
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function sliceUtf8SafeTail(buf, maxBytes) {
+  if (maxBytes <= 0) return '';
+  if (buf.length <= maxBytes) return buf.toString('utf8');
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
+/**
+ * UTF-8 安全的头尾摘要截断器：
+ * - 不切断 UTF-8 多字节字符或 UTF-16 代理对；
+ * - 压缩输入或超长工具输出按头+尾保留关键上下文与末尾报错；
+ * - 可在截断标记中保留 `original token count` 提示。
+ * @param {string} text
+ * @param {number} maxBytes
+ * @param {{ keepTail?: boolean, includeTokenHint?: boolean, singleLine?: boolean }} [opts]
+ * @returns {string}
+ */
+function truncateUtf8HeadTail(
+  text,
+  maxBytes,
+  { keepTail = true, includeTokenHint = false, singleLine = false } = {}
+) {
+  const normalized = singleLine
+    ? String(text ?? '').replace(/\s+/g, ' ').trim()
+    : String(text ?? '').trim();
+  if (!normalized) return '';
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (limit === 0) return '';
+
+  const buf = Buffer.from(normalized, 'utf8');
+  if (buf.length <= limit) return normalized;
+
+  const originalTokens = estimateTextTokens(normalized);
+  if (limit <= 36) {
+    const head = sliceUtf8SafeHead(buf, Math.max(1, limit - 1)).trimEnd();
+    return `${head}…`;
+  }
+
+  if (!keepTail) {
+    const suffix = includeTokenHint
+      ? `… [original token count: ${originalTokens}]`
+      : '…';
+    const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+    if (suffixBytes >= limit) {
+      return `${sliceUtf8SafeHead(buf, Math.max(1, limit - 1)).trimEnd()}…`;
+    }
+    return `${sliceUtf8SafeHead(buf, limit - suffixBytes).trimEnd()}${suffix}`;
+  }
+
+  const sep = singleLine ? ' ' : '\n';
+  const buildMarker = (omittedBytes) => (
+    includeTokenHint
+      ? `${sep}... [truncated ${omittedBytes} bytes; original token count: ${originalTokens}] ...${sep}`
+      : `${sep}... [已省略 ${omittedBytes} 字节] ...${sep}`
+  );
+
+  let marker = buildMarker(buf.length);
+  let markerBytes = Buffer.byteLength(marker, 'utf8');
+  if (markerBytes >= limit - 16) {
+    const shortMarker = includeTokenHint
+      ? ` ... [original token count: ${originalTokens}] ... `
+      : ' ... ';
+    if (Buffer.byteLength(shortMarker, 'utf8') < limit - 8) {
+      marker = shortMarker;
+      markerBytes = Buffer.byteLength(marker, 'utf8');
+    } else {
+      return `${sliceUtf8SafeHead(buf, Math.max(1, limit - 1)).trimEnd()}…`;
+    }
+  }
+
+  const contentBudget = Math.max(8, limit - markerBytes);
+  const headBudget = Math.floor(contentBudget * 0.55);
+  const tailBudget = Math.max(0, contentBudget - headBudget);
+  const headText = sliceUtf8SafeHead(buf, headBudget).trimEnd();
+  const tailText = sliceUtf8SafeTail(buf, tailBudget).trimStart();
+  const usedBytes = Buffer.byteLength(headText, 'utf8') + Buffer.byteLength(tailText, 'utf8');
+  const omittedBytes = Math.max(1, buf.length - usedBytes);
+  const finalMarker = marker.includes('truncated ')
+    ? buildMarker(omittedBytes)
+    : marker;
+
+  if (Buffer.byteLength(headText, 'utf8') + Buffer.byteLength(finalMarker, 'utf8') + Buffer.byteLength(tailText, 'utf8') <= limit) {
+    return `${headText}${finalMarker}${tailText}`;
+  }
+  const adjustedTailBudget = Math.max(
+    0,
+    limit - Buffer.byteLength(headText, 'utf8') - Buffer.byteLength(finalMarker, 'utf8')
+  );
+  const adjustedTail = sliceUtf8SafeTail(buf, adjustedTailBudget).trimStart();
+  return `${headText}${finalMarker}${adjustedTail}`;
+}
+
+/**
+ * 多行截断，长输出优先保留头部与尾部以保留关键报错或结论（UTF-8 安全）。
  * @param {string} text
  * @param {number} maxLen
  * @param {boolean} [keepTail]
+ * @param {{ includeTokenHint?: boolean }} [opts]
  * @returns {string}
  */
-function truncateBlock(text, maxLen, keepTail = true) {
-  const normalized = String(text ?? '').trim();
-  if (normalized.length <= maxLen) return normalized;
-  if (maxLen <= 32) return `${normalized.slice(0, Math.max(0, maxLen - 1))}…`;
-  if (!keepTail) {
-    return `${normalized.slice(0, maxLen - 1).trimEnd()}…`;
-  }
-  const headLen = Math.floor(maxLen * 0.68);
-  const tailLen = Math.max(0, maxLen - headLen - 28);
-  const omitted = normalized.length - headLen - tailLen;
-  return `${normalized.slice(0, headLen).trimEnd()}\n... [已省略 ${omitted} 字符] ...\n${normalized.slice(normalized.length - tailLen).trimStart()}`;
+function truncateBlock(text, maxLen, keepTail = true, { includeTokenHint = false } = {}) {
+  return truncateUtf8HeadTail(text, maxLen, { keepTail, includeTokenHint, singleLine: false });
 }
 
 /**
@@ -319,25 +451,51 @@ export function shouldAutoCompact({
 }
 
 /**
- * 解析上一份结构化摘要（若含四个标准标题则按节归类，否则归入 goals）。
+ * 从命令工具参数中提取命令字符串。
+ * @param {any} args
+ * @returns {string}
+ */
+function extractCommandText(args) {
+  if (!args) return '';
+  if (typeof args === 'string') return singleLineTruncate(args, 120);
+  if (typeof args !== 'object') return '';
+  for (const key of COMMAND_ARG_KEYS) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) {
+      return singleLineTruncate(val, 120);
+    }
+  }
+  return '';
+}
+
+/**
+ * 解析上一份结构化摘要（同时兼容旧版四个中文标题与新版 Codex 六个英文交接标题）。
  * @param {string} raw
- * @returns {{ goals: string[], done: string[], decisions: string[], next: string[] }}
+ * @returns {{ goals: string[], done: string[], decisions: string[], files: string[], commands: string[], errors: string[], next: string[] }}
  */
 function parseStructuredSummary(raw) {
-  /** @type {{ goals: string[], done: string[], decisions: string[], next: string[] }} */
-  const parsed = { goals: [], done: [], decisions: [], next: [] };
+  /** @type {{ goals: string[], done: string[], decisions: string[], files: string[], commands: string[], errors: string[], next: string[] }} */
+  const parsed = {
+    goals: [],
+    done: [],
+    decisions: [],
+    files: [],
+    commands: [],
+    errors: [],
+    next: []
+  };
   const text = String(raw ?? '').trim();
   if (!text) return parsed;
 
   const lines = text.split(/\r?\n/);
-  /** @type {'goals' | 'done' | 'decisions' | 'next' | null} */
+  /** @type {'goals' | 'done' | 'decisions' | 'files' | 'commands' | 'errors' | 'next' | null} */
   let current = null;
   let matchedAnyHeading = false;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (/^##\s*目标/.test(line)) {
+    if (/^##\s*(?:目标|User Goal)\b/i.test(line)) {
       current = 'goals';
       matchedAnyHeading = true;
       continue;
@@ -347,12 +505,27 @@ function parseStructuredSummary(raw) {
       matchedAnyHeading = true;
       continue;
     }
-    if (/^##\s*关键决策/.test(line)) {
+    if (/^##\s*(?:关键决策|Key Decisions)\b/i.test(line)) {
       current = 'decisions';
       matchedAnyHeading = true;
       continue;
     }
-    if (/^##\s*待解决/.test(line)) {
+    if (/^##\s*Files Read\s*\/\s*Modified\b/i.test(line)) {
+      current = 'files';
+      matchedAnyHeading = true;
+      continue;
+    }
+    if (/^##\s*Commands\s*&\s*Verification\b/i.test(line)) {
+      current = 'commands';
+      matchedAnyHeading = true;
+      continue;
+    }
+    if (/^##\s*Errors\s*\/\s*Blockers\b/i.test(line)) {
+      current = 'errors';
+      matchedAnyHeading = true;
+      continue;
+    }
+    if (/^##\s*(?:待解决|Next Concrete Step)\b/i.test(line)) {
       current = 'next';
       matchedAnyHeading = true;
       continue;
@@ -360,7 +533,7 @@ function parseStructuredSummary(raw) {
     if (current) {
       const isBullet = /^[-*]\s+/.test(line);
       const cleaned = line.replace(/^[-*]\s*/, '').trim();
-      if (!cleaned || cleaned === '无') continue;
+      if (!cleaned || cleaned === '无' || /^none$/i.test(cleaned)) continue;
       if (current === 'goals' && !isBullet && parsed.goals.length > 0) {
         parsed.goals[parsed.goals.length - 1] += `\n${cleaned}`;
       } else {
@@ -389,9 +562,17 @@ function parseStructuredSummary(raw) {
  * @param {number} maxItems
  * @param {number} maxChars
  * @param {boolean} [keepEnd]
+ * @param {{ emptyLabel?: string, maxItemChars?: number }} [opts]
  * @returns {string}
  */
-function formatSection(heading, items, maxItems, maxChars, keepEnd = true) {
+function formatSection(
+  heading,
+  items,
+  maxItems,
+  maxChars,
+  keepEnd = true,
+  { emptyLabel = 'None', maxItemChars = 280 } = {}
+) {
   const unique = [];
   const seen = new Set();
   for (const item of items) {
@@ -404,18 +585,41 @@ function formatSection(heading, items, maxItems, maxChars, keepEnd = true) {
   }
   const selected = keepEnd ? unique.slice(-maxItems) : unique.slice(0, maxItems);
   if (selected.length === 0) {
-    return `${heading}\n- 无`;
+    return `${heading}\n- ${emptyLabel}`;
   }
 
-  const lines = [heading];
+  const lines = [];
   let used = heading.length;
-  for (const item of selected) {
-    const bullet = `- ${singleLineTruncate(item, 220)}`;
-    if (used + 1 + bullet.length > maxChars && lines.length > 1) {
-      break;
+  if (keepEnd) {
+    /** @type {string[]} */
+    const chosenReversed = [];
+    for (let i = selected.length - 1; i >= 0; i -= 1) {
+      const flattened = selected[i].replace(/\s+/g, ' ').trim();
+      const bulletBody = flattened.length <= maxItemChars
+        ? flattened
+        : truncateUtf8HeadTail(flattened, maxItemChars, { keepTail: true, singleLine: true });
+      const bullet = `- ${bulletBody}`;
+      if (used + 1 + bullet.length > maxChars && chosenReversed.length > 0) {
+        break;
+      }
+      chosenReversed.push(bullet);
+      used += 1 + bullet.length;
     }
-    lines.push(bullet);
-    used += 1 + bullet.length;
+    lines.push(heading, ...chosenReversed.reverse());
+  } else {
+    lines.push(heading);
+    for (const item of selected) {
+      const flattened = item.replace(/\s+/g, ' ').trim();
+      const bulletBody = flattened.length <= maxItemChars
+        ? flattened
+        : truncateUtf8HeadTail(flattened, maxItemChars, { keepTail: true, singleLine: true });
+      const bullet = `- ${bulletBody}`;
+      if (used + 1 + bullet.length > maxChars && lines.length > 1) {
+        break;
+      }
+      lines.push(bullet);
+      used += 1 + bullet.length;
+    }
   }
   return lines.join('\n');
 }
@@ -434,33 +638,35 @@ function truncateGoalVerbatim(value, maxLen = MAX_GOAL_CHARS) {
 }
 
 /**
- * 格式化 `## 目标` 小节，始终原文保留最早一条实质性目标（最多 MAX_GOAL_CHARS 字符），
+ * 格式化目标小节，始终原文保留最早一条实质性目标（最多 MAX_GOAL_CHARS 字符），
  * 再补充最近的其他需求要点。
  * @param {string[]} items
  * @param {number} maxItems
  * @param {number} maxChars
+ * @param {string} [heading]
+ * @param {string} [emptyLabel]
  * @returns {string}
  */
-function formatGoalsSection(items, maxItems, maxChars) {
+function formatGoalsSection(items, maxItems, maxChars, heading = HEADING_GOALS, emptyLabel = '无') {
   const unique = [];
   const seen = new Set();
   for (const item of items) {
     const clean = String(item ?? '').trim();
-    if (!clean || clean === '无') continue;
+    if (!clean || clean === '无' || /^none$/i.test(clean)) continue;
     const key = clean.replace(/\s+/g, ' ').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     unique.push(clean);
   }
   if (unique.length === 0) {
-    return `${HEADING_GOALS}\n- 无`;
+    return `${heading}\n- ${emptyLabel}`;
   }
 
   const primaryGoal = truncateGoalVerbatim(unique[0], MAX_GOAL_CHARS);
   const tailLimit = Math.max(0, maxItems - 1);
   const tailItems = tailLimit > 0 ? unique.slice(1).slice(-tailLimit) : [];
-  const lines = [HEADING_GOALS, `- ${primaryGoal}`];
-  let used = HEADING_GOALS.length + 3 + primaryGoal.length;
+  const lines = [heading, `- ${primaryGoal}`];
+  let used = heading.length + 3 + primaryGoal.length;
 
   for (const item of tailItems) {
     const bullet = `- ${singleLineTruncate(item, 220)}`;
@@ -475,6 +681,7 @@ function formatGoalsSection(items, maxItems, maxChars) {
 
 /**
  * 确定性抽取式摘要回退实现（有界约 3200 字符，可合并 previousSummary）。
+ * 保留 `## 目标` 与 `## 已完成与改动文件` 兼容锚点，并输出 Codex 结构化交接六段模板。
  * @param {Array<Record<string, any>>} droppedMessages
  * @param {string} [previousSummary]
  * @returns {string}
@@ -498,16 +705,30 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
   /** @type {string[]} */
   const decisions = [...prior.decisions];
   /** @type {string[]} */
+  const priorFiles = [...prior.files];
+  /** @type {string[]} */
+  const commands = [...prior.commands];
+  /** @type {string[]} */
+  const errors = [...prior.errors];
+  /** @type {string[]} */
   const next = [...prior.next];
 
   /** @type {Map<string, number>} */
   const toolCounts = new Map();
-  /** @type {Map<string, string>} */
-  const callIdToTool = new Map();
+  /** @type {Map<string, { name: string, command?: string }>} */
+  const callIdMeta = new Map();
   /** @type {Set<string>} */
   const touchedFiles = new Set();
+  /** @type {Set<string>} */
+  const readFiles = new Set();
+  /** @type {Set<string>} */
+  const modifiedFiles = new Set();
+  /** @type {Array<{ id: string, name: string, command: string, output: string, hasResult: boolean, isError: boolean }>} */
+  const commandRecords = [];
+  /** @type {Map<string, { id: string, name: string, command: string, output: string, hasResult: boolean, isError: boolean }>} */
+  const commandByCallId = new Map();
   /** @type {string[]} */
-  const errors = [];
+  const currentErrors = [];
   /** @type {string[]} */
   const userRequests = [];
   /** @type {string[]} */
@@ -530,6 +751,9 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
         goals.push(...parsedEmbedded.goals);
         done.push(...parsedEmbedded.done);
         decisions.push(...parsedEmbedded.decisions);
+        priorFiles.push(...parsedEmbedded.files);
+        commands.push(...parsedEmbedded.commands);
+        errors.push(...parsedEmbedded.errors);
         next.push(...parsedEmbedded.next);
       }
       continue;
@@ -554,7 +778,11 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
       if (Array.isArray(msg.attachments)) {
         for (const att of msg.attachments) {
           const ref = att?.path || att?.name;
-          if (typeof ref === 'string' && ref.trim()) touchedFiles.add(ref.trim());
+          if (typeof ref === 'string' && ref.trim()) {
+            const cleanRef = ref.trim();
+            touchedFiles.add(cleanRef);
+            readFiles.add(cleanRef);
+          }
         }
       }
       continue;
@@ -564,13 +792,42 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
       assistantCount += 1;
       const calls = getNormalizedToolCalls(msg);
       for (const call of calls) {
-        if (call.id) callIdToTool.set(call.id, call.name);
+        const cmdText = COMMAND_TOOL_RE.test(call.name) ? extractCommandText(call.arguments) : '';
+        if (call.id) callIdMeta.set(call.id, { name: call.name, command: cmdText });
         toolCounts.set(call.name, (toolCounts.get(call.name) || 0) + 1);
-        collectPathsFromObject(call.arguments, touchedFiles);
+
+        /** @type {Set<string>} */
+        const callPaths = new Set();
+        collectPathsFromObject(call.arguments, callPaths);
+        for (const filePath of callPaths) {
+          touchedFiles.add(filePath);
+          if (MODIFY_TOOL_RE.test(call.name)) {
+            modifiedFiles.add(filePath);
+          } else {
+            readFiles.add(filePath);
+          }
+        }
+
+        if (COMMAND_TOOL_RE.test(call.name)) {
+          const record = {
+            id: call.id,
+            name: call.name,
+            command: cmdText || call.name,
+            output: '',
+            hasResult: false,
+            isError: false
+          };
+          commandRecords.push(record);
+          if (call.id) commandByCallId.set(call.id, record);
+        }
       }
       if (msg.stopReason === 'error' || msg.errorMessage) {
-        const errText = singleLineTruncate(msg.errorMessage || contentToSafeText(msg.content) || 'assistant error', 180);
-        errors.push(`assistant 错误: ${errText}`);
+        const errText = truncateUtf8HeadTail(
+          msg.errorMessage || contentToSafeText(msg.content) || 'assistant error',
+          220,
+          { keepTail: true, includeTokenHint: true, singleLine: true }
+        );
+        currentErrors.push(`assistant: ${errText}`);
       }
       const text = contentToSafeText(msg.content).trim();
       if (text) {
@@ -592,14 +849,43 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
     if (isToolResult(msg)) {
       toolResultCount += 1;
       const callId = String(msg.toolCallId ?? msg.tool_call_id ?? '');
-      const toolName = String(msg.toolName ?? msg.name ?? callIdToTool.get(callId) ?? 'tool');
+      const meta = callIdMeta.get(callId);
+      const toolName = String(msg.toolName ?? msg.name ?? meta?.name ?? 'tool');
+      const rawContent = contentToSafeText(msg.content);
+
       if (msg.details && typeof msg.details === 'object') {
-        collectPathsFromObject(msg.details, touchedFiles);
+        /** @type {Set<string>} */
+        const detailPaths = new Set();
+        collectPathsFromObject(msg.details, detailPaths);
+        for (const filePath of detailPaths) {
+          touchedFiles.add(filePath);
+          if (MODIFY_TOOL_RE.test(toolName)) {
+            modifiedFiles.add(filePath);
+          } else {
+            readFiles.add(filePath);
+          }
+        }
       }
+
+      const cmdRecord = commandByCallId.get(callId);
+      if (cmdRecord) {
+        cmdRecord.hasResult = true;
+        cmdRecord.isError = Boolean(msg.isError);
+        cmdRecord.output = truncateUtf8HeadTail(rawContent, 160, {
+          keepTail: true,
+          includeTokenHint: true,
+          singleLine: true
+        });
+      }
+
       if (msg.isError) {
         toolErrorCount += 1;
-        const errSnippet = singleLineTruncate(contentToSafeText(msg.content), 180) || 'unknown error';
-        errors.push(`${toolName} 失败: ${errSnippet}`);
+        const errSnippet = truncateUtf8HeadTail(rawContent, 220, {
+          keepTail: true,
+          includeTokenHint: true,
+          singleLine: true
+        }) || 'unknown error';
+        currentErrors.push(`${toolName} failed: ${errSnippet}`);
       }
       continue;
     }
@@ -631,28 +917,57 @@ export function buildExtractiveSummary(droppedMessages, previousSummary = '') {
   }
 
   if (touchedFiles.size > 0) {
-    const files = Array.from(touchedFiles).slice(0, 16);
+    const files = Array.from(touchedFiles).slice(0, 12);
     const suffix = touchedFiles.size > files.length ? ` 等共 ${touchedFiles.size} 项` : '';
     done.push(`涉及文件: ${files.join(', ')}${suffix}`);
   }
 
   if (assistantHighlights.length > 0) {
-    done.push(...assistantHighlights.slice(-3));
+    done.push(...assistantHighlights.slice(-2));
   }
 
-  next.push(...errors.slice(-4));
-  const latestFocusGoal = substantiveUserRequests[substantiveUserRequests.length - 1]
-    || userRequests[userRequests.length - 1]
-    || '';
-  if (errors.length === 0 && latestFocusGoal && next.length === 0) {
-    next.push(`继续关注最近需求: ${latestFocusGoal}`);
+  // Build Files Read / Modified items.
+  const fileItems = [...priorFiles];
+  if (modifiedFiles.size > 0) {
+    const list = Array.from(modifiedFiles).slice(0, 10);
+    const suffix = modifiedFiles.size > list.length ? ` (+${modifiedFiles.size - list.length} more)` : '';
+    fileItems.push(`Modified: ${list.join(', ')}${suffix}`);
+  }
+  const readOnlyFiles = Array.from(readFiles).filter((p) => !modifiedFiles.has(p));
+  if (readOnlyFiles.length > 0) {
+    const list = readOnlyFiles.slice(0, 10);
+    const suffix = readOnlyFiles.length > list.length ? ` (+${readOnlyFiles.length - list.length} more)` : '';
+    fileItems.push(`Read: ${list.join(', ')}${suffix}`);
   }
 
+  // Build Commands & Verification items (head+tail excerpts with original token count on large outputs).
+  for (const record of commandRecords.slice(-4)) {
+    const status = !record.hasResult ? 'RAN' : (record.isError ? 'FAIL' : 'OK');
+    const detail = record.output ? ` — ${record.output}` : '';
+    commands.push(`${status}: ${record.command}${detail}`);
+  }
+
+  // Build Errors / Blockers items.
+  errors.push(...currentErrors.slice(-4));
+
+  // Build Next Concrete Step items (never emit trivial continuations such as "go on"/"继续").
+  const latestFocusGoal = substantiveUserRequests[substantiveUserRequests.length - 1] || '';
+  if (currentErrors.length > 0) {
+    next.push(`Resolve latest error/blocker: ${currentErrors[currentErrors.length - 1]}`);
+  } else if (latestFocusGoal && next.length === 0) {
+    next.push(`Continue substantive goal: ${singleLineTruncate(latestFocusGoal, 180)}`);
+  }
+
+  // Budgets sum to <= 3194 chars so all legacy + Codex handoff headings stay intact inside MAX_EXTRACTIVE_CHARS.
   const sections = [
-    formatGoalsSection(orderedGoals, 6, 1100),
-    formatSection(HEADING_DONE, done, 8, 760, false),
-    formatSection(HEADING_DECISIONS, decisions, 6, 540, true),
-    formatSection(HEADING_NEXT, next, 6, 540, true)
+    formatGoalsSection(orderedGoals, 4, 620, HEADING_GOALS, '无'),
+    formatSection(HEADING_DONE, done, 6, 260, false, { emptyLabel: '无', maxItemChars: 180 }),
+    formatGoalsSection(orderedGoals, 2, 620, HEADING_USER_GOAL, 'None'),
+    formatSection(HEADING_KEY_DECISIONS, decisions, 4, 240, true, { emptyLabel: 'None', maxItemChars: 180 }),
+    formatSection(HEADING_FILES, fileItems, 4, 300, true, { emptyLabel: 'None', maxItemChars: 220 }),
+    formatSection(HEADING_COMMANDS, commands, 4, 480, true, { emptyLabel: 'None', maxItemChars: 340 }),
+    formatSection(HEADING_ERRORS, errors, 4, 400, true, { emptyLabel: 'None', maxItemChars: 280 }),
+    formatSection(HEADING_NEXT_STEP, next, 3, 260, true, { emptyLabel: 'None', maxItemChars: 220 })
   ];
 
   const summary = sections.join('\n\n');
@@ -704,7 +1019,7 @@ function formatMessageForCompaction(msg, callIdToTool) {
     const callId = String(msg.toolCallId ?? msg.tool_call_id ?? '');
     const toolName = String(msg.toolName ?? msg.name ?? callIdToTool.get(callId) ?? 'tool');
     const tag = msg.isError ? `${toolName} ERROR` : toolName;
-    const body = truncateBlock(contentToSafeText(msg.content), 1200, true);
+    const body = truncateBlock(contentToSafeText(msg.content), 1200, true, { includeTokenHint: true });
     return `[ToolResult ${tag}]\n${body || '(empty)'}`;
   }
 
@@ -757,11 +1072,8 @@ export function buildCompactionPromptInput(droppedMessages, previousSummary = ''
 
   const instructionFooter = [
     '',
-    '请基于以上内容生成简洁的结构化续接摘要，必须包含以下四个标题：',
-    HEADING_GOALS,
-    HEADING_DONE,
-    HEADING_DECISIONS,
-    HEADING_NEXT
+    'Generate a concise structured handoff summary using strictly these six headings:',
+    ...HANDOFF_HEADINGS
   ].join('\n');
 
   const openTag = '<conversation_to_compact>\n';

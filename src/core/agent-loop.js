@@ -4,6 +4,10 @@ import { defaultConvertToLlm } from './context.js';
 
 const STEERING_SKIP_REASON = 'Skipped due to queued user steering.';
 const LOOP_SKIP_REASON = 'Skipped due to loop detection.';
+const MISSING_TOOL_RESULT_CONTENT = 'Tool call aborted or missing result.';
+const DEFAULT_MAX_PARALLEL_TOOLS = 6;
+const MIN_PARALLEL_TOOLS = 1;
+const MAX_PARALLEL_TOOLS = 16;
 const LOOP_EXEMPT_TOOLS = new Set(['process_status']);
 const LOOP_WARNING_REPEAT_COUNT = 3;
 const LOOP_STOP_REPEAT_COUNT = 5;
@@ -166,6 +170,221 @@ function mergeUsage(acc, next) {
 }
 
 /**
+ * 规范化并发工具上限，默认 6，限制在 1..16。
+ * @param {any} value
+ * @returns {number}
+ */
+function clampMaxParallelTools(value) {
+  if (value === undefined || value === null) return DEFAULT_MAX_PARALLEL_TOOLS;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_PARALLEL_TOOLS;
+  return Math.min(MAX_PARALLEL_TOOLS, Math.max(MIN_PARALLEL_TOOLS, Math.floor(n)));
+}
+
+/**
+ * 提取 assistant 消息上的待配对 tool call 列表（兼容 canonical `toolCalls` 与 OpenAI wire `tool_calls`）。
+ * @param {any} msg
+ * @returns {Array<{ id: string, name: string, isWire: boolean }> | null}
+ */
+function getAssistantPendingCalls(msg) {
+  if (msg?.role !== 'assistant') return null;
+  const isCanonical = Array.isArray(msg.toolCalls);
+  const rawCalls = isCanonical
+    ? msg.toolCalls
+    : (Array.isArray(msg.tool_calls) ? msg.tool_calls : []);
+  if (rawCalls.length === 0) return null;
+  return rawCalls.map((call) => ({
+    id: String(call?.id ?? ''),
+    name: String(call?.name ?? call?.function?.name ?? ''),
+    isWire: !isCanonical
+  }));
+}
+
+/**
+ * 构造缺失或中断工具调用的配对占位结果（保留用户目标与 assistant 调用上下文）。
+ * @param {{ id: string, name: string, isWire: boolean }} call
+ * @returns {Record<string, any>}
+ */
+function buildMissingToolResultStub(call) {
+  if (call.isWire) {
+    return {
+      role: 'tool',
+      tool_call_id: call.id,
+      content: MISSING_TOOL_RESULT_CONTENT
+    };
+  }
+  return {
+    role: 'toolResult',
+    toolCallId: call.id,
+    toolName: call.name,
+    content: MISSING_TOOL_RESULT_CONTENT,
+    isError: true
+  };
+}
+
+/**
+ * 校验并修复消息历史中的工具调用/结果配对不变量：
+ * - 每个 `assistant.toolCalls[i].id`（或 wire `tool_calls[i].id`）在下一条 `assistant` / `user` / `system` / `compactionSummary` 消息或结尾前必须有匹配的 toolResult；缺失时补齐占位错误结果，绝不丢弃用户目标。
+ * - 丢弃没有对应前置 `assistant` 调用（或重复）的孤立 toolResult。
+ * - 已完全合法的历史直接返回原数组引用（零修改、零拷贝快路径）。
+ * @template {Record<string, any>} T
+ * @param {T[]} messages
+ * @returns {Array<T | Record<string, any>>}
+ */
+export function ensurePairedToolHistory(messages) {
+  if (!Array.isArray(messages)) return [];
+  if (messages.length === 0) return messages;
+
+  /** @type {Array<any> | null} */
+  let out = null;
+  const ensureOut = (upToIndex) => {
+    if (out === null) {
+      out = messages.slice(0, upToIndex);
+    }
+    return out;
+  };
+
+  /** @type {Array<{ id: string, name: string, isWire: boolean }>} */
+  let pendingCalls = [];
+  /** @type {Set<number>} */
+  let answeredIndices = new Set();
+  let unansweredCount = 0;
+
+  const flushPending = (upToIndex) => {
+    if (unansweredCount > 0) {
+      const target = ensureOut(upToIndex);
+      for (let k = 0; k < pendingCalls.length; k += 1) {
+        if (!answeredIndices.has(k)) {
+          target.push(buildMissingToolResultStub(pendingCalls[k]));
+        }
+      }
+    }
+    pendingCalls = [];
+    answeredIndices = new Set();
+    unansweredCount = 0;
+  };
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== 'object') {
+      ensureOut(i);
+      continue;
+    }
+
+    if (msg.role === 'toolResult' || msg.role === 'tool') {
+      const callId = String(msg.toolCallId ?? msg.tool_call_id ?? '');
+      let matchIdx = -1;
+      if (unansweredCount > 0) {
+        for (let k = 0; k < pendingCalls.length; k += 1) {
+          if (!answeredIndices.has(k) && pendingCalls[k].id === callId) {
+            matchIdx = k;
+            break;
+          }
+        }
+      }
+      if (matchIdx === -1) {
+        ensureOut(i);
+        continue;
+      }
+      answeredIndices.add(matchIdx);
+      unansweredCount -= 1;
+      if (out !== null) {
+        out.push(msg);
+      }
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      flushPending(i);
+      const calls = getAssistantPendingCalls(msg);
+      if (calls) {
+        pendingCalls = calls;
+        answeredIndices = new Set();
+        unansweredCount = calls.length;
+      }
+      if (out !== null) {
+        out.push(msg);
+      }
+      continue;
+    }
+
+    if (msg.role === 'user' || msg.role === 'compactionSummary' || msg.role === 'system') {
+      flushPending(i);
+      if (out !== null) {
+        out.push(msg);
+      }
+      continue;
+    }
+
+    // custom 等非 LLM 控制消息不打断当前待配对的工具批次。
+    if (out !== null) {
+      out.push(msg);
+    }
+  }
+
+  flushPending(messages.length);
+  return out ?? messages;
+}
+
+/**
+ * 将单轮 toolCalls 划分为连续子批次：
+ * - 连续 >= 2 个 parallel-safe 调用合并为一个并发批次；
+ * - 非 parallel-safe 调用或孤立的单个调用保持串行屏障。
+ * @param {import('../ai/types.js').ToolCall[]} toolCalls
+ * @param {(call: import('../ai/types.js').ToolCall) => boolean} isParallelSafe
+ * @returns {Array<{ parallel: boolean, calls: import('../ai/types.js').ToolCall[] }>}
+ */
+function partitionToolCallBatches(toolCalls, isParallelSafe) {
+  /** @type {Array<{ parallel: boolean, calls: import('../ai/types.js').ToolCall[] }>} */
+  const batches = [];
+  let i = 0;
+  while (i < toolCalls.length) {
+    if (!isParallelSafe(toolCalls[i])) {
+      batches.push({ parallel: false, calls: [toolCalls[i]] });
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < toolCalls.length && isParallelSafe(toolCalls[j])) {
+      j += 1;
+    }
+    if (j - i >= 2) {
+      batches.push({ parallel: true, calls: toolCalls.slice(i, j) });
+    } else {
+      batches.push({ parallel: false, calls: [toolCalls[i]] });
+    }
+    i = j;
+  }
+  return batches;
+}
+
+/**
+ * 创建一个与父 AbortSignal 联动的批次级 AbortController，用于并发取消同批次调用。
+ * @param {AbortSignal | undefined} parentSignal
+ * @returns {{ controller: AbortController, signal: AbortSignal, cleanup: () => void }}
+ */
+function linkAbortSignal(parentSignal) {
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason || new DOMException('Request aborted', 'AbortError'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  return {
+    controller,
+    signal: controller.signal,
+    cleanup: () => {
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  };
+}
+
+/**
  * 创建一个带可选超时的工具执行 AbortSignal 包装器。
  * @param {AbortSignal | undefined} parentSignal
  * @param {number | undefined} timeoutMs
@@ -228,6 +447,9 @@ async function drainQueue(getter) {
  * @property {(name: string) => Promise<import('../ai/types.js').ToolDefinition | null | undefined> | import('../ai/types.js').ToolDefinition | null | undefined} [resolveToolByName]
  * @property {(tools: import('../ai/types.js').ToolDefinition[]) => Promise<void> | void} [onActivateTools]
  * @property {number} [toolTimeoutMs]
+ * @property {(toolName: string, args: any) => boolean} [isParallelSafeTool]
+ * @property {boolean} [parallelToolCalls]
+ * @property {number} [maxParallelTools]
  * @property {string} [cwd]
  */
 
@@ -272,6 +494,9 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
   const onActivateTools = typeof config?.onActivateTools === 'function' ? config.onActivateTools : null;
   const toolTimeoutMs = config?.toolTimeoutMs;
   const reasoningEffort = config?.reasoningEffort;
+  const isParallelSafeTool = typeof config?.isParallelSafeTool === 'function' ? config.isParallelSafeTool : null;
+  const parallelToolCalls = typeof config?.parallelToolCalls === 'boolean' ? config.parallelToolCalls : undefined;
+  const maxParallelTools = clampMaxParallelTools(config?.maxParallelTools);
   const cwd = config?.cwd ?? process.cwd();
 
   /** @type {import('../ai/types.js').ToolDefinition[]} */
@@ -546,10 +771,11 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       content: buildWrapUpInstruction(maxToolRounds, reason, detail),
       timestamp: Date.now()
     };
-    const wrapUpSource = transformContext
+    const wrapUpSourceRaw = transformContext
       ? await transformContext([...messages, wrapUpInstruction], signal)
       : [...messages, wrapUpInstruction];
-    const wrapUpMessages = await convertToLlm(wrapUpSource);
+    const wrapUpSource = ensurePairedToolHistory(wrapUpSourceRaw);
+    const wrapUpMessages = ensurePairedToolHistory(await convertToLlm(wrapUpSource));
     const wrapUpApproxChars = estimateRequestChars(systemPrompt, wrapUpMessages, []);
     /** @type {Record<string, any>} */
     let wrapUpMeta = {};
@@ -852,10 +1078,12 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       const transformed = transformContext
         ? await transformContext(messages.slice(), signal)
         : messages.slice();
-      const baseLlmMessages = await convertToLlm(transformed);
-      const llmMessages = pendingLoopNudge
+      const pairedTransformed = ensurePairedToolHistory(transformed);
+      const baseLlmMessages = await convertToLlm(pairedTransformed);
+      const rawLlmMessages = pendingLoopNudge
         ? [...baseLlmMessages, { role: 'user', content: pendingLoopNudge }]
         : baseLlmMessages;
+      const llmMessages = ensurePairedToolHistory(rawLlmMessages);
       pendingLoopNudge = null;
       const roundTools = activeTools.slice();
       const approxRequestChars = estimateRequestChars(systemPrompt, llmMessages, roundTools);
@@ -896,6 +1124,9 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         };
         if (reasoningEffort !== undefined) {
           streamOpts.reasoningEffort = reasoningEffort;
+        }
+        if (typeof parallelToolCalls === 'boolean') {
+          streamOpts.parallelToolCalls = parallelToolCalls;
         }
         for await (const event of model.stream(streamOpts)) {
           if (signal?.aborted) {
@@ -1157,73 +1388,124 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       let loopStopDetail = null;
       let lastNonSkippedToolName = '';
 
-      for (const call of toolCalls) {
-        safeEmit({
-          type: 'tool_execution_start',
-          toolCallId: call.id,
-          toolName: call.name,
-          args: call.arguments
-        });
+      /**
+       * 判断单个工具调用是否可安全并发执行。
+       * @param {import('../ai/types.js').ToolCall} call
+       * @returns {boolean}
+       */
+      const isCallParallelSafe = (call) => {
+        const tool = toolMap.get(call.name);
+        if (tool?.parallelSafe === true) return true;
+        if (isParallelSafeTool) {
+          try {
+            return Boolean(isParallelSafeTool(call.name, call.arguments));
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      };
 
-        /** @type {{ content: string, details: any, isError: boolean }} */
-        let normalized;
-        let executedCall = false;
-
+      /**
+       * 执行单个工具调用（不发射终态事件，供串行与并发子批次复用）。
+       * @param {import('../ai/types.js').ToolCall} call
+       * @param {AbortSignal | undefined} execSignal
+       * @param {any[] | null} bufferedUpdates
+       * @returns {Promise<{ normalized: { content: string, details: any, isError: boolean }, executedCall: boolean }>}
+       */
+      const runSingleToolCall = async (call, execSignal, bufferedUpdates) => {
         if (skipReason) {
-          normalized = {
-            content: skipReason,
-            details: { skipped: true },
-            isError: true
+          return {
+            normalized: {
+              content: skipReason,
+              details: { skipped: true },
+              isError: true
+            },
+            executedCall: false
           };
-        } else if (signal?.aborted) {
+        }
+        if (execSignal?.aborted || signal?.aborted) {
           aborted = true;
-          normalized = {
-            content: 'Aborted before tool execution.',
-            details: { aborted: true },
-            isError: true
+          return {
+            normalized: {
+              content: 'Aborted before tool execution.',
+              details: { aborted: true },
+              isError: true
+            },
+            executedCall: false
           };
-        } else {
-          executedCall = true;
-          lastNonSkippedToolName = call.name;
-          const tool = toolMap.get(call.name);
-          if (!tool || typeof tool.execute !== 'function') {
-            normalized = {
+        }
+
+        const tool = toolMap.get(call.name);
+        if (!tool || typeof tool.execute !== 'function') {
+          return {
+            normalized: {
               content: `Tool not found: ${call.name}`,
               details: { notFound: true },
               isError: true
-            };
-          } else {
-            const { signal: toolSignal, cleanup } = createToolAbortSignal(signal, toolTimeoutMs);
-            try {
-              const rawResult = await tool.execute(call.arguments, {
-                signal: toolSignal,
-                cwd,
-                activateTools: activateToolEntries,
-                onUpdate: (partialResult) => {
-                  safeEmit({
-                    type: 'tool_execution_update',
-                    toolCallId: call.id,
-                    toolName: call.name,
-                    partialResult
-                  });
-                }
-              });
-              normalized = normalizeToolOutput(rawResult);
-            } catch (error) {
-              if (signal?.aborted || isAbortError(error)) {
-                aborted = signal?.aborted ? true : aborted;
-              }
-              normalized = {
-                content: error?.message || String(error),
-                details: { error: error?.name || 'Error' },
-                isError: true
-              };
-            } finally {
-              cleanup();
-            }
-          }
+            },
+            executedCall: true
+          };
         }
 
+        const { signal: toolSignal, cleanup } = createToolAbortSignal(execSignal, toolTimeoutMs);
+        try {
+          const rawResult = await tool.execute(call.arguments, {
+            signal: toolSignal,
+            cwd,
+            activateTools: activateToolEntries,
+            onUpdate: (partialResult) => {
+              if (bufferedUpdates) {
+                bufferedUpdates.push(partialResult);
+              } else {
+                safeEmit({
+                  type: 'tool_execution_update',
+                  toolCallId: call.id,
+                  toolName: call.name,
+                  partialResult
+                });
+              }
+            }
+          });
+          return { normalized: normalizeToolOutput(rawResult), executedCall: true };
+        } catch (error) {
+          if (signal?.aborted || execSignal?.aborted || isAbortError(error)) {
+            aborted = signal?.aborted ? true : aborted;
+          }
+          return {
+            normalized: {
+              content: error?.message || String(error),
+              details: { error: error?.name || 'Error' },
+              isError: true
+            },
+            executedCall: true
+          };
+        } finally {
+          cleanup();
+        }
+      };
+
+      /**
+       * 按原始 toolCalls 顺序落盘结果、发射事件并更新循环检测状态。
+       * @param {import('../ai/types.js').ToolCall} call
+       * @param {{ content: string, details: any, isError: boolean }} normalized
+       * @param {boolean} executedCall
+       * @param {{ bufferedUpdates?: any[] | null, deferSteering?: boolean }} [opts]
+       */
+      const finalizeToolCall = async (call, normalized, executedCall, { bufferedUpdates = null, deferSteering = false } = {}) => {
+        if (executedCall) {
+          lastNonSkippedToolName = call.name;
+        }
+        if (bufferedUpdates && bufferedUpdates.length > 0) {
+          for (const partialResult of bufferedUpdates) {
+            safeEmit({
+              type: 'tool_execution_update',
+              toolCallId: call.id,
+              toolName: call.name,
+              partialResult
+            });
+          }
+        }
         if (executedCall && Array.isArray(normalized.details?.activateTools) && normalized.details.activateTools.length > 0) {
           await activateToolEntries(normalized.details.activateTools);
         }
@@ -1276,12 +1558,89 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
           }
         }
 
-        if (!aborted && !skipReason) {
+        if (!deferSteering && !aborted && !skipReason) {
           const queued = await drainQueue(getSteeringMessages);
           if (queued.length > 0) {
             midBatchSteering.push(...queued);
             skipReason = STEERING_SKIP_REASON;
           }
+        }
+      };
+
+      const canAttemptParallel = toolCalls.length >= 2
+        && maxParallelTools > 1
+        && (isParallelSafeTool !== null || toolCalls.some((call) => toolMap.get(call.name)?.parallelSafe === true));
+      const batches = canAttemptParallel
+        ? partitionToolCallBatches(toolCalls, isCallParallelSafe)
+        : toolCalls.map((call) => ({ parallel: false, calls: [call] }));
+
+      for (const batch of batches) {
+        if (batch.parallel && !skipReason && !signal?.aborted && !aborted) {
+          /** @type {Array<any[]>} */
+          const updatesByIndex = batch.calls.map(() => []);
+          /** @type {Array<{ normalized: { content: string, details: any, isError: boolean }, executedCall: boolean }>} */
+          const outcomes = new Array(batch.calls.length);
+
+          for (const call of batch.calls) {
+            safeEmit({
+              type: 'tool_execution_start',
+              toolCallId: call.id,
+              toolName: call.name,
+              args: call.arguments
+            });
+          }
+
+          const { signal: batchSignal, cleanup: cleanupBatchSignal } = linkAbortSignal(signal);
+          try {
+            let nextIndex = 0;
+            const workerCount = Math.min(maxParallelTools, batch.calls.length);
+            const workers = Array.from({ length: workerCount }, async () => {
+              while (true) {
+                const idx = nextIndex;
+                if (idx >= batch.calls.length) return;
+                nextIndex += 1;
+                outcomes[idx] = await runSingleToolCall(batch.calls[idx], batchSignal, updatesByIndex[idx]);
+              }
+            });
+            await Promise.all(workers);
+          } finally {
+            cleanupBatchSignal();
+          }
+
+          for (let idx = 0; idx < batch.calls.length; idx += 1) {
+            const outcome = outcomes[idx] ?? {
+              normalized: {
+                content: 'Aborted before tool execution.',
+                details: { aborted: true },
+                isError: true
+              },
+              executedCall: false
+            };
+            await finalizeToolCall(batch.calls[idx], outcome.normalized, outcome.executedCall, {
+              bufferedUpdates: updatesByIndex[idx],
+              deferSteering: true
+            });
+          }
+
+          if (!aborted && !skipReason) {
+            const queued = await drainQueue(getSteeringMessages);
+            if (queued.length > 0) {
+              midBatchSteering.push(...queued);
+              skipReason = STEERING_SKIP_REASON;
+            }
+          }
+          continue;
+        }
+
+        for (const call of batch.calls) {
+          safeEmit({
+            type: 'tool_execution_start',
+            toolCallId: call.id,
+            toolName: call.name,
+            args: call.arguments
+          });
+          const { normalized, executedCall } = await runSingleToolCall(call, signal, null);
+          await finalizeToolCall(call, normalized, executedCall);
         }
       }
 

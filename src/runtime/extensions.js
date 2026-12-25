@@ -22,6 +22,7 @@
  * @property {string} [label]
  * @property {string} description
  * @property {string} [promptSnippet]
+ * @property {boolean} [parallelSafe]
  * @property {Record<string, any>} [parameters]
  * @property {(args: any, ctx: ToolContext) => any} execute
  */
@@ -138,6 +139,7 @@ export class ToolRegistry {
       label: typeof tool.label === 'string' && tool.label.trim() ? tool.label.trim() : name,
       description: typeof tool.description === 'string' ? tool.description : '',
       promptSnippet: typeof tool.promptSnippet === 'string' ? tool.promptSnippet : undefined,
+      ...(typeof tool.parallelSafe === 'boolean' ? { parallelSafe: tool.parallelSafe } : {}),
       parameters: tool.parameters || { type: 'object', properties: {} },
       execute: tool.execute
     });

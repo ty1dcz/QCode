@@ -1,5 +1,6 @@
 import { ExtensionHost, ToolRegistry } from '../runtime/extensions.js';
 import { createCoreTools } from './core.js';
+import { createViewImageTool } from './view-image.js';
 import { createFilesPack } from './pack-files.js';
 import { createWebPack } from './pack-web.js';
 import { createDataPack } from './pack-data.js';
@@ -83,6 +84,15 @@ export function createTools({
   }
   const coreRead = registry.get('read');
   const coreWrite = registry.get('write');
+
+  // Project-mode multimodal local image tool (chat mode filters via CHAT_MODE_ALLOWED_TOOLS).
+  const viewImageTool = createViewImageTool({ workspaceRoot });
+  registry.register(viewImageTool);
+  // Ensure parallelSafe is preserved even when ToolRegistry.register() does not copy custom flags.
+  const registeredViewImage = registry.get('view_image');
+  if (registeredViewImage && viewImageTool.parallelSafe === true && registeredViewImage.parallelSafe !== true) {
+    registeredViewImage.parallelSafe = true;
+  }
 
   // Register enabled optional tool packs.
   for (const pack of resolvedPacks) {

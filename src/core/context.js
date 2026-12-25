@@ -227,6 +227,232 @@ function buildUserWireContent(msg) {
 }
 
 /**
+ * 判断消息是否携带附件。
+ * @param {any} message
+ * @returns {boolean}
+ */
+function hasMessageAttachments(message) {
+  return Array.isArray(message?.attachments) && message.attachments.some(Boolean);
+}
+
+const ENVIRONMENT_CONTEXT_BLOCK_RE = /<environment_context\b[^>]*>[\s\S]*?<\/environment_context>/gi;
+
+/**
+ * 归一化 `<environment_context>` 块文本用于精确去重。
+ * @param {string} block
+ * @returns {string}
+ */
+function normalizeEnvironmentContextBlock(block) {
+  return String(block ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+/**
+ * 从文本中移除已出现在后续消息里的重复 `<environment_context>...</environment_context>` 块（从后向前保留最新副本）。
+ * @param {string} text
+ * @param {Set<string>} seenBlocks
+ * @returns {{ text: string, changed: boolean }}
+ */
+function stripDuplicateEnvironmentContextFromText(text, seenBlocks) {
+  if (typeof text !== 'string' || !text.includes('<environment_context')) {
+    return { text, changed: false };
+  }
+  const matches = Array.from(text.matchAll(ENVIRONMENT_CONTEXT_BLOCK_RE));
+  if (matches.length === 0) {
+    return { text, changed: false };
+  }
+
+  /** @type {Array<{ start: number, end: number }>} */
+  const removeRanges = [];
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const match = matches[i];
+    const start = match.index ?? -1;
+    if (start < 0) continue;
+    const raw = match[0];
+    const key = normalizeEnvironmentContextBlock(raw);
+    if (seenBlocks.has(key)) {
+      removeRanges.push({ start, end: start + raw.length });
+    } else {
+      seenBlocks.add(key);
+    }
+  }
+
+  if (removeRanges.length === 0) {
+    return { text, changed: false };
+  }
+
+  // removeRanges 已按从后向前的顺序排列。
+  let next = text;
+  for (const range of removeRanges) {
+    next = next.slice(0, range.start) + next.slice(range.end);
+  }
+  next = next.replace(/\n{3,}/g, '\n\n').trim();
+  return { text: next, changed: true };
+}
+
+/**
+ * 获取助手消息中的工具调用元数据（兼容 canonical `toolCalls` 和旧格式 `tool_calls`）。
+ * @param {any} message
+ * @returns {Array<{ id: string, name: string }>}
+ */
+function getAssistantToolCallsMeta(message) {
+  if (message?.role !== 'assistant') return [];
+  const calls = Array.isArray(message.toolCalls)
+    ? message.toolCalls
+    : (Array.isArray(message.tool_calls) ? message.tool_calls : []);
+  return calls
+    .map((call) => ({
+      id: String(call?.id ?? ''),
+      name: String(call?.name ?? call?.function?.name ?? 'tool')
+    }))
+    .filter((entry) => entry.id.length > 0);
+}
+
+/**
+ * 面向模型请求前规范化上下文（借鉴 openai/codex context_manager/normalize.rs）：
+ * 1. 为悬空的 `assistant.toolCalls` 补齐合成错误 `toolResult`（在下一条 user/assistant/system/compactionSummary 前或末尾），不丢失任何实质性用户目标或助手推理；
+ * 2. 丢弃无对应前置 `assistant.toolCalls` 的孤立 `toolResult`；
+ * 3. 对重复且内容完全相同的 `<environment_context>...</environment_context>` 用户/自定义块去重，仅保留最新一份；
+ * 4. 安全保留图片附件与多模态 `image_url` 内容块（不改动 token 估算规则）。
+ * @param {Array<import('../ai/types.js').AgentMessage | Record<string, any>>} messages
+ * @returns {Array<import('../ai/types.js').AgentMessage | Record<string, any>>}
+ */
+export function normalizeContextForModel(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+
+  // Pass 1: 修复悬空 toolCalls 并丢弃孤立 toolResult。
+  /** @type {Array<any>} */
+  const paired = [];
+  /** @type {Map<string, { id: string, name: string }>} */
+  let pendingCalls = new Map();
+
+  const flushPendingCalls = () => {
+    if (pendingCalls.size === 0) return;
+    for (const entry of pendingCalls.values()) {
+      paired.push({
+        role: 'toolResult',
+        toolCallId: entry.id,
+        toolName: entry.name,
+        content: '[Tool result missing or aborted]',
+        isError: true
+      });
+    }
+    pendingCalls.clear();
+  };
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+
+    if (isToolResultMessage(msg)) {
+      const callId = getToolResultCallId(msg);
+      if (callId && pendingCalls.has(callId)) {
+        paired.push(msg);
+        pendingCalls.delete(callId);
+      }
+      // 无对应前置 assistant.toolCalls 的孤立 toolResult 直接丢弃。
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      flushPendingCalls();
+      paired.push(msg);
+      for (const call of getAssistantToolCallsMeta(msg)) {
+        pendingCalls.set(call.id, call);
+      }
+      continue;
+    }
+
+    if (msg.role === 'user' || msg.role === 'compactionSummary' || msg.role === 'system') {
+      flushPendingCalls();
+      paired.push(msg);
+      continue;
+    }
+
+    // custom 等非 LLM 控制消息不打断当前工具批次。
+    paired.push(msg);
+  }
+
+  flushPendingCalls();
+
+  // Pass 2: 从后向前去重完全相同的 <environment_context>...</environment_context> 块，仅保留最新一份。
+  /** @type {Set<string>} */
+  const seenLlmEnvBlocks = new Set();
+  /** @type {Set<string>} */
+  const seenCustomOnlyEnvBlocks = new Set();
+  /** @type {Array<any>} */
+  const dedupedReversed = [];
+
+  for (let i = paired.length - 1; i >= 0; i -= 1) {
+    const msg = paired[i];
+    const isUser = msg?.role === 'user';
+    const isCustom = msg?.role === 'custom' && msg.displayOnly !== true;
+
+    if (!isUser && !isCustom) {
+      dedupedReversed.push(msg);
+      continue;
+    }
+
+    // 区分会进入 LLM 的消息与未标记 includeInLlm 的普通 custom 消息，避免后者意外吞掉 user 的最新环境块。
+    const seenSet = (isUser || msg.includeInLlm === true)
+      ? seenLlmEnvBlocks
+      : seenCustomOnlyEnvBlocks;
+
+    if (typeof msg.content === 'string') {
+      const { text, changed } = stripDuplicateEnvironmentContextFromText(msg.content, seenSet);
+      if (!changed) {
+        dedupedReversed.push(msg);
+      } else if (text.length > 0 || hasMessageAttachments(msg)) {
+        dedupedReversed.push({ ...msg, content: text });
+      }
+      continue;
+    }
+
+    if (Array.isArray(msg.content)) {
+      let changed = false;
+      /** @type {Array<any>} */
+      const nextPartsReversed = [];
+      for (let p = msg.content.length - 1; p >= 0; p -= 1) {
+        const part = msg.content[p];
+        if (typeof part === 'string') {
+          const stripped = stripDuplicateEnvironmentContextFromText(part, seenSet);
+          if (stripped.changed) {
+            changed = true;
+            if (stripped.text.length > 0) {
+              nextPartsReversed.push(stripped.text);
+            }
+          } else {
+            nextPartsReversed.push(part);
+          }
+        } else if (part && typeof part === 'object' && typeof part.text === 'string' && part.type !== 'image_url') {
+          const stripped = stripDuplicateEnvironmentContextFromText(part.text, seenSet);
+          if (stripped.changed) {
+            changed = true;
+            if (stripped.text.length > 0) {
+              nextPartsReversed.push({ ...part, text: stripped.text });
+            }
+          } else {
+            nextPartsReversed.push(part);
+          }
+        } else {
+          // 保留 image_url 与其他非文本块原样不变。
+          nextPartsReversed.push(part);
+        }
+      }
+
+      if (!changed) {
+        dedupedReversed.push(msg);
+      } else if (nextPartsReversed.length > 0 || hasMessageAttachments(msg)) {
+        dedupedReversed.push({ ...msg, content: nextPartsReversed.reverse() });
+      }
+      continue;
+    }
+
+    dedupedReversed.push(msg);
+  }
+
+  return dedupedReversed.reverse();
+}
+
+/**
  * 将 canonical AgentMessage[] 纯映射为 OpenAI Chat Completions wire format。
  * @param {Array<import('../ai/types.js').AgentMessage | Record<string, any>>} messages
  * @returns {Array<Record<string, any>>}
@@ -237,7 +463,7 @@ export function defaultConvertToLlm(messages) {
   /** @type {Array<Record<string, any>>} */
   const llmMessages = [];
 
-  for (const msg of sanitizeToolPairs(messages)) {
+  for (const msg of normalizeContextForModel(messages)) {
     if (!msg || typeof msg !== 'object') continue;
 
     if (msg.role === 'system') {
@@ -356,7 +582,9 @@ export function isSubstantiveUserMessage(msg) {
   if (Array.isArray(msg.attachments) && msg.attachments.some(Boolean)) {
     return true;
   }
-  const raw = stripOriginalGoalPrefix(contentToString(msg.content)).trim();
+  const raw = stripOriginalGoalPrefix(contentToString(msg.content))
+    .replace(ENVIRONMENT_CONTEXT_BLOCK_RE, '')
+    .trim();
   if (!raw) return false;
   const normalized = raw
     .replace(/^[\s,.!?;:'"`~()[\]{}，。！？；：、～…（）【】「」]+/, '')

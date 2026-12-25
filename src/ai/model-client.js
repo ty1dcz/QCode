@@ -1,5 +1,5 @@
 // Layer 1 (pi-ai): OpenAI 兼容流式模型客户端。
-import { createAssistantMessage, normalizeUsage } from './types.js';
+import { createAssistantMessage, createTurnContextMeta, normalizeUsage } from './types.js';
 
 const MISSING_KEY_NOTICE = '尚未配置 API Key。请点击底部模型名称按钮 → 填入 Base URL、模型名与 API Key 后点「保存并切换」（本地回环地址如 Ollama 可留空；也支持在 .env 中设置 OPENAI_API_KEY）。';
 const VALID_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -20,9 +20,13 @@ const TRANSIENT_ERROR_PATTERNS = [
 ];
 const MAX_RETRY_AFTER_MS = 15_000;
 const MAX_BACKOFF_DELAY_MS = 8_000;
+const MAX_TURN_STATE_LENGTH = 512;
+const MAX_RATE_LIMIT_TEXT_LENGTH = 64;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 800;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const TURN_STATE_HEADER = 'x-codex-turn-state';
+const PASSTHROUGH_RESPONSE_ITEM_TYPES = new Set(['function_call', 'function_call_output', 'reasoning', 'message']);
 
 function createAbortError() {
   return new DOMException('Request aborted', 'AbortError');
@@ -122,27 +126,130 @@ export function formatModelNetworkError(err) {
 }
 
 /**
- * 解析 Retry-After 响应头（仅接受 <= 15s 的合理等待时间）。
- * @param {string | null | undefined} headerValue
+ * Case-insensitive header lookup supporting Fetch Headers and plain objects.
+ * @param {Headers | Record<string, any> | null | undefined} headers
+ * @param {string} name
+ * @returns {string | null}
+ */
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers || typeof headers !== 'object' || !name) return null;
+  const target = name.toLowerCase();
+  let value = null;
+  if (typeof headers.get === 'function') {
+    value = headers.get(name);
+    if (value === undefined || value === null) {
+      value = headers.get(target);
+    }
+  } else {
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === target) {
+        value = headers[key];
+        break;
+      }
+    }
+  }
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  return String(value);
+}
+
+/**
+ * Validate and sanitize Codex sticky routing token (`x-codex-turn-state`).
+ * Rejects control characters (including CR/LF), non-ASCII bytes, and oversized values.
+ * @param {any} value
+ * @returns {string | null}
+ */
+function sanitizeTurnState(value) {
+  if (typeof value !== 'string') return null;
+  if (/[\x00-\x1f\x7f]/.test(value)) return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_TURN_STATE_LENGTH) return null;
+  if (!/^[\x20-\x7e]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseNonNegativeIntHeader(value) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function sanitizeHeaderText(value, maxLength = MAX_RATE_LIMIT_TEXT_LENGTH) {
+  if (value === null || value === undefined) return null;
+  const cleaned = String(value)
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length <= maxLength ? cleaned : cleaned.slice(0, maxLength);
+}
+
+/**
+ * 解析 Retry-After 响应头，支持 delta-seconds（含小数）与 HTTP-date。
+ * 有效值钳位到 0..15000ms；无效或负秒数返回 null。
+ * @param {string | number | null | undefined} headerValue
+ * @param {number} [nowMs]
  * @returns {number | null}
  */
-function parseRetryAfterMs(headerValue) {
-  if (!headerValue) return null;
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (headerValue === null || headerValue === undefined) return null;
+  if (typeof headerValue !== 'string' && typeof headerValue !== 'number') return null;
   const raw = String(headerValue).trim();
   if (!raw) return null;
+
+  const baseNow = Number.isFinite(nowMs) ? nowMs : Date.now();
   let ms = NaN;
   if (/^\d+(?:\.\d+)?$/.test(raw)) {
     ms = Number(raw) * 1000;
+  } else if (/^[+-]\d/.test(raw) || /^-?\d+(?:\.\d+)?e[+-]?\d+$/i.test(raw)) {
+    return null;
   } else {
     const parsedDate = Date.parse(raw);
     if (Number.isFinite(parsedDate)) {
-      ms = parsedDate - Date.now();
+      ms = parsedDate - baseNow;
     }
   }
-  if (!Number.isFinite(ms) || ms < 0 || ms > MAX_RETRY_AFTER_MS) {
+  if (!Number.isFinite(ms)) {
     return null;
   }
-  return Math.round(ms);
+  return Math.max(0, Math.min(MAX_RETRY_AFTER_MS, Math.round(ms)));
+}
+
+/**
+ * 提取并清洗响应头中的 OpenAI 限流遥测字段；全部缺失时返回 null。
+ * @param {Headers | Record<string, any> | null | undefined} headers
+ * @returns {import('./types.js').RateLimitSnapshot | null}
+ */
+export function parseRateLimitHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return null;
+  const remainingRequests = parseNonNegativeIntHeader(getHeaderCaseInsensitive(headers, 'x-ratelimit-remaining-requests'));
+  const remainingTokens = parseNonNegativeIntHeader(getHeaderCaseInsensitive(headers, 'x-ratelimit-remaining-tokens'));
+  const resetRequests = sanitizeHeaderText(getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests'));
+  const resetTokens = sanitizeHeaderText(getHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens'));
+  const limitRequests = parseNonNegativeIntHeader(getHeaderCaseInsensitive(headers, 'x-ratelimit-limit-requests'));
+  const limitTokens = parseNonNegativeIntHeader(getHeaderCaseInsensitive(headers, 'x-ratelimit-limit-tokens'));
+
+  if (
+    remainingRequests === null
+    && remainingTokens === null
+    && resetRequests === null
+    && resetTokens === null
+    && limitRequests === null
+    && limitTokens === null
+  ) {
+    return null;
+  }
+
+  return {
+    remainingRequests,
+    remainingTokens,
+    resetRequests,
+    resetTokens,
+    limitRequests,
+    limitTokens
+  };
 }
 
 /**
@@ -260,6 +367,363 @@ function toOpenAiTools(tools) {
       }
     };
   });
+}
+
+/**
+ * 将工具定义转换为 OpenAI Responses API 扁平 `function` 工具格式。
+ * @param {Array<import('./types.js').ToolDefinition | Record<string, any>>} tools
+ * @returns {Array<Record<string, any>> | undefined}
+ */
+function toResponsesTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return undefined;
+  /** @type {Array<Record<string, any>>} */
+  const out = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool !== 'object') continue;
+    const source = tool.type === 'function' && tool.function && typeof tool.function === 'object'
+      ? tool.function
+      : tool;
+    if (typeof source.name !== 'string' || !source.name.trim()) continue;
+    /** @type {Record<string, any>} */
+    const item = {
+      type: 'function',
+      name: source.name,
+      description: source.description || '',
+      parameters: source.parameters || { type: 'object', properties: {} }
+    };
+    if (typeof source.strict === 'boolean') {
+      item.strict = source.strict;
+    }
+    out.push(item);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function contentToText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return content == null ? '' : String(content);
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part && typeof part === 'object' && typeof part.text === 'string') return part.text;
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function toResponsesContentParts(content, textType) {
+  if (typeof content === 'string') {
+    return [{ type: textType, text: content }];
+  }
+  if (!Array.isArray(content)) {
+    return [{ type: textType, text: content == null ? '' : String(content) }];
+  }
+  /** @type {Array<Record<string, any>>} */
+  const parts = [];
+  for (const part of content) {
+    if (typeof part === 'string') {
+      parts.push({ type: textType, text: part });
+      continue;
+    }
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: textType, text: part.text });
+    } else if (part.type === 'input_text' || part.type === 'output_text' || part.type === 'input_image') {
+      parts.push(part);
+    } else if (part.type === 'image_url' && part.image_url) {
+      const imageUrl = typeof part.image_url === 'string' ? part.image_url : part.image_url.url;
+      if (imageUrl) {
+        /** @type {Record<string, any>} */
+        const imagePart = { type: 'input_image', image_url: imageUrl };
+        if (typeof part.image_url === 'object' && typeof part.image_url.detail === 'string') {
+          imagePart.detail = part.image_url.detail;
+        }
+        parts.push(imagePart);
+      }
+    }
+  }
+  return parts;
+}
+
+function extractToolCallOutputItem(item) {
+  const rawArguments = typeof item?.arguments === 'string'
+    ? item.arguments
+    : (item?.arguments && typeof item.arguments === 'object' ? JSON.stringify(item.arguments) : '');
+  return {
+    rawArguments,
+    arguments: safeParseArguments(rawArguments)
+  };
+}
+
+/**
+ * 构建 OpenAI Responses API 流式请求体（独立于默认 /v1/chat/completions 协议）。
+ * @param {Object} [opts]
+ * @param {string} [opts.model]
+ * @param {string} [opts.systemPrompt]
+ * @param {Array<Record<string, any>>} [opts.messages]
+ * @param {Array<import('./types.js').ToolDefinition | Record<string, any>>} [opts.tools]
+ * @param {boolean} [opts.parallelToolCalls]
+ * @param {'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'} [opts.thinkingLevel]
+ * @param {number} [opts.maxTokens]
+ * @returns {Record<string, any>}
+ */
+export function toResponsesApiRequest({
+  model,
+  systemPrompt,
+  messages = [],
+  tools = [],
+  parallelToolCalls,
+  thinkingLevel,
+  maxTokens
+} = {}) {
+  /** @type {string[]} */
+  const instructionParts = [];
+  if (typeof systemPrompt === 'string' && systemPrompt.trim()) {
+    instructionParts.push(systemPrompt.trim());
+  }
+
+  /** @type {Array<Record<string, any>>} */
+  const input = [];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (!msg.role && typeof msg.type === 'string' && PASSTHROUGH_RESPONSE_ITEM_TYPES.has(msg.type)) {
+      input.push(msg);
+      continue;
+    }
+
+    if (msg.role === 'system') {
+      const text = contentToText(msg.content).trim();
+      if (text) instructionParts.push(text);
+      continue;
+    }
+
+    if (msg.role === 'developer') {
+      input.push({ role: 'developer', content: toResponsesContentParts(msg.content, 'input_text') });
+      continue;
+    }
+
+    if (msg.role === 'user') {
+      input.push({ role: 'user', content: toResponsesContentParts(msg.content, 'input_text') });
+      continue;
+    }
+
+    if (msg.role === 'compactionSummary') {
+      input.push({ role: 'user', content: [{ type: 'input_text', text: String(msg.summary ?? '') }] });
+      continue;
+    }
+
+    if (msg.role === 'tool' || msg.role === 'toolResult') {
+      const callId = msg.tool_call_id ?? msg.toolCallId ?? '';
+      const output = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? '');
+      input.push({
+        type: 'function_call_output',
+        call_id: String(callId),
+        output
+      });
+      continue;
+    }
+
+    if (msg.role === 'assistant') {
+      const toolCalls = Array.isArray(msg.tool_calls)
+        ? msg.tool_calls
+        : (Array.isArray(msg.toolCalls) ? msg.toolCalls : []);
+      const hasContent = typeof msg.content === 'string'
+        ? msg.content.length > 0
+        : (Array.isArray(msg.content) && msg.content.length > 0);
+      if (hasContent || toolCalls.length === 0) {
+        input.push({ role: 'assistant', content: toResponsesContentParts(msg.content, 'output_text') });
+      }
+      for (let i = 0; i < toolCalls.length; i += 1) {
+        const tc = toolCalls[i];
+        if (!tc || typeof tc !== 'object') continue;
+        const callId = tc.call_id ?? tc.id ?? `call_${i + 1}`;
+        const name = tc.function?.name ?? tc.name ?? '';
+        const rawArgs = typeof tc.function?.arguments === 'string'
+          ? tc.function.arguments
+          : (typeof tc.rawArguments === 'string'
+            ? tc.rawArguments
+            : JSON.stringify(tc.function?.arguments ?? tc.arguments ?? {}));
+        input.push({
+          type: 'function_call',
+          call_id: String(callId),
+          name: String(name),
+          arguments: rawArgs
+        });
+      }
+    }
+  }
+
+  /** @type {Record<string, any>} */
+  const request = {
+    model,
+    input,
+    stream: true
+  };
+  if (instructionParts.length > 0) {
+    request.instructions = instructionParts.join('\n\n');
+  }
+  const responsesTools = toResponsesTools(tools);
+  if (responsesTools) {
+    request.tools = responsesTools;
+  }
+  if (typeof parallelToolCalls === 'boolean') {
+    request.parallel_tool_calls = parallelToolCalls;
+  }
+  const effort = normalizeReasoningEffort(thinkingLevel);
+  if (effort !== 'off') {
+    request.reasoning = { effort, summary: 'auto' };
+  }
+  if (Number.isFinite(maxTokens) && Number(maxTokens) > 0) {
+    request.max_output_tokens = Math.floor(Number(maxTokens));
+  }
+  return request;
+}
+
+/**
+ * 将单个 OpenAI Responses API SSE 事件映射为 Q 的标准化流事件；忽略无关事件返回 null。
+ * @param {string | undefined | null} eventName
+ * @param {string | Record<string, any> | null | undefined} payload
+ * @returns {import('./types.js').ModelStreamEvent | null}
+ */
+export function parseResponsesSseEvent(eventName, payload) {
+  let data = payload;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (!trimmed || trimmed === '[DONE]') return null;
+    try {
+      data = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!data || typeof data !== 'object') return null;
+
+  const resolvedEvent = typeof eventName === 'string' && eventName.trim()
+    ? eventName.trim()
+    : (typeof data.type === 'string' ? data.type.trim() : '');
+
+  if (resolvedEvent === 'response.output_text.delta') {
+    if (typeof data.delta !== 'string' || data.delta.length === 0) return null;
+    return { type: 'text_delta', delta: data.delta };
+  }
+
+  if (resolvedEvent === 'response.reasoning_summary_text.delta') {
+    if (typeof data.delta !== 'string' || data.delta.length === 0) return null;
+    return { type: 'thinking_delta', delta: data.delta };
+  }
+
+  if (resolvedEvent === 'response.function_call_arguments.delta') {
+    if (typeof data.delta !== 'string' || data.delta.length === 0) return null;
+    /** @type {Extract<import('./types.js').ModelStreamEvent, { type: 'toolcall_delta' }>} */
+    const evt = {
+      type: 'toolcall_delta',
+      index: Number.isInteger(data.output_index) ? data.output_index : 0,
+      argumentsDelta: data.delta
+    };
+    const id = typeof data.call_id === 'string' && data.call_id
+      ? data.call_id
+      : (typeof data.item_id === 'string' && data.item_id ? data.item_id : '');
+    if (id) evt.id = id;
+    if (typeof data.name === 'string' && data.name) evt.name = data.name;
+    return evt;
+  }
+
+  if (resolvedEvent === 'response.output_item.done') {
+    const item = data.item;
+    if (!item || typeof item !== 'object' || item.type !== 'function_call') return null;
+    const index = Number.isInteger(data.output_index) ? data.output_index : 0;
+    const { rawArguments, arguments: parsedArgs } = extractToolCallOutputItem(item);
+    return {
+      type: 'toolcall_done',
+      index,
+      toolCall: {
+        id: String(item.call_id || item.id || `call_${index + 1}`),
+        name: typeof item.name === 'string' ? item.name : '',
+        arguments: parsedArgs,
+        rawArguments
+      }
+    };
+  }
+
+  if (resolvedEvent === 'response.completed') {
+    const response = data.response && typeof data.response === 'object' ? data.response : data;
+    const usage = normalizeUsage(response.usage);
+    const outputItems = Array.isArray(response.output) ? response.output : [];
+    let content = '';
+    let thinking = '';
+    /** @type {import('./types.js').ToolCall[]} */
+    const toolCalls = [];
+
+    for (const item of outputItems) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'message' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part?.type === 'output_text' && typeof part.text === 'string') {
+            content += part.text;
+          }
+        }
+      } else if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+        for (const part of item.summary) {
+          if (part?.type === 'summary_text' && typeof part.text === 'string') {
+            thinking += part.text;
+          }
+        }
+      } else if (item.type === 'function_call') {
+        const { rawArguments, arguments: parsedArgs } = extractToolCallOutputItem(item);
+        toolCalls.push({
+          id: String(item.call_id || item.id || `call_${toolCalls.length + 1}`),
+          name: typeof item.name === 'string' ? item.name : '',
+          arguments: parsedArgs,
+          rawArguments
+        });
+      }
+    }
+
+    /** @type {import('./types.js').StopReason} */
+    let stopReason = 'stop';
+    if (toolCalls.length > 0) {
+      stopReason = 'toolUse';
+    } else if (response.status === 'incomplete' && response.incomplete_details?.reason === 'max_output_tokens') {
+      stopReason = 'length';
+    } else if (response.status === 'incomplete' && response.incomplete_details?.reason === 'content_filter') {
+      stopReason = 'error';
+    } else if (response.status === 'failed') {
+      stopReason = 'error';
+    }
+
+    /** @type {Extract<import('./types.js').ModelStreamEvent, { type: 'done' }>} */
+    const doneEvent = {
+      type: 'done',
+      message: createAssistantMessage({
+        content,
+        toolCalls,
+        usage,
+        thinking: thinking || undefined,
+        stopReason
+      })
+    };
+    if (typeof response.id === 'string' && response.id) {
+      doneEvent.responseId = response.id;
+    }
+    return doneEvent;
+  }
+
+  if (resolvedEvent === 'error' || resolvedEvent === 'response.failed') {
+    const errObj = data.error && typeof data.error === 'object'
+      ? data.error
+      : (data.response?.error && typeof data.response.error === 'object' ? data.response.error : data);
+    const message = sanitizeErrorFragment(errObj.message || data.message || 'Responses API error', 400);
+    const rawCode = typeof errObj.code === 'string' && errObj.code.trim()
+      ? errObj.code
+      : (typeof data.code === 'string' && data.code.trim() ? data.code : '');
+    const code = rawCode ? sanitizeErrorFragment(rawCode, 64) : '';
+    return code
+      ? { type: 'error', message, code }
+      : { type: 'error', message };
+  }
+
+  return null;
 }
 
 /**
@@ -381,10 +845,11 @@ export class ModelClient {
    * 计算第 attempt 次瞬态重试前应等待的毫秒数。
    * @param {number} attempt
    * @param {string | null | undefined} [retryAfterHeader]
+   * @param {number} [nowMs]
    * @returns {number}
    */
-  _getRetryDelayMs(attempt, retryAfterHeader) {
-    const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  _getRetryDelayMs(attempt, retryAfterHeader, nowMs = Date.now()) {
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader, nowMs);
     if (retryAfterMs !== null) return retryAfterMs;
     return Math.min(MAX_BACKOFF_DELAY_MS, this.retryBaseDelayMs * (2 ** attempt));
   }
@@ -432,15 +897,30 @@ export class ModelClient {
    * @param {Array<import('./types.js').ToolDefinition | Record<string, any>>} [opts.tools]
    * @param {string} [opts.systemPrompt]
    * @param {'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'} [opts.reasoningEffort]
+   * @param {boolean} [opts.parallelToolCalls]
+   * @param {string} [opts.turnState] Optional single-line non-CRLF `x-codex-turn-state` routing token
    * @param {AbortSignal} [opts.signal]
-   * @param {(meta: { retryCount: number, httpStatus: number | null, requestChars: number, toolCount: number, model: string }) => void} [opts.onMeta]
+   * @param {(meta: import('./types.js').TurnContextMeta) => void} [opts.onMeta]
    * @returns {AsyncGenerator<import('./types.js').ModelStreamEvent, void, unknown>}
    */
-  async *stream({ messages = [], tools = [], systemPrompt, reasoningEffort, signal, onMeta } = {}) {
+  async *stream({
+    messages = [],
+    tools = [],
+    systemPrompt,
+    reasoningEffort,
+    parallelToolCalls,
+    turnState,
+    signal,
+    onMeta
+  } = {}) {
     const safeOnMeta = typeof onMeta === 'function' ? onMeta : null;
     const openAiTools = toOpenAiTools(tools);
     const toolCount = openAiTools ? openAiTools.length : 0;
     let lastHttpStatus = null;
+    /** @type {string | null} */
+    let lastTurnState = null;
+    /** @type {import('./types.js').RateLimitSnapshot | null} */
+    let lastRateLimits = null;
     let transientAttempt = 0;
     let requestChars = 0;
     let metaReported = false;
@@ -448,13 +928,15 @@ export class ModelClient {
       if (!safeOnMeta) return;
       metaReported = true;
       try {
-        safeOnMeta({
+        safeOnMeta(createTurnContextMeta({
           retryCount: override.retryCount ?? transientAttempt,
           httpStatus: override.httpStatus !== undefined ? override.httpStatus : lastHttpStatus,
           requestChars: override.requestChars ?? requestChars,
           toolCount: override.toolCount ?? toolCount,
-          model: this.model
-        });
+          model: this.model,
+          turnState: override.turnState !== undefined ? override.turnState : lastTurnState,
+          rateLimits: override.rateLimits !== undefined ? override.rateLimits : lastRateLimits
+        }));
       } catch {
         // Ignore diagnostic callback errors so streaming is unaffected.
       }
@@ -503,11 +985,17 @@ export class ModelClient {
     if (effectiveEffort && effectiveEffort !== 'off') {
       requestBody.reasoning_effort = effectiveEffort;
     }
+    if (typeof parallelToolCalls === 'boolean') {
+      requestBody.parallel_tool_calls = parallelToolCalls;
+    }
 
     const url = `${this.baseUrl}/chat/completions`;
+    const validatedTurnState = sanitizeTurnState(turnState);
+    /** @type {Record<string, string>} */
     const headers = {
       'Content-Type': 'application/json',
-      ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {})
+      ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+      ...(validatedTurnState ? { [TURN_STATE_HEADER]: validatedTurnState } : {})
     };
 
     let serializedBody = JSON.stringify(requestBody);
@@ -531,7 +1019,7 @@ export class ModelClient {
             try {
               response = await this.fetchImpl(url, {
                 method: 'POST',
-                headers,
+                headers: { ...headers },
                 signal: attemptController.signal,
                 body: serializedBody
               });
@@ -549,17 +1037,35 @@ export class ModelClient {
             }
 
             lastHttpStatus = Number.isFinite(response?.status) ? response.status : null;
+            const responseTurnState = sanitizeTurnState(getHeaderCaseInsensitive(response?.headers, TURN_STATE_HEADER));
+            if (responseTurnState) {
+              lastTurnState = responseTurnState;
+              headers[TURN_STATE_HEADER] = responseTurnState;
+            }
+            const responseRateLimits = parseRateLimitHeaders(response?.headers);
+            if (responseRateLimits) {
+              lastRateLimits = responseRateLimits;
+            }
             if (response.ok) break;
 
             const errorText = await readErrorMessage(response);
             if (response.status === 400) {
               let stripped = false;
-              if (requestBody.stream_options && /stream_options|include_usage|unknown field|unsupported/i.test(errorText)) {
+              const mentionsStreamOptions = /stream_options|include_usage/i.test(errorText);
+              const mentionsReasoning = /reasoning_effort|reasoning|invalid.*effort|enum/i.test(errorText);
+              const mentionsParallelToolCalls = /parallel_tool_calls|parallel tool/i.test(errorText);
+              const mentionsGenericUnsupported = /unknown field|unsupported/i.test(errorText);
+              const mentionsSpecificField = mentionsStreamOptions || mentionsReasoning || mentionsParallelToolCalls;
+              if (requestBody.stream_options && (mentionsStreamOptions || (!mentionsSpecificField && mentionsGenericUnsupported))) {
                 delete requestBody.stream_options;
                 stripped = true;
               }
-              if (requestBody.reasoning_effort && /reasoning_effort|reasoning|unknown field|unsupported|invalid.*effort|enum/i.test(errorText)) {
+              if (requestBody.reasoning_effort && (mentionsReasoning || (!mentionsSpecificField && mentionsGenericUnsupported))) {
                 delete requestBody.reasoning_effort;
+                stripped = true;
+              }
+              if (typeof requestBody.parallel_tool_calls === 'boolean' && mentionsParallelToolCalls) {
+                delete requestBody.parallel_tool_calls;
                 stripped = true;
               }
               if (stripped) continue;
@@ -567,7 +1073,7 @@ export class ModelClient {
 
             if (isTransientModelError(null, response.status) && transientAttempt < this.maxRetries) {
               shouldRetry = true;
-              retryDelayMs = this._getRetryDelayMs(transientAttempt, response.headers?.get?.('retry-after'));
+              retryDelayMs = this._getRetryDelayMs(transientAttempt, getHeaderCaseInsensitive(response?.headers, 'retry-after'));
               break;
             }
 
