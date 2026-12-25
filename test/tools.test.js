@@ -218,6 +218,24 @@ describe('core tools', () => {
       }
     });
   });
+
+  it('run_command preserves CJK UTF-8 stdout/stderr and leading comments on Windows', { skip: process.platform !== 'win32' }, async () => {
+    await withTempDir(async (dir) => {
+      const coreTools = createCoreTools({ workspaceRoot: dir });
+      const runCmdTool = coreTools.find((t) => t.name === 'run_command');
+      assert.match(runCmdTool.description, /npm\.cmd/);
+      const registry = makeRegistry(coreTools);
+
+      const res = await registry.execute(
+        'run_command',
+        { command: "# leading comment\nWrite-Output '中文输出正常'; Write-Error '中文报错正常'", timeoutMs: 10_000 }
+      );
+      assert.match(res.details.stdout, /中文输出正常/);
+      assert.match(res.details.stderr, /中文报错正常/);
+      assert.equal(res.details.stdout.includes('\uFFFD'), false);
+      assert.equal(res.details.stderr.includes('\uFFFD'), false);
+    });
+  });
 });
 
 describe('pack-files', () => {

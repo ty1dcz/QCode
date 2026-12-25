@@ -558,15 +558,25 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
     }
   };
 
+  const isWin = process.platform === 'win32';
   const runCommandTool = {
     name: 'run_command',
     label: 'Run Command',
-    description: 'Run a shell command (PowerShell on Windows, sh otherwise) with streaming updates, timeout, and abort support.',
-    promptSnippet: 'run_command: Run a PowerShell/sh command with timeout and AbortSignal support.',
+    description: isWin
+      ? 'Run a shell command (PowerShell on Windows; prefer npm.cmd/npx.cmd over npm/npx to avoid ExecutionPolicy blocking .ps1 shims) with streaming updates, timeout, and abort support.'
+      : 'Run a shell command (PowerShell on Windows, sh otherwise) with streaming updates, timeout, and abort support.',
+    promptSnippet: isWin
+      ? 'run_command: Run a PowerShell command (prefer npm.cmd/npx.cmd over npm/npx) with timeout and AbortSignal support.'
+      : 'run_command: Run a PowerShell/sh command with timeout and AbortSignal support.',
     parameters: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'Shell command to execute.' },
+        command: {
+          type: 'string',
+          description: isWin
+            ? 'PowerShell command to execute (prefer npm.cmd/npx.cmd/pnpm.cmd/yarn.cmd over bare .ps1 shims).'
+            : 'Shell command to execute.'
+        },
         directory: { type: 'string', description: 'Working directory (default: workspace root).' },
         timeoutMs: { type: 'number', description: 'Timeout in milliseconds (default: 30000).' }
       },
@@ -591,9 +601,14 @@ export function createCoreTools({ workspaceRoot = process.cwd() } = {}) {
         };
       }
 
-      const shell = process.platform === 'win32' ? 'powershell.exe' : 'sh';
-      const shellArgs = process.platform === 'win32'
-        ? ['-NoProfile', '-NonInteractive', '-Command', command]
+      const shell = isWin ? 'powershell.exe' : 'sh';
+      const psUtf8Prefix =
+        'try{$u=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=$u;$OutputEncoding=$u}catch{}';
+      const wrappedPsCommand = isWin
+        ? (/^\s*#/.test(command) ? `${psUtf8Prefix}\n${command}` : `${psUtf8Prefix}; ${command}`)
+        : command;
+      const shellArgs = isWin
+        ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', wrappedPsCommand]
         : ['-c', command];
 
       return new Promise((resolvePromise) => {

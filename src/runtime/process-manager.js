@@ -9,6 +9,18 @@ const DEFAULT_MAX_HISTORY = 64;
 const POSIX_SIGKILL_DELAY_MS = 2000;
 const KILL_WAIT_TIMEOUT_MS = 3000;
 
+const PS_UTF8_PREFIX =
+  'try{$u=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=$u;$OutputEncoding=$u}catch{}';
+
+/**
+ * Ensure Windows PowerShell emits UTF-8 (without BOM) on stdout/stderr so Node decoding never garbles CJK text.
+ * @param {string} command
+ * @returns {string}
+ */
+function wrapPowerShellUtf8(command) {
+  return /^\s*#/.test(command) ? `${PS_UTF8_PREFIX}\n${command}` : `${PS_UTF8_PREFIX}; ${command}`;
+}
+
 /**
  * Resolve shell executable and argument vector for executing a command string.
  * Defaults to PowerShell on Windows and `sh` on POSIX.
@@ -22,7 +34,7 @@ function resolveShellCommand(command, shell) {
     if (process.platform === 'win32') {
       return {
         executable: 'powershell.exe',
-        args: ['-NoProfile', '-NonInteractive', '-Command', command]
+        args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', wrapPowerShellUtf8(command)]
       };
     }
     return { executable: 'sh', args: ['-c', command] };
@@ -34,7 +46,7 @@ function resolveShellCommand(command, shell) {
       return { executable: requested, args: ['/d', '/s', '/c', command] };
     }
     if (base === 'powershell' || base === 'powershell.exe' || base === 'pwsh' || base === 'pwsh.exe') {
-      return { executable: requested, args: ['-NoProfile', '-NonInteractive', '-Command', command] };
+      return { executable: requested, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', wrapPowerShellUtf8(command)] };
     }
   }
   return { executable: requested, args: ['-c', command] };
