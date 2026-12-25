@@ -286,14 +286,18 @@ describe('map-data.js', () => {
   });
 
   it('resolves existing workspace radar images including dual-layer de_nuke and unknown fallback', async () => {
-    const ancient = resolveRadarImage('de_ancient', { workspaceRoot: REPO_ROOT });
-    assert.equal(ancient.hasImage, true);
-    assert.ok(ancient.path && fs.existsSync(ancient.path));
+    // Only assert against untracked local tools-bin/radars assets when present on disk.
+    const localRadarsDir = path.join(REPO_ROOT, 'tools-bin', 'radars');
+    if (fs.existsSync(path.join(localRadarsDir, 'de_ancient.png')) && fs.existsSync(path.join(localRadarsDir, 'de_nuke.png'))) {
+      const ancient = resolveRadarImage('de_ancient', { workspaceRoot: REPO_ROOT });
+      assert.equal(ancient.hasImage, true);
+      assert.ok(ancient.path && fs.existsSync(ancient.path));
 
-    const nuke = resolveRadarImage('de_nuke', { workspaceRoot: REPO_ROOT });
-    assert.equal(nuke.hasImage, true);
-    assert.ok(nuke.path && fs.existsSync(nuke.path));
-    assert.ok(nuke.lowerPath && fs.existsSync(nuke.lowerPath));
+      const nuke = resolveRadarImage('de_nuke', { workspaceRoot: REPO_ROOT });
+      assert.equal(nuke.hasImage, true);
+      assert.ok(nuke.path && fs.existsSync(nuke.path));
+      assert.ok(nuke.lowerPath && fs.existsSync(nuke.lowerPath));
+    }
 
     const missing = resolveRadarImage('de_not_a_real_map_xyz', { workspaceRoot: REPO_ROOT });
     assert.equal(missing.hasImage, false);

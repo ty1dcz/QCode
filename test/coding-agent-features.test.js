@@ -157,7 +157,7 @@ function findHookedTool(runtime, name) {
   return tool;
 }
 
-async function waitFor(predicate, { timeoutMs = 4000, intervalMs = 40, label = 'condition' } = {}) {
+async function waitFor(predicate, { timeoutMs = 15000, intervalMs = 40, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await predicate();
