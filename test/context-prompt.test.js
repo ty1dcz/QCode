@@ -228,6 +228,70 @@ describe('sanitizeToolPairs and createCompactingTransform', () => {
     assert.equal(hugeOut[1].content.length, 2000);
     assert.ok(hugeOut[1].content.startsWith('修复核心模块：'));
   });
+
+  test('createCompactingTransform with stickyCut freezes the cut boundary across rounds to preserve prompt prefix cache', () => {
+    const compact = createCompactingTransform({ maxMessages: 10, keepRecent: 4, stickyCut: true });
+    const history = [
+      { role: 'system', content: 'sys' },
+      createUserMessage('Build app')
+    ];
+    for (let i = 1; i <= 5; i += 1) {
+      history.push(createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: `c${i}`, name: 'read', arguments: { path: `f${i}.js` } }]
+      }));
+      history.push(createToolResultMessage({
+        toolCallId: `c${i}`,
+        toolName: 'read',
+        content: `content ${i}`
+      }));
+    }
+    // 12 messages > 10: first cut happens here.
+    const round0 = compact(history);
+    assertNoOrphanedToolResults(round0);
+    const round0TailStart = round0.find((m) => m.role === 'assistant');
+
+    // Append 2 more messages (14 total): cut boundary must stay frozen on the exact same message!
+    const history1 = [
+      ...history,
+      createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: 'c6', name: 'edit', arguments: { path: 'f1.js' } }]
+      }),
+      createToolResultMessage({ toolCallId: 'c6', toolName: 'edit', content: 'ok' })
+    ];
+    const round1 = compact(history1);
+    assertNoOrphanedToolResults(round1);
+    assert.equal(round1.find((m) => m.role === 'assistant'), round0TailStart);
+    assert.deepEqual(round1.slice(0, round0.length), round0);
+
+    // Append 2 more messages (16 total): kept slice is still <= 10, so prefix stays byte-identical.
+    const history2 = [
+      ...history1,
+      createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: 'c7', name: 'read', arguments: { path: 'f2.js' } }]
+      }),
+      createToolResultMessage({ toolCallId: 'c7', toolName: 'read', content: 'ok2' })
+    ];
+    const round2 = compact(history2);
+    assertNoOrphanedToolResults(round2);
+    assert.equal(round2.find((m) => m.role === 'assistant'), round0TailStart);
+    assert.deepEqual(round2.slice(0, round1.length), round1);
+
+    // Grow kept slice beyond maxMessages (10): sticky cut advances once cleanly.
+    const history3 = [...history2];
+    for (let i = 8; i <= 11; i += 1) {
+      history3.push(createAssistantMessage({
+        content: '',
+        toolCalls: [{ id: `c${i}`, name: 'read', arguments: { path: `f${i}.js` } }]
+      }));
+      history3.push(createToolResultMessage({ toolCallId: `c${i}`, toolName: 'read', content: `ok${i}` }));
+    }
+    const round3 = compact(history3);
+    assertNoOrphanedToolResults(round3);
+    assert.notEqual(round3.find((m) => m.role === 'assistant'), round0TailStart);
+  });
 });
 
 describe('compactor summary preservation and fallback', () => {

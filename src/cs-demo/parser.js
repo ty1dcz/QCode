@@ -30,17 +30,30 @@ const SUMMARY_EVENT_NAMES = [
   'cs_win_panel_match',
   'player_death',
   'player_hurt',
+  'player_blind',
+  'weapon_fire',
   'bomb_planted',
+  'bomb_begindefuse',
   'bomb_defused',
   'bomb_exploded',
+  'buytime_ended',
   'smokegrenade_detonate',
   'flashbang_detonate',
   'hegrenade_detonate',
   'inferno_startburn',
 ];
 
-const SUMMARY_PLAYER_PROPS = ['team_num', 'team_name', 'X', 'Y', 'Z'];
+const SUMMARY_PLAYER_PROPS = ['team_num', 'team_name', 'last_place_name', 'X', 'Y', 'Z'];
 const SUMMARY_OTHER_PROPS = ['total_rounds_played', 'is_warmup_period', 'game_time'];
+
+const ECONOMY_TICK_PROPS = ['team_num', 'current_equip_value', 'balance', 'total_cash_spent'];
+
+const NEAR_DEFUSE_WINDOW_SEC = 12;
+const WHIFF_DUEL_WINDOW_SEC = 2.5;
+const TEAM_FLASH_DEATH_WINDOW_SEC = 4;
+const TEAM_FLASH_MIN_DURATION_SEC = 1.2;
+const MIN_BLIND_DURATION_SEC = 0.1;
+const MIN_TEAM_DAMAGE_EVENT = 25;
 
 const SCOREBOARD_TICK_PROPS = [
   'user_id',
@@ -174,6 +187,112 @@ function normalizeWeapon(rawWeapon) {
  */
 function isKnifeWeapon(weapon) {
   return /^(knife|bayonet|karambit|fists|melee|axe|hammer|spanner)/.test(weapon);
+}
+
+/**
+ * Determine whether a normalized weapon string is a firearm (excludes melee, utility, C4, taser).
+ * @param {string} weapon
+ * @returns {boolean}
+ */
+function isFirearmWeapon(weapon) {
+  if (!weapon) return false;
+  if (isKnifeWeapon(weapon)) return false;
+  if (
+    weapon === 'hegrenade' ||
+    weapon === 'flashbang' ||
+    weapon === 'smokegrenade' ||
+    weapon === 'molotov' ||
+    weapon === 'incgrenade' ||
+    weapon === 'decoy' ||
+    weapon === 'inferno' ||
+    weapon === 'c4' ||
+    weapon === 'planted_c4' ||
+    weapon === 'taser' ||
+    weapon === 'world' ||
+    weapon === 'trigger_hurt'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Determine whether a normalized weapon string is a molotov/incendiary fire source.
+ * @param {string} weapon
+ * @returns {boolean}
+ */
+function isMolotovWeapon(weapon) {
+  return weapon === 'molotov' || weapon === 'incgrenade' || weapon === 'inferno';
+}
+
+/**
+ * Clean a CS2 `last_place_name` string or return `null`.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function cleanPlaceName(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * Classify team buy type from average player equipment value at freeze end.
+ * @param {number} avgEquip
+ * @param {boolean} isPistol
+ * @returns {'PISTOL' | 'ECO' | 'FORCE' | 'FULL_BUY'}
+ */
+function classifyRoundBuyType(avgEquip, isPistol) {
+  if (isPistol) return 'PISTOL';
+  if (avgEquip < 1800) return 'ECO';
+  if (avgEquip < 3300) return 'FORCE';
+  return 'FULL_BUY';
+}
+
+/**
+ * Count how many numbers in a sorted ascending array fall inside `[minVal, maxVal]`.
+ * @param {number[]} sorted
+ * @param {number} minVal
+ * @param {number} maxVal
+ * @returns {number}
+ */
+function countInRange(sorted, minVal, maxVal) {
+  if (!sorted || sorted.length === 0 || maxVal < minVal) return 0;
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid] < minVal) lo = mid + 1;
+    else hi = mid;
+  }
+  const startIdx = lo;
+  lo = startIdx;
+  hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid] <= maxVal) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - startIdx;
+}
+
+/**
+ * Create a fresh per-player utility accumulator.
+ * @returns {object}
+ */
+function createEmptyUtility() {
+  return {
+    enemiesFlashed: 0,
+    enemyFlashSec: 0,
+    teamFlashes: 0,
+    teamFlashSec: 0,
+    flashAssists: 0,
+    heDamage: 0,
+    molotovDamage: 0,
+    teamDamage: 0,
+    selfDamage: 0,
+    shotsFired: 0,
+  };
 }
 
 /**
@@ -609,6 +728,14 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     teamObsByRound.get(roundNum).push({ steamId, team });
   };
 
+  /** @type {Map<string, ReturnType<typeof createEmptyUtility>>} */
+  const utilityByPlayer = new Map();
+  const getUtility = (steamId) => {
+    if (!steamId) return null;
+    if (!utilityByPlayer.has(steamId)) utilityByPlayer.set(steamId, createEmptyUtility());
+    return utilityByPlayer.get(steamId);
+  };
+
   const mapName = String(rawHeader.map_name || 'unknown');
 
   // Parse bomb events first so rounds get bomb flags.
@@ -616,6 +743,7 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
   // emits the planter/defuser's position (which may be far across the map on explosion).
   const bombEvents = [];
   const plantedByRound = new Map();
+  const explodedByRound = new Map();
   const bombEventTypes = [
     ['bomb_planted', 'planted'],
     ['bomb_defused', 'defused'],
@@ -645,7 +773,10 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
           }
         }
         if (type === 'defused') round.bombDefused = true;
-        else if (type === 'exploded') round.bombExploded = true;
+        else if (type === 'exploded') {
+          round.bombExploded = true;
+          explodedByRound.set(round.roundNum, tick);
+        }
       }
       if (playerSteamId) {
         recordTeamObs(round.roundNum, playerSteamId, normalizeTeam(ev.user_team_num, ev.user_team_name));
@@ -663,6 +794,159 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     }
   }
   bombEvents.sort((a, b) => a.tick - b.tick);
+
+  // Parse bomb_begindefuse attempts and detect near-defuse misses before C4 explosion.
+  const defuseAttempts = [];
+  for (const ev of byName.get('bomb_begindefuse') || []) {
+    if (ev?.is_warmup_period === true) continue;
+    const tick = Number(ev.tick) || 0;
+    const round = findRoundForTick(rounds, tick);
+    if (!round) continue;
+    const playerSteamId = normalizeSteamId(ev.user_steamid);
+    if (!playerSteamId) continue;
+    const playerTeam = normalizeTeam(ev.user_team_num, ev.user_team_name);
+    const playerName = String(ev.user_name || playersMap.get(playerSteamId)?.name || playerSteamId);
+    ensurePlayer(playerSteamId, playerName, playerTeam);
+    recordTeamObs(round.roundNum, playerSteamId, playerTeam);
+    const x = toFiniteOrNull(ev.user_X);
+    const y = toFiniteOrNull(ev.user_Y);
+    const site = plantedByRound.get(round.roundNum)?.site || resolveBombSite(ev.site, x, y, mapName);
+    defuseAttempts.push({
+      tick,
+      roundNum: round.roundNum,
+      playerSteamId,
+      playerName,
+      hasKit: Boolean(ev.haskit ?? ev.has_kit),
+      site,
+    });
+  }
+  defuseAttempts.sort((a, b) => a.tick - b.tick);
+
+  const nearDefuseMisses = [];
+  for (const round of rounds) {
+    if (!round.bombExploded) continue;
+    const explodeTick = explodedByRound.get(round.roundNum);
+    if (explodeTick === undefined) continue;
+    let lastAttempt = null;
+    for (const attempt of defuseAttempts) {
+      if (attempt.roundNum !== round.roundNum) continue;
+      if (attempt.tick <= explodeTick) lastAttempt = attempt;
+    }
+    if (!lastAttempt) continue;
+    const secBeforeExplode = roundTo((explodeTick - lastAttempt.tick) / tickrate, 2);
+    if (secBeforeExplode >= 0 && secBeforeExplode <= NEAR_DEFUSE_WINDOW_SEC) {
+      const miss = {
+        tick: lastAttempt.tick,
+        playerSteamId: lastAttempt.playerSteamId,
+        playerName: lastAttempt.playerName,
+        hasKit: lastAttempt.hasKit,
+        secBeforeExplode,
+        site: lastAttempt.site,
+      };
+      round.nearDefuseMiss = miss;
+      nearDefuseMisses.push({
+        roundNum: round.roundNum,
+        explodeTick,
+        ...miss,
+      });
+    }
+  }
+
+  // Parse player_blind events into compact blinds list & per-victim index for team-flash checks.
+  const blinds = [];
+  /** @type {Map<string, object[]>} */
+  const blindsByVictim = new Map();
+  for (const ev of byName.get('player_blind') || []) {
+    if (ev?.is_warmup_period === true) continue;
+    const tick = Number(ev.tick) || 0;
+    const round = findRoundForTick(rounds, tick);
+    if (!round) continue;
+    const rawDuration = Number(ev.blind_duration);
+    if (!Number.isFinite(rawDuration) || rawDuration <= MIN_BLIND_DURATION_SEC) continue;
+    const durationSec = roundTo(rawDuration, 2);
+    const victimSteamId = normalizeSteamId(ev.user_steamid);
+    if (!victimSteamId) continue;
+    const attackerSteamId = normalizeSteamId(ev.attacker_steamid);
+    const victimTeam = normalizeTeam(ev.user_team_num, ev.user_team_name);
+    const attackerTeam = attackerSteamId
+      ? normalizeTeam(ev.attacker_team_num, ev.attacker_team_name)
+      : 'UNKNOWN';
+    const victimName = String(ev.user_name || playersMap.get(victimSteamId)?.name || victimSteamId);
+    const attackerName = attackerSteamId
+      ? String(ev.attacker_name || playersMap.get(attackerSteamId)?.name || attackerSteamId)
+      : null;
+
+    ensurePlayer(victimSteamId, victimName, victimTeam);
+    if (attackerSteamId) ensurePlayer(attackerSteamId, attackerName, attackerTeam);
+    recordTeamObs(round.roundNum, victimSteamId, victimTeam);
+    if (attackerSteamId) recordTeamObs(round.roundNum, attackerSteamId, attackerTeam);
+
+    const isSelfFlash = Boolean(attackerSteamId && attackerSteamId === victimSteamId);
+    const isTeamFlash = Boolean(
+      attackerSteamId &&
+      !isSelfFlash &&
+      (attackerTeam === 'CT' || attackerTeam === 'T') &&
+      attackerTeam === victimTeam
+    );
+
+    const blindEntry = {
+      tick,
+      roundNum: round.roundNum,
+      attackerSteamId,
+      attackerName,
+      victimSteamId,
+      victimName,
+      durationSec,
+      isTeamFlash,
+      victimTeam,
+      attackerTeam,
+    };
+    blinds.push(blindEntry);
+    if (!blindsByVictim.has(victimSteamId)) blindsByVictim.set(victimSteamId, []);
+    blindsByVictim.get(victimSteamId).push(blindEntry);
+
+    if (attackerSteamId && !isSelfFlash) {
+      const attackerUtil = getUtility(attackerSteamId);
+      if (isTeamFlash) {
+        attackerUtil.teamFlashes += 1;
+        attackerUtil.teamFlashSec = roundTo(attackerUtil.teamFlashSec + durationSec, 2);
+      } else if (
+        (attackerTeam === 'CT' || attackerTeam === 'T') &&
+        (victimTeam === 'CT' || victimTeam === 'T') &&
+        attackerTeam !== victimTeam
+      ) {
+        attackerUtil.enemiesFlashed += 1;
+        attackerUtil.enemyFlashSec = roundTo(attackerUtil.enemyFlashSec + durationSec, 2);
+      }
+    }
+  }
+  blinds.sort((a, b) => a.tick - b.tick);
+
+  // Aggregate firearm weapon_fire events into per-player shot counts and sorted tick lists
+  // without exporting thousands of raw shot events.
+  /** @type {Map<string, number[]>} */
+  const firearmShotTicksByPlayer = new Map();
+  for (const ev of byName.get('weapon_fire') || []) {
+    if (ev?.is_warmup_period === true) continue;
+    const tick = Number(ev.tick) || 0;
+    const round = findRoundForTick(rounds, tick);
+    if (!round) continue;
+    const weapon = normalizeWeapon(ev.weapon);
+    if (!isFirearmWeapon(weapon)) continue;
+    const shooterSteamId = normalizeSteamId(ev.user_steamid);
+    if (!shooterSteamId) continue;
+    const shooterTeam = normalizeTeam(ev.user_team_num, ev.user_team_name);
+    recordTeamObs(round.roundNum, shooterSteamId, shooterTeam);
+    if (!firearmShotTicksByPlayer.has(shooterSteamId)) {
+      firearmShotTicksByPlayer.set(shooterSteamId, []);
+    }
+    firearmShotTicksByPlayer.get(shooterSteamId).push(tick);
+    const shooterUtil = getUtility(shooterSteamId);
+    shooterUtil.shotsFired += 1;
+  }
+  for (const list of firearmShotTicksByPlayer.values()) {
+    list.sort((a, b) => a - b);
+  }
 
   // Parse grenade detonations.
   const grenades = [];
@@ -733,6 +1017,100 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     teamSizeByRound.set(`${r.roundNum}:T`, swapped ? endTeamCT : endTeamT);
   }
 
+  // Accumulate player_hurt for fallback damage, utility damage, friendly fire, self damage, and duel stats.
+  const hurtDamageByPlayer = new Map();
+  /** @type {Map<string, Array<{ tick: number, roundNum: number, damage: number }>>} */
+  const enemyHurtByAttacker = new Map();
+  /** @type {Map<string, object>} */
+  const teamDamageIncidentsMap = new Map();
+
+  for (const ev of byName.get('player_hurt') || []) {
+    if (ev?.is_warmup_period === true) continue;
+    const tick = Number(ev.tick) || 0;
+    const round = findRoundForTick(rounds, tick);
+    if (!round) continue;
+    const attackerSteamId = normalizeSteamId(ev.attacker_steamid);
+    const victimSteamId = normalizeSteamId(ev.user_steamid);
+    if (!victimSteamId) continue;
+
+    const weapon = normalizeWeapon(ev.weapon);
+    const dmg = Math.max(0, Number(ev.dmg_health) || 0);
+    const remHp = Math.max(0, Number(ev.health) || 0);
+    const effectiveDmg = Math.min(dmg, Math.min(100, dmg + remHp) - remHp > 0 ? Math.min(100, dmg) : dmg);
+    const cappedDmg = Math.min(100, dmg);
+
+    if (!attackerSteamId) {
+      if ((weapon === 'world' || weapon === 'fall') && cappedDmg > 0) {
+        const victimUtil = getUtility(victimSteamId);
+        victimUtil.selfDamage += Math.round(cappedDmg);
+      }
+      continue;
+    }
+
+    const attackerTeam = normalizeTeam(ev.attacker_team_num, ev.attacker_team_name);
+    const victimTeam = normalizeTeam(ev.user_team_num, ev.user_team_name);
+    recordTeamObs(round.roundNum, attackerSteamId, attackerTeam);
+    recordTeamObs(round.roundNum, victimSteamId, victimTeam);
+
+    if (attackerSteamId === victimSteamId) {
+      if (weapon !== 'planted_c4' && cappedDmg > 0) {
+        const selfUtil = getUtility(attackerSteamId);
+        selfUtil.selfDamage += Math.round(cappedDmg);
+      }
+      continue;
+    }
+
+    if (attackerTeam !== 'UNKNOWN' && attackerTeam === victimTeam) {
+      if (cappedDmg > 0) {
+        const attackerUtil = getUtility(attackerSteamId);
+        attackerUtil.teamDamage += Math.round(cappedDmg);
+        const key = `${round.roundNum}:${attackerSteamId}:${victimSteamId}`;
+        if (!teamDamageIncidentsMap.has(key)) {
+          teamDamageIncidentsMap.set(key, {
+            roundNum: round.roundNum,
+            tick,
+            endTick: tick,
+            attackerSteamId,
+            attackerName: String(ev.attacker_name || playersMap.get(attackerSteamId)?.name || attackerSteamId),
+            attackerTeam,
+            victimSteamId,
+            victimName: String(ev.user_name || playersMap.get(victimSteamId)?.name || victimSteamId),
+            victimTeam,
+            damage: 0,
+            hits: 0,
+            weapons: [],
+          });
+        }
+        const inc = teamDamageIncidentsMap.get(key);
+        inc.endTick = Math.max(inc.endTick, tick);
+        inc.damage += Math.round(cappedDmg);
+        inc.hits += 1;
+        if (weapon && !inc.weapons.includes(weapon)) inc.weapons.push(weapon);
+      }
+      continue;
+    }
+
+    hurtDamageByPlayer.set(attackerSteamId, (hurtDamageByPlayer.get(attackerSteamId) || 0) + effectiveDmg);
+    if (cappedDmg > 0) {
+      const attackerUtil = getUtility(attackerSteamId);
+      if (weapon === 'hegrenade') attackerUtil.heDamage += Math.round(cappedDmg);
+      else if (isMolotovWeapon(weapon)) attackerUtil.molotovDamage += Math.round(cappedDmg);
+    }
+    if (!enemyHurtByAttacker.has(attackerSteamId)) enemyHurtByAttacker.set(attackerSteamId, []);
+    enemyHurtByAttacker.get(attackerSteamId).push({
+      tick,
+      roundNum: round.roundNum,
+      damage: effectiveDmg,
+    });
+  }
+
+  const teamDamageEvents = [...teamDamageIncidentsMap.values()]
+    .filter((inc) => inc.damage >= MIN_TEAM_DAMAGE_EVENT)
+    .sort((a, b) => a.tick - b.tick || b.damage - a.damage);
+
+  const duelWindowTicks = Math.round(WHIFF_DUEL_WINDOW_SEC * tickrate);
+  const teamFlashWindowTicks = Math.round(TEAM_FLASH_DEATH_WINDOW_SEC * tickrate);
+
   for (const item of rawLiveDeaths) {
     const { ev, tick, round, attackerSteamId, victimSteamId, assisterSteamId, attackerTeam, victimTeam } = item;
     const weapon = normalizeWeapon(ev.weapon);
@@ -769,6 +1147,52 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
       ? String(ev.assister_name || playersMap.get(assisterSteamId)?.name || assisterSteamId)
       : null;
 
+    let victimShotsInDuel = 0;
+    let victimDamageInDuel = 0;
+    let victimWasFlashedByTeammate = false;
+    let teamFlasherSteamId = null;
+    let teamFlasherName = null;
+    let teamFlashDurationSec = 0;
+
+    if (isFrag) {
+      const windowStart = Math.max(round.startTick, tick - duelWindowTicks);
+      const victimShots = firearmShotTicksByPlayer.get(victimSteamId);
+      if (victimShots) {
+        victimShotsInDuel = countInRange(victimShots, windowStart, tick);
+      }
+      const victimHurts = enemyHurtByAttacker.get(victimSteamId);
+      if (victimHurts) {
+        for (const h of victimHurts) {
+          if (h.roundNum !== round.roundNum) continue;
+          if (h.tick >= windowStart && h.tick <= tick) victimDamageInDuel += h.damage;
+        }
+        victimDamageInDuel = Math.round(victimDamageInDuel);
+      }
+      const victimBlinds = blindsByVictim.get(victimSteamId);
+      if (victimBlinds) {
+        const flashStart = Math.max(round.startTick, tick - teamFlashWindowTicks);
+        let bestBlind = null;
+        for (const b of victimBlinds) {
+          if (b.roundNum !== round.roundNum || !b.isTeamFlash) continue;
+          if (b.tick < flashStart || b.tick > tick) continue;
+          if (b.durationSec < TEAM_FLASH_MIN_DURATION_SEC) continue;
+          if (
+            !bestBlind ||
+            b.durationSec > bestBlind.durationSec ||
+            (b.durationSec === bestBlind.durationSec && b.tick > bestBlind.tick)
+          ) {
+            bestBlind = b;
+          }
+        }
+        if (bestBlind) {
+          victimWasFlashedByTeammate = true;
+          teamFlasherSteamId = bestBlind.attackerSteamId;
+          teamFlasherName = bestBlind.attackerName;
+          teamFlashDurationSec = bestBlind.durationSec;
+        }
+      }
+    }
+
     const killObj = {
       tick,
       roundNum: round.roundNum,
@@ -796,6 +1220,14 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
       isZeus,
       isFirstKill,
       victimAliveAfter,
+      attackerPlace: cleanPlaceName(ev.attacker_last_place_name),
+      victimPlace: cleanPlaceName(ev.user_last_place_name),
+      victimShotsInDuel,
+      victimDamageInDuel,
+      victimWasFlashedByTeammate,
+      teamFlasherSteamId,
+      teamFlasherName,
+      teamFlashDurationSec,
       attackerX: toFiniteOrNull(ev.attacker_X),
       attackerY: toFiniteOrNull(ev.attacker_Y),
       attackerZ: toFiniteOrNull(ev.attacker_Z),
@@ -823,29 +1255,87 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
       if (assisterTeam !== victimTeam) {
         const assisterPlayer = ensurePlayer(assisterSteamId, assisterName, assisterTeam);
         if (assisterPlayer) assisterPlayer.assists += 1;
+        if (ev.assistedflash) {
+          const assisterUtil = getUtility(assisterSteamId);
+          assisterUtil.flashAssists += 1;
+        }
       }
     }
   }
 
-  // Fallback damage accumulation from player_hurt (ignoring warmup, self, and team damage).
-  const hurtDamageByPlayer = new Map();
-  for (const ev of byName.get('player_hurt') || []) {
-    if (ev?.is_warmup_period === true) continue;
-    const tick = Number(ev.tick) || 0;
-    const round = findRoundForTick(rounds, tick);
-    if (!round) continue;
-    const attackerSteamId = normalizeSteamId(ev.attacker_steamid);
-    const victimSteamId = normalizeSteamId(ev.user_steamid);
-    if (!attackerSteamId || !victimSteamId || attackerSteamId === victimSteamId) continue;
-    const attackerTeam = normalizeTeam(ev.attacker_team_num, ev.attacker_team_name);
-    const victimTeam = normalizeTeam(ev.user_team_num, ev.user_team_name);
-    recordTeamObs(round.roundNum, attackerSteamId, attackerTeam);
-    recordTeamObs(round.roundNum, victimSteamId, victimTeam);
-    if (attackerTeam !== 'UNKNOWN' && attackerTeam === victimTeam) continue;
-    const dmg = Math.max(0, Number(ev.dmg_health) || 0);
-    const remHp = Math.max(0, Number(ev.health) || 0);
-    const effectiveDmg = Math.min(dmg, Math.min(100, dmg + remHp) - remHp > 0 ? Math.min(100, dmg) : dmg);
-    hurtDamageByPlayer.set(attackerSteamId, (hurtDamageByPlayer.get(attackerSteamId) || 0) + effectiveDmg);
+  // Pull per-round freeze-end economy snapshots (aligned to in-round CT/T sides).
+  const freezeEndTicks = [...new Set(rounds.map((r) => r.freezeEndTick).filter((t) => t > 0))];
+  if (freezeEndTicks.length > 0) {
+    const { rows: ecoRows } = safeParseTicks(demoPath, ECONOMY_TICK_PROPS, freezeEndTicks, null);
+    /** @type {Map<number, object[]>} */
+    const rowsByTick = new Map();
+    for (const row of ecoRows) {
+      const t = Number(row?.tick) || 0;
+      if (!rowsByTick.has(t)) rowsByTick.set(t, []);
+      rowsByTick.get(t).push(row);
+    }
+
+    for (const r of rounds) {
+      const rows = rowsByTick.get(r.freezeEndTick);
+      if (!rows || rows.length === 0) continue;
+      for (const row of rows) {
+        const sid = normalizeSteamId(row?.steamid);
+        const rawTeam = normalizeTeam(row?.team_num);
+        if (sid && (rawTeam === 'CT' || rawTeam === 'T')) {
+          recordTeamObs(r.roundNum, sid, rawTeam);
+        }
+      }
+      const swapped = isRoundSwapped(teamObsByRound.get(r.roundNum) || [], endTeamBySteamId);
+      let ctEquipTotal = 0;
+      let tEquipTotal = 0;
+      let ctCount = 0;
+      let tCount = 0;
+      let ctBalanceTotal = 0;
+      let tBalanceTotal = 0;
+      let ctCashSpent = 0;
+      let tCashSpent = 0;
+
+      for (const row of rows) {
+        const sid = normalizeSteamId(row?.steamid);
+        let team = normalizeTeam(row?.team_num);
+        if ((team !== 'CT' && team !== 'T') && sid) {
+          const endTeam = endTeamBySteamId.get(sid);
+          if (endTeam === 'CT' || endTeam === 'T') {
+            team = swapped ? flipTeam(endTeam) : endTeam;
+          }
+        }
+        const equip = Math.max(0, Number(row?.current_equip_value) || 0);
+        const balance = Math.max(0, Number(row?.balance) || 0);
+        const spent = Math.max(0, Number(row?.total_cash_spent) || 0);
+        if (team === 'CT') {
+          ctEquipTotal += equip;
+          ctBalanceTotal += balance;
+          ctCashSpent += spent;
+          ctCount += 1;
+        } else if (team === 'T') {
+          tEquipTotal += equip;
+          tBalanceTotal += balance;
+          tCashSpent += spent;
+          tCount += 1;
+        }
+      }
+
+      if (ctCount === 0 && tCount === 0) continue;
+      const ctEquipAvg = ctCount > 0 ? Math.round(ctEquipTotal / ctCount) : 0;
+      const tEquipAvg = tCount > 0 ? Math.round(tEquipTotal / tCount) : 0;
+      r.economy = {
+        ctEquipTotal: Math.round(ctEquipTotal),
+        tEquipTotal: Math.round(tEquipTotal),
+        ctEquipAvg,
+        tEquipAvg,
+        ctRoundType: classifyRoundBuyType(ctEquipAvg, r.isPistol),
+        tRoundType: classifyRoundBuyType(tEquipAvg, r.isPistol),
+        ctBalanceAvg: ctCount > 0 ? Math.round(ctBalanceTotal / ctCount) : 0,
+        tBalanceAvg: tCount > 0 ? Math.round(tBalanceTotal / tCount) : 0,
+        ctCashSpent: Math.round(ctCashSpent),
+        tCashSpent: Math.round(tCashSpent),
+      };
+    }
   }
 
   // Pull Valve end-of-match scoreboard snapshot (MVPs, official damage_total, etc.).
@@ -867,15 +1357,48 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     }
   }
 
-  // Compute match score aligned to ending CT/T teams across halftime swaps.
+  // Compute match score & economy summary aligned to ending CT/T teams across halftime swaps.
   let ctScore = 0;
   let tScore = 0;
+  let ecoWins = 0;
+  let forceWins = 0;
+  let pistolWins = 0;
+  let ctEcoWins = 0;
+  let tEcoWins = 0;
+  let ctPistolWins = 0;
+  let tPistolWins = 0;
+  let roundsWithEconomy = 0;
+  let ctEquipSum = 0;
+  let tEquipSum = 0;
   for (const r of rounds) {
+    if (r.economy) {
+      roundsWithEconomy += 1;
+      ctEquipSum += r.economy.ctEquipAvg;
+      tEquipSum += r.economy.tEquipAvg;
+    }
     if (r.winnerTeam !== 'CT' && r.winnerTeam !== 'T') continue;
     const swapped = isRoundSwapped(teamObsByRound.get(r.roundNum) || [], endTeamBySteamId);
     const endingWinner = swapped ? flipTeam(r.winnerTeam) : r.winnerTeam;
     if (endingWinner === 'CT') ctScore += 1;
     else if (endingWinner === 'T') tScore += 1;
+
+    if (r.isPistol) {
+      pistolWins += 1;
+      if (endingWinner === 'CT') ctPistolWins += 1;
+      else tPistolWins += 1;
+    } else if (r.economy) {
+      const winnerType = r.winnerTeam === 'CT' ? r.economy.ctRoundType : r.economy.tRoundType;
+      const loserType = r.winnerTeam === 'CT' ? r.economy.tRoundType : r.economy.ctRoundType;
+      if (winnerType === 'ECO' && loserType === 'FULL_BUY') {
+        ecoWins += 1;
+        if (endingWinner === 'CT') ctEcoWins += 1;
+        else tEcoWins += 1;
+      } else if (winnerType === 'FORCE' && loserType === 'FULL_BUY') {
+        forceWins += 1;
+        if (endingWinner === 'CT') ctEcoWins += 1;
+        else tEcoWins += 1;
+      }
+    }
   }
 
   // Compute KAST% across live rounds.
@@ -933,6 +1456,7 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     const hsPercent = p.kills > 0 ? roundTo((p.headshots / p.kills) * 100, 1) : 0;
     const kdr = p.deaths > 0 ? roundTo(p.kills / p.deaths, 2) : roundTo(p.kills, 2);
     const kast = totalRounds > 0 ? roundTo(((kastCounts.get(p.steamId) || 0) / totalRounds) * 100, 1) : 0;
+    const util = utilityByPlayer.get(p.steamId) || createEmptyUtility();
     return {
       ...p,
       damage,
@@ -940,6 +1464,18 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
       hsPercent,
       kdr,
       kast,
+      utility: {
+        enemiesFlashed: util.enemiesFlashed,
+        enemyFlashSec: roundTo(util.enemyFlashSec, 2),
+        teamFlashes: util.teamFlashes,
+        teamFlashSec: roundTo(util.teamFlashSec, 2),
+        flashAssists: util.flashAssists,
+        heDamage: util.heDamage,
+        molotovDamage: util.molotovDamage,
+        teamDamage: util.teamDamage,
+        selfDamage: util.selfDamage,
+        shotsFired: util.shotsFired,
+      },
     };
   });
   players.sort((a, b) => b.kills - a.kills || b.damage - a.damage || a.deaths - b.deaths);
@@ -947,10 +1483,43 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
   const fragKills = kills.filter((k) => k.attackerSteamId && !k.isTeamKill && !k.isSuicide);
   const totalKills = fragKills.length;
   const totalHeadshots = fragKills.filter((k) => k.headshot).length;
+  const teamKills = kills.filter((k) => k.isTeamKill).length;
+  const suicides = kills.filter((k) => k.isSuicide).length;
   const totalDurationSec =
     rounds.length > 0
       ? roundTo(Math.max(0, (rounds[rounds.length - 1].endTick - rounds[0].startTick) / tickrate), 2)
       : playbackTimeSec;
+
+  const utilitySummary = {
+    totalBlinds: blinds.length,
+    totalEnemyBlinds: players.reduce((s, p) => s + p.utility.enemiesFlashed, 0),
+    totalTeamFlashes: players.reduce((s, p) => s + p.utility.teamFlashes, 0),
+    totalFlashAssists: players.reduce((s, p) => s + p.utility.flashAssists, 0),
+    totalHeDamage: players.reduce((s, p) => s + p.utility.heDamage, 0),
+    totalMolotovDamage: players.reduce((s, p) => s + p.utility.molotovDamage, 0),
+    totalTeamDamage: players.reduce((s, p) => s + p.utility.teamDamage, 0),
+    totalSelfDamage: players.reduce((s, p) => s + p.utility.selfDamage, 0),
+    totalShotsFired: players.reduce((s, p) => s + p.utility.shotsFired, 0),
+    teamKills,
+    suicides,
+    nearDefuseMisses: nearDefuseMisses.length,
+  };
+
+  const economySummary = {
+    roundsWithEconomy,
+    ecoWins,
+    forceWins,
+    pistolWins,
+    ctEcoWins,
+    tEcoWins,
+    ctPistolWins,
+    tPistolWins,
+    avgCtEquip: roundsWithEconomy > 0 ? Math.round(ctEquipSum / roundsWithEconomy) : 0,
+    avgTEquip: roundsWithEconomy > 0 ? Math.round(tEquipSum / roundsWithEconomy) : 0,
+    teamKills,
+    suicides,
+    totalBlinds: blinds.length,
+  };
 
   const summary = {
     demoPath,
@@ -968,6 +1537,10 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     rounds,
     kills,
     grenades,
+    blinds,
+    defuseAttempts,
+    nearDefuseMisses,
+    teamDamageEvents,
     bombEvents,
     stats: {
       totalRounds,
@@ -976,6 +1549,8 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
       totalDurationSec,
       ctScore,
       tScore,
+      utilitySummary,
+      economySummary,
     },
   };
 

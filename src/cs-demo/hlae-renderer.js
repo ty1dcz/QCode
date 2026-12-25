@@ -40,6 +40,18 @@ const MAX_SAFE_CFG_NAME = /^[A-Za-z0-9._-]+\.cfg$/;
 const FORBIDDEN_SECURITY_FLAGS = /(?:^|\s)(?:-secure|--secure|-noinsecure|!-insecure)(?=\s|$)|(?:\+|-)(?:insecure)\s+0(?=\s|$)/i;
 
 /**
+ * @typedef {object} SlowMoConfig
+ * @property {number} factor
+ * @property {number} preSec
+ * @property {number} postSec
+ * @property {boolean} lastKillOnly
+ */
+
+/**
+ * @typedef {{ startTick: number, endTick: number, factor: number }} SlowMoWindow
+ */
+
+/**
  * @typedef {object} HlaeClipInput
  * @property {string} [id]
  * @property {number} startTick
@@ -50,6 +62,8 @@ const FORBIDDEN_SECURITY_FLAGS = /(?:^|\s)(?:-secure|--secure|-noinsecure|!-inse
  * @property {number} [userId]
  * @property {string} [title]
  * @property {number} [durationSec]
+ * @property {Array<{ tick?: number } | number>} [kills]
+ * @property {number[]} [focusTicks]
  */
 
 /**
@@ -65,6 +79,8 @@ const FORBIDDEN_SECURITY_FLAGS = /(?:^|\s)(?:-secure|--secure|-noinsecure|!-inse
  * @property {string} expectedOutputGlob
  * @property {string} ffmpegIniContent
  * @property {string} encoder
+ * @property {string} quality
+ * @property {SlowMoWindow[]} slowMoWindows
  * @property {MirvScheduledCommand[]} schedule
  * @property {string} commandsXml
  * @property {{ minTick: number, gototickTarget: number | null, seekTick: number, specTick: number, startTick: number, endTick: number, quitTick: number }} ticks
@@ -241,38 +257,250 @@ function xmlEscape(value) {
     .replace(/>/g, '&gt;');
 }
 
+const QUALITY_CRF_MAP = Object.freeze({
+  standard: 19,
+  high: 16,
+  ultra: 13,
+});
+
+/**
+ * Normalize a quality preset name (`'standard' | 'high' | 'ultra'`), defaulting to `'high'`.
+ * @param {string | undefined} quality
+ * @returns {'standard' | 'high' | 'ultra'}
+ */
+function normalizeQuality(quality) {
+  const key = String(quality ?? 'high').trim().toLowerCase();
+  if (key === 'standard' || key === 'ultra') return key;
+  return 'high';
+}
+
+/**
+ * Resolve effective CRF/QP from a quality preset (`'standard'`: 19, `'high'`: 16, `'ultra'`: 13).
+ * Explicit finite numeric `explicitCrf` always takes precedence (clamped to `0..51`).
+ *
+ * @param {string} [quality='high']
+ * @param {number | null | undefined} [explicitCrf]
+ * @returns {number}
+ */
+export function resolveQualityCrf(quality = 'high', explicitCrf = undefined) {
+  if (typeof explicitCrf === 'number' && Number.isFinite(explicitCrf)) {
+    return Math.round(clampNumber(explicitCrf, 0, 51, 16));
+  }
+  const preset = normalizeQuality(quality);
+  return QUALITY_CRF_MAP[preset];
+}
+
+/**
+ * Normalize optional `slowMo` configuration.
+ * - `false` / `null` / `undefined` -> `null` (disabled)
+ * - `true` -> `{ factor: 0.45, preSec: 0.45, postSec: 0.65, lastKillOnly: true }`
+ * - object -> clamped `{ factor: [0.2..0.9], preSec: [0.1..2.0], postSec: [0.1..2.5], lastKillOnly: Boolean }`
+ *
+ * @param {boolean | Partial<SlowMoConfig> | null | undefined} slowMo
+ * @returns {SlowMoConfig | null}
+ */
+function normalizeSlowMo(slowMo) {
+  if (slowMo === false || slowMo === null || slowMo === undefined) return null;
+  if (slowMo === true) {
+    return { factor: 0.45, preSec: 0.45, postSec: 0.65, lastKillOnly: true };
+  }
+  if (typeof slowMo !== 'object') return null;
+  return {
+    factor: Number(clampNumber(slowMo.factor, 0.2, 0.9, 0.45).toFixed(2)),
+    preSec: Number(clampNumber(slowMo.preSec, 0.1, 2.0, 0.45).toFixed(2)),
+    postSec: Number(clampNumber(slowMo.postSec, 0.1, 2.5, 0.65).toFixed(2)),
+    lastKillOnly: Boolean(slowMo.lastKillOnly),
+  };
+}
+
+/**
+ * Compute merged, clamped kill slow-motion windows strictly inside `(startTick, endTick - 1)`.
+ * @param {HlaeClipInput} clip
+ * @param {number} startTick
+ * @param {number} endTick
+ * @param {number} tickrate
+ * @param {SlowMoConfig | null} slowMoConfig
+ * @returns {SlowMoWindow[]}
+ */
+function computeSlowMoWindows(clip, startTick, endTick, tickrate, slowMoConfig) {
+  if (!slowMoConfig) return [];
+  const rawTargets = Array.isArray(clip?.kills) && clip.kills.length > 0
+    ? clip.kills.map((k) => (typeof k === 'number' ? k : k?.tick))
+    : Array.isArray(clip?.focusTicks) && clip.focusTicks.length > 0
+      ? clip.focusTicks
+      : [];
+
+  const validTargets = [...new Set(
+    rawTargets
+      .filter((t) => typeof t === 'number' && Number.isFinite(t))
+      .map((t) => Math.round(t))
+      .filter((t) => t > startTick && t < endTick),
+  )].sort((a, b) => a - b);
+
+  if (validTargets.length === 0) return [];
+
+  const selectedTargets = slowMoConfig.lastKillOnly
+    ? [validTargets[validTargets.length - 1]]
+    : validTargets;
+
+  const minBound = Math.max(MIN_CS2_TICK, startTick + 1);
+  const maxBound = endTick - 1;
+  if (maxBound <= minBound) return [];
+
+  const preTicks = Math.max(1, Math.round(slowMoConfig.preSec * tickrate));
+  const postTicks = Math.max(1, Math.round(slowMoConfig.postSec * tickrate));
+
+  /** @type {Array<{ startTick: number, endTick: number }>} */
+  const rawWindows = [];
+  for (const target of selectedTargets) {
+    const wStart = Math.max(minBound, target - preTicks);
+    const wEnd = Math.min(maxBound, target + postTicks);
+    if (wEnd > wStart) {
+      rawWindows.push({ startTick: wStart, endTick: wEnd });
+    }
+  }
+  if (rawWindows.length === 0) return [];
+
+  rawWindows.sort((a, b) => a.startTick - b.startTick || a.endTick - b.endTick);
+  /** @type {SlowMoWindow[]} */
+  const merged = [{
+    startTick: rawWindows[0].startTick,
+    endTick: rawWindows[0].endTick,
+    factor: slowMoConfig.factor,
+  }];
+  for (let i = 1; i < rawWindows.length; i += 1) {
+    const cur = rawWindows[i];
+    const prev = merged[merged.length - 1];
+    if (cur.startTick <= prev.endTick) {
+      prev.endTick = Math.max(prev.endTick, cur.endTick);
+    } else {
+      merged.push({ startTick: cur.startTick, endTick: cur.endTick, factor: slowMoConfig.factor });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Build clean Valve KeyValues content for an isolated sandbox `<USRLOCALCSGO>/cfg/cs2_video.txt`.
+ * Explicitly disables FSR/upscaling and enforces native viewport scale & high texture filtering.
+ *
+ * @param {{ width?: number, height?: number, quality?: string }} [opts]
+ * @returns {string}
+ */
+export function buildSandboxVideoConfig({ width = 1280, height = 720, quality = 'high' } = {}) {
+  const safeWidth = normalizeDimension(width, 1280);
+  const safeHeight = normalizeDimension(height, 720);
+  const preset = normalizeQuality(quality);
+  const msaaSamples = preset === 'standard' ? '2' : '4';
+  const texFilter = preset === 'standard' ? '3' : '5';
+  const shaderQuality = preset === 'standard' ? '0' : '1';
+
+  return [
+    '"video.cfg"',
+    '{',
+    '\t"Version"\t\t"16"',
+    `\t"setting.defaultres"\t\t"${safeWidth}"`,
+    `\t"setting.defaultresheight"\t\t"${safeHeight}"`,
+    '\t"setting.mat_viewportscale"\t\t"1.000000"',
+    '\t"setting.fullscreen"\t\t"0"',
+    '\t"setting.nowindowborder"\t\t"0"',
+    '\t"setting.r_csgo_fsr_upscaling"\t\t"0"',
+    '\t"setting.videocfg_fsr_detail_level"\t\t"0"',
+    `\t"setting.msaa_samples"\t\t"${msaaSamples}"`,
+    `\t"setting.r_texturefilteringquality"\t\t"${texFilter}"`,
+    `\t"setting.shaderquality"\t\t"${shaderQuality}"`,
+    '}',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Safely verify that a sandbox `USRLOCALCSGO` directory is isolated (never inside Steam/real CS2 cfg).
+ * @param {string} resolvedSandboxCfgDir
+ * @returns {boolean}
+ */
+function isIsolatedSandboxDir(resolvedSandboxCfgDir) {
+  const resolved = path.resolve(resolvedSandboxCfgDir);
+  if (resolved === path.parse(resolved).root) return false;
+  const norm = resolved.replace(/\\/g, '/').toLowerCase();
+  if (/(?:^|\/)userdata(?:\/|$)/.test(norm)) return false;
+  if (/(?:^|\/)steamapps\/common\/counter-strike/.test(norm)) return false;
+  if (/(?:^|\/)game\/csgo(?:\/|$)/.test(norm)) return false;
+  return true;
+}
+
+/**
+ * Seed `<resolvedSandboxCfgDir>/cfg/cs2_video.txt` strictly inside the isolated sandbox directory.
+ * Never throws so a filesystem hiccup never blocks live recording.
+ *
+ * @param {string} resolvedSandboxCfgDir
+ * @param {{ width?: number, height?: number, quality?: string }} opts
+ * @returns {{ seeded: boolean, path: string | null, reason?: string }}
+ */
+function seedSandboxVideoConfig(resolvedSandboxCfgDir, opts) {
+  try {
+    if (!isIsolatedSandboxDir(resolvedSandboxCfgDir)) {
+      return {
+        seeded: false,
+        path: null,
+        reason: `Refusing to seed cs2_video.txt outside an isolated sandbox dir: ${resolvedSandboxCfgDir}`,
+      };
+    }
+    const base = path.resolve(resolvedSandboxCfgDir);
+    const cfgDir = path.join(base, 'cfg');
+    const targetPath = path.join(cfgDir, 'cs2_video.txt');
+    const rel = path.relative(base, targetPath);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { seeded: false, path: null, reason: 'Target cs2_video.txt escaped sandbox directory' };
+    }
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(targetPath, buildSandboxVideoConfig(opts), 'utf8');
+    return { seeded: true, path: targetPath };
+  } catch (err) {
+    return {
+      seeded: false,
+      path: null,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 /**
  * Build Source 2 `mirv_streams` FFmpeg video encoder argument string.
  * @param {string} encoder
- * @param {{ fps: number, crf: number }} opts
- * @returns {{ encoderName: string, args: string }}
+ * @param {{ fps: number, crf?: number, quality?: string }} opts
+ * @returns {{ encoderName: string, args: string, qp: number }}
  */
-function buildFfmpegEncoderArgs(encoder, { fps, crf }) {
+export function buildFfmpegEncoderArgs(encoder, { fps, crf = undefined, quality = 'high' }) {
   const gop = Math.max(1, Math.round(fps * 2));
-  const qp = Math.round(clampNumber(crf, 0, 51, 18));
+  const qp = resolveQualityCrf(quality, crf);
   const name = String(encoder || 'libx264').trim().toLowerCase();
 
   if (name === 'h264_nvenc') {
     return {
       encoderName: 'h264_nvenc',
-      args: `-c:v h264_nvenc -pix_fmt yuv420p -rc constqp -qp ${qp} -b:v 0 -preset p5 -tune hq -multipass qres -rc-lookahead 0 -spatial-aq 1 -bf 2 -g ${gop} -profile:v high`,
+      qp,
+      args: `-c:v h264_nvenc -pix_fmt yuv420p -rc vbr -cq ${qp} -b:v 0 -preset p5 -tune hq -multipass fullres -spatial-aq 1 -temporal-aq 1 -bf 2 -g ${gop} -profile:v high`,
     };
   }
   if (name === 'h264_qsv') {
     return {
       encoderName: 'h264_qsv',
-      args: `-c:v h264_qsv -pix_fmt yuv420p -global_quality ${qp} -preset medium -g ${gop}`,
+      qp,
+      args: `-c:v h264_qsv -pix_fmt yuv420p -global_quality ${qp} -preset slow -g ${gop}`,
     };
   }
   if (name === 'h264_amf') {
     return {
       encoderName: 'h264_amf',
+      qp,
       args: `-c:v h264_amf -pix_fmt yuv420p -rc cqp -qp_i ${qp} -qp_p ${qp} -quality quality -g ${gop}`,
     };
   }
   return {
     encoderName: 'libx264',
-    args: `-c:v libx264 -pix_fmt yuv420p -crf ${qp} -preset veryfast -profile:v high -g ${gop}`,
+    qp,
+    args: `-c:v libx264 -pix_fmt yuv420p -crf ${qp} -preset medium -tune film -profile:v high -g ${gop}`,
   };
 }
 
@@ -747,8 +975,9 @@ export function buildHlaeLaunchArgs({
  *   seqTotal?: number,
  *   previousEndTick?: number | null,
  *   quitWhenDone?: boolean,
+ *   slowMo?: boolean | Partial<SlowMoConfig> | null,
  * }} params
- * @returns {{ schedule: MirvScheduledCommand[], ticks: { minTick: number, gototickTarget: number | null, seekTick: number, specTick: number, startTick: number, endTick: number, quitTick: number } }}
+ * @returns {{ schedule: MirvScheduledCommand[], slowMoWindows: SlowMoWindow[], ticks: { minTick: number, gototickTarget: number | null, seekTick: number, specTick: number, startTick: number, endTick: number, quitTick: number } }}
  */
 export function buildHlaeClipSchedule({
   clip,
@@ -767,6 +996,7 @@ export function buildHlaeClipSchedule({
   seqTotal = 1,
   previousEndTick = null,
   quitWhenDone = true,
+  slowMo = false,
 }) {
   const rate = Math.max(16, Math.round(clampNumber(tickrate, 16, 128, DEFAULT_TICKRATE)));
   const prerollTicks = rate * 3;
@@ -881,7 +1111,15 @@ export function buildHlaeClipSchedule({
   const startSlot = { value: 0 };
   push(startTick, startSlot, `q_wait_${seqIndex}`);
 
-  // 5. Real-time progress echo markers (up to 25 evenly spaced steps)
+  // 5. Optional kill slow-motion windows strictly inside (startTick, endTick - 1)
+  const slowMoConfig = normalizeSlowMo(slowMo);
+  const slowMoWindows = computeSlowMoWindows(clip, startTick, endTick, rate, slowMoConfig);
+  for (const win of slowMoWindows) {
+    push(win.startTick, { value: 0 }, `demo_timescale ${win.factor}`);
+    push(win.endTick, { value: 0 }, 'demo_timescale 1');
+  }
+
+  // 6. Real-time progress echo markers (up to 25 evenly spaced steps)
   const spanTicks = Math.max(1, endTick - startTick);
   const progressSteps = 20;
   for (let step = 1; step < progressSteps; step += 1) {
@@ -893,7 +1131,7 @@ export function buildHlaeClipSchedule({
     });
   }
 
-  // 6. Stop recording + completion marker (+ quit 1s later)
+  // 7. Stop recording + completion marker (+ quit 1s later)
   const endSlot = { value: 0 };
   push(endTick, endSlot, 'mirv_streams record end');
   push(endTick, endSlot, `echo ${MARK_PREFIX} seq ${seqIndex} of ${seqTotal} end`);
@@ -908,6 +1146,7 @@ export function buildHlaeClipSchedule({
 
   return {
     schedule,
+    slowMoWindows,
     ticks: {
       minTick: MIN_CS2_TICK,
       gototickTarget,
@@ -943,6 +1182,8 @@ export function buildHlaeClipSchedule({
  *   tickrate?: number,
  *   userId?: number,
  *   crf?: number,
+ *   quality?: 'standard' | 'high' | 'ultra',
+ *   slowMo?: boolean | Partial<SlowMoConfig> | null,
  *   netconPort?: number | null,
  *   hlaePath?: string,
  *   hookDllPath?: string,
@@ -969,7 +1210,9 @@ export function buildHlaeClipConfig({
   cfgFileName,
   tickrate = DEFAULT_TICKRATE,
   userId,
-  crf = 18,
+  crf = undefined,
+  quality = 'high',
+  slowMo = false,
   netconPort = DEFAULT_NETCON_PORT,
   hlaePath,
   hookDllPath,
@@ -995,7 +1238,8 @@ export function buildHlaeClipConfig({
   const safeFps = Math.round(clampNumber(fps, 15, 240, 60));
   const safeRate = clampNumber(tickrate, 16, 128, DEFAULT_TICKRATE);
   const safeVolume = Number(clampNumber(volume, 0, 1, 0.65).toFixed(2));
-  const safeCrf = Math.round(clampNumber(crf, 0, 51, 18));
+  const safeQuality = normalizeQuality(quality);
+  const safeCrf = resolveQualityCrf(safeQuality, crf);
 
   const clipToken = sanitizeToken(clip.id, 'clip');
   const safeCfgFileName = assertSafeCfgFileName(cfgFileName || `_q_cs_clip_${clipToken}.cfg`);
@@ -1006,7 +1250,7 @@ export function buildHlaeClipConfig({
 
   const outDirResolved = path.resolve(safeOutputDir);
   const outDirFwd = toForwardSlashes(outDirResolved);
-  const { encoderName, args: encArgs } = buildFfmpegEncoderArgs(encoder, { fps: safeFps, crf: safeCrf });
+  const { encoderName, args: encArgs } = buildFfmpegEncoderArgs(encoder, { fps: safeFps, crf: safeCrf, quality: safeQuality });
   const ffmpegIniContent = buildFfmpegIni(safeFfmpegPath);
 
   const steamIds = parseSteamId64(playerSteamId ?? clip.playerSteamId);
@@ -1014,7 +1258,7 @@ export function buildHlaeClipConfig({
     ? Number(userId ?? clip.userId)
     : null;
 
-  const { schedule, ticks } = buildHlaeClipSchedule({
+  const { schedule, ticks, slowMoWindows } = buildHlaeClipSchedule({
     clip,
     outputDir: outDirResolved,
     presetName: safePresetName,
@@ -1027,6 +1271,7 @@ export function buildHlaeClipConfig({
     steamIds,
     numericUserId,
     tickrate: safeRate,
+    slowMo,
   });
   const commandsXml = buildMirvCmdXml(schedule);
 
@@ -1120,6 +1365,14 @@ export function buildHlaeClipConfig({
   }
   lines.push(
     `mirv_cmd addAtTick ${ticks.startTick} "${assertCleanMirvCommand('mirv_streams record start')}"`,
+  );
+  for (const win of slowMoWindows) {
+    lines.push(
+      `mirv_cmd addAtTick ${win.startTick} "${assertCleanMirvCommand(`demo_timescale ${win.factor}`)}"`,
+      `mirv_cmd addAtTick ${win.endTick} "${assertCleanMirvCommand('demo_timescale 1')}"`,
+    );
+  }
+  lines.push(
     `mirv_cmd addAtTick ${ticks.endTick} "${assertCleanMirvCommand('mirv_streams record end')}"`,
     `mirv_cmd addAtTick ${ticks.quitTick} "${assertCleanMirvCommand('quit')}"`,
     '',
@@ -1145,6 +1398,7 @@ export function buildHlaeClipConfig({
     'No `gameinfo.gi` patch and no server plugin required; drives HLAE `mirv_cmd load "<commands.xml>"` and native-backslash `playdemo` over TCP netcon (`-netconport` + `-afxFixNetCon`).',
     'Audio settle gate pauses playback at `startTick` for 3s wall-clock time before sending `demo_resume; mirv_streams record start`, eliminating post-seek audio pops/drift.',
     'Audio capture writes `take*/audio.wav` via `mirv_streams record startMovieWav 1` and muxes with AAC `twoloop` (`-b:a 192k -ar 48000 -ac 2`).',
+    'Slow-motion audio note: in-game audio pitch shifts naturally during `demo_timescale < 1` slow-motion windows.',
     'Close any active CS2 session before live HLAE rendering; if CS2 crashes with `Error - AfxHookSource` or a `*.mdmp` dump, update HLAE for the current CS2 build.',
   ];
 
@@ -1156,6 +1410,8 @@ export function buildHlaeClipConfig({
     expectedOutputGlob: `${outDirFwd}/**/video.mp4`,
     ffmpegIniContent,
     encoder: encoderName,
+    quality: safeQuality,
+    slowMoWindows,
     schedule,
     commandsXml,
     ticks,
@@ -1820,6 +2076,9 @@ export async function runNetconSession({
  *   xRay?: boolean,
  *   encoder?: string,
  *   crf?: number,
+ *   quality?: 'standard' | 'high' | 'ultra',
+ *   slowMo?: boolean | Partial<SlowMoConfig> | null,
+ *   seedVideoConfig?: boolean,
  *   tickrate?: number,
  *   netconPort?: number,
  *   extraCmdArgs?: string[],
@@ -1845,7 +2104,10 @@ export async function renderHlaeClip({
   volume = 0.65,
   xRay = false,
   encoder,
-  crf = 18,
+  crf = undefined,
+  quality = 'high',
+  slowMo = false,
+  seedVideoConfig = true,
   tickrate = DEFAULT_TICKRATE,
   netconPort = DEFAULT_NETCON_PORT,
   extraCmdArgs = [],
@@ -1911,12 +2173,16 @@ export async function renderHlaeClip({
     tickrate,
     userId: clip.userId,
     crf,
+    quality,
+    slowMo,
     netconPort,
     hlaePath: env.hlae.path,
     hookDllPath: env.hlae.hookDllPath,
     cs2Path: env.cs2.path,
     extraCmdArgs,
   });
+
+  const sandboxVideoConfig = buildSandboxVideoConfig({ width, height, quality: cfg.quality });
 
   const launch = buildHlaeLaunchArgs({
     hlaePath: env.hlae.path,
@@ -1944,6 +2210,7 @@ export async function renderHlaeClip({
       mode: 'netcon-xml',
       netconPort,
       sandboxCfgDir: resolvedSandboxCfgDir,
+      sandboxVideoConfig,
       clipId,
       cfgText: cfg.cfgText,
       cfgFileName: cfg.cfgFileName,
@@ -1956,6 +2223,8 @@ export async function renderHlaeClip({
       args: launch.args,
       cmdLine: launch.cmdLine,
       encoder: cfg.encoder,
+      quality: cfg.quality,
+      slowMoWindows: cfg.slowMoWindows,
       ticks: cfg.ticks,
       durationSec: estDurationSec,
       safetyCheck: {
@@ -1976,6 +2245,9 @@ export async function renderHlaeClip({
   fs.mkdirSync(path.dirname(resolvedOutputPath), { recursive: true });
   fs.mkdirSync(recordDir, { recursive: true });
   fs.mkdirSync(resolvedSandboxCfgDir, { recursive: true });
+  if (seedVideoConfig !== false) {
+    seedSandboxVideoConfig(resolvedSandboxCfgDir, { width, height, quality: cfg.quality });
+  }
   fs.writeFileSync(xmlPath, cfg.commandsXml, 'utf8');
 
   // Remove stale console.log so failure diagnostics reflect this launch only.
@@ -2203,6 +2475,8 @@ export async function renderHlaeClip({
       durationSec: estDurationSec,
       engine: 'hlae',
       encoder: cfg.encoder,
+      quality: cfg.quality,
+      slowMoWindows: cfg.slowMoWindows,
       clipId,
       sizeBytes,
       hadAudio: Boolean(audioPath),
@@ -2240,6 +2514,9 @@ export async function renderHlaeClip({
  *   xRay?: boolean,
  *   encoder?: string,
  *   crf?: number,
+ *   quality?: 'standard' | 'high' | 'ultra',
+ *   slowMo?: boolean | Partial<SlowMoConfig> | null,
+ *   seedVideoConfig?: boolean,
  *   tickrate?: number,
  *   netconPort?: number,
  *   extraCmdArgs?: string[],
@@ -2267,7 +2544,10 @@ export async function renderHlaeHighlightReel({
   volume = 0.65,
   xRay = false,
   encoder,
-  crf = 18,
+  crf = undefined,
+  quality = 'high',
+  slowMo = false,
+  seedVideoConfig = true,
   tickrate = DEFAULT_TICKRATE,
   netconPort = DEFAULT_NETCON_PORT,
   extraCmdArgs = [],
@@ -2324,6 +2604,9 @@ export async function renderHlaeHighlightReel({
       xRay,
       encoder,
       crf,
+      quality,
+      slowMo,
+      seedVideoConfig,
       tickrate,
       netconPort,
       extraCmdArgs,

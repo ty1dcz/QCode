@@ -7,14 +7,27 @@ export {
   pickBestEncoder,
   isCs2Running,
   getDemoDirectories,
+  getExtraDemoDirs,
   listAvailableDemos,
+  listDemoArchives,
+  extractDemoArchive,
 } from './deps-manager.js';
+
+export {
+  openDemoIndex,
+  getCachedDemoMeta,
+  upsertDemoMeta,
+  indexDemoEntries,
+  enrichAndSearchDemos,
+} from './demo-index.js';
 
 export {
   MAP_METADATA,
   SUPPORTED_MAPS,
   normalizeMapName,
   getMapMeta,
+  formatPlaceName,
+  resolveCallout,
   worldToRadar,
   resolveRadarImage,
 } from './map-data.js';
@@ -26,15 +39,21 @@ export {
 
 export {
   detectHighlights,
+  detectLowlights,
   buildStoryboard,
 } from './highlights.js';
 
 export {
   buildAssOverlay,
+  buildFfmpegArgs,
   renderRadarClip,
+  renderMiniRadarClip,
 } from './radar-renderer.js';
 
 export {
+  resolveQualityCrf,
+  buildFfmpegEncoderArgs,
+  buildSandboxVideoConfig,
   buildMirvCmdXml,
   parseQcsMarker,
   RecordingGate,
@@ -57,6 +76,9 @@ export {
   probeVideo,
   extractThumbnail,
   concatClips,
+  buildAtempoChain,
+  computeSlowMoWindows,
+  applySlowMoPostProcess,
   createRenderJobManager,
   renderHighlightReel,
 } from './video-pipeline.js';

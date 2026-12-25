@@ -12,14 +12,16 @@ import { execFile, spawn } from 'node:child_process';
 
 import {
   detectCsDemoEnv,
+  getExtraDemoDirs,
   isCs2Running,
   listAvailableDemos,
   pickBestEncoder,
 } from './deps-manager.js';
+import { upsertDemoMeta } from './demo-index.js';
 import { getMapMeta, resolveRadarImage } from './map-data.js';
 import { extractClipTicks, parseDemoSummary } from './parser.js';
 import { buildStoryboard, detectHighlights } from './highlights.js';
-import { renderRadarClip } from './radar-renderer.js';
+import { renderMiniRadarClip, renderRadarClip } from './radar-renderer.js';
 import { renderHlaeClip, renderHlaeHighlightReel } from './hlae-renderer.js';
 import {
   analyzeStoryboardForBgm,
@@ -31,6 +33,7 @@ import {
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 720;
 const DEFAULT_FPS = 30;
+const DEFAULT_QUALITY = 'high';
 const DEFAULT_FADE_SEC = 0.35;
 const MEDIA_URL_PREFIX = '/api/cs-demo/media/';
 const MAX_STORED_JOBS = 50;
@@ -38,6 +41,67 @@ const DEFAULT_BGM_VOLUME = 0.25;
 const DEFAULT_BGM_FADE_IN_SEC = 0.8;
 const DEFAULT_BGM_FADE_OUT_SEC = 2.0;
 const MAX_STORYBOARD_JSON_BYTES = 2 * 1024 * 1024; // 2 MB
+const QUALITY_QP_MAP = Object.freeze({ standard: 19, high: 16, ultra: 13 });
+const ALLOWED_TRANSITIONS = new Set(['none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'wipeleft', 'circleopen']);
+const PIP_POSITIONS = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right']);
+
+function normalizeQuality(quality) {
+  const key = String(quality || DEFAULT_QUALITY).trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(QUALITY_QP_MAP, key) ? key : DEFAULT_QUALITY;
+}
+
+function normalizeTransition(transition) {
+  const key = String(transition || 'none').trim().toLowerCase();
+  return ALLOWED_TRANSITIONS.has(key) ? key : 'none';
+}
+
+function normalizeAspect(aspect) {
+  const raw = String(aspect || '16:9').trim().toLowerCase();
+  if (raw === '9:16' || raw === 'vertical' || raw === 'portrait') return '9:16';
+  return '16:9';
+}
+
+function normalizeVerticalMode(verticalMode) {
+  return String(verticalMode || 'blur').trim().toLowerCase() === 'crop' ? 'crop' : 'blur';
+}
+
+function normalizeRadarPipOptions(radarPip) {
+  if (!radarPip) return null;
+  if (radarPip === true) {
+    return { enabled: true, position: 'bottom-left', size: 280, margin: 20 };
+  }
+  if (typeof radarPip === 'object') {
+    const pos = String(radarPip.position || 'bottom-left').trim().toLowerCase();
+    const rawSize = Number(radarPip.size);
+    const size = Number.isFinite(rawSize) ? Math.max(160, Math.min(640, Math.round(rawSize) & ~1)) : 280;
+    const rawMargin = Number(radarPip.margin);
+    const margin = Number.isFinite(rawMargin) ? Math.max(0, Math.min(120, Math.round(rawMargin))) : 20;
+    return {
+      enabled: radarPip.enabled !== false,
+      position: PIP_POSITIONS.has(pos) ? pos : 'bottom-left',
+      size,
+      margin,
+    };
+  }
+  return null;
+}
+
+function escapeAssTextSimple(text) {
+  return String(text || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')')
+    .replace(/\r?\n/g, '\\N');
+}
+
+function formatAssTimestamp(sec) {
+  const clamped = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = Math.floor(clamped % 60);
+  const cs = Math.min(99, Math.floor((clamped - Math.floor(clamped)) * 100));
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
 
 export const ALLOWED_BGM_EXTENSIONS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.aac']);
 
@@ -225,7 +289,7 @@ function execFileAsync(command, args, { timeoutMs = 30_000, signal } = {}) {
  * @param {{ totalDurationSec?: number, onProgress?: (info: { percent: number, outTimeSec: number }) => void, signal?: AbortSignal }} [options]
  * @returns {Promise<{ stderr: string }>}
  */
-function runFfmpeg(ffmpegPath, args, { totalDurationSec = 0, onProgress, signal } = {}) {
+function runFfmpeg(ffmpegPath, args, { totalDurationSec = 0, onProgress, signal, cwd } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(createAbortError());
@@ -236,6 +300,7 @@ function runFfmpeg(ffmpegPath, args, { totalDurationSec = 0, onProgress, signal 
     const child = spawn(ffmpegPath, finalArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(cwd ? { cwd } : {}),
     });
 
     let stderr = '';
@@ -531,39 +596,60 @@ function formatConcatListLine(filePath) {
 }
 
 /**
- * Build H.264 video encoder flags suitable for MP4 concat re-encoding.
+ * Build H.264 video encoder flags suitable for MP4 concat & post-process re-encoding.
  * @param {string} encoder
  * @param {number} fps
+ * @param {'standard' | 'high' | 'ultra'} [quality='high']
  * @returns {string[]}
  */
-function buildEncodeArgs(encoder, fps) {
+function buildEncodeArgs(encoder, fps, quality = DEFAULT_QUALITY) {
   const gop = Math.max(30, Math.round((Number(fps) || DEFAULT_FPS) * 2));
+  const safeQuality = normalizeQuality(quality);
+  const qp = QUALITY_QP_MAP[safeQuality];
   if (encoder === 'h264_nvenc') {
     return [
       '-c:v', 'h264_nvenc',
       '-pix_fmt', 'yuv420p',
       '-preset', 'p5',
       '-tune', 'hq',
-      '-rc', 'constqp',
-      '-qp', '19',
+      '-rc', 'vbr',
+      '-cq', String(qp),
       '-b:v', '0',
+      '-multipass', 'fullres',
+      '-spatial-aq', '1',
+      '-temporal-aq', '1',
+      '-bf', '2',
       '-profile:v', 'high',
       '-g', String(gop),
     ];
   }
-  if (encoder === 'h264_qsv' || encoder === 'h264_amf') {
+  if (encoder === 'h264_qsv') {
     return [
-      '-c:v', encoder,
+      '-c:v', 'h264_qsv',
       '-pix_fmt', 'yuv420p',
-      '-b:v', '6M',
+      '-global_quality', String(qp),
+      '-preset', 'slow',
       '-g', String(gop),
     ];
   }
+  if (encoder === 'h264_amf') {
+    return [
+      '-c:v', 'h264_amf',
+      '-pix_fmt', 'yuv420p',
+      '-rc', 'cqp',
+      '-qp_i', String(qp),
+      '-qp_p', String(qp),
+      '-quality', 'quality',
+      '-g', String(gop),
+    ];
+  }
+  const x264Preset = safeQuality === 'ultra' ? 'slow' : safeQuality === 'standard' ? 'veryfast' : 'medium';
   return [
     '-c:v', 'libx264',
     '-pix_fmt', 'yuv420p',
-    '-preset', 'veryfast',
-    '-crf', '19',
+    '-preset', x264Preset,
+    '-tune', 'film',
+    '-crf', String(qp),
     '-profile:v', 'high',
     '-g', String(gop),
   ];
@@ -573,8 +659,10 @@ function buildEncodeArgs(encoder, fps) {
  * Normalize and stitch one or more video clips into a faststart H.264/AAC MP4.
  *
  * - Single clip: fast lossless `-c copy -movflags +faststart` remux (no video re-encode).
- * - Multiple clips with identical codecs/dimensions/fps/audio: fast lossless concat demuxer
- *   (falling back automatically to `filter_complex` if stream copy fails).
+ * - Multiple clips with identical codecs/dimensions/fps/audio and `transition='none'`:
+ *   fast lossless concat demuxer (falling back automatically to `filter_complex` if stream copy fails).
+ * - Explicit `transition` (`'fade'`, `'fadeblack'`, `'fadewhite'`, `'dissolve'`, `'wipeleft'`, `'circleopen'`):
+ *   FFmpeg `xfade` + `acrossfade` using probed clip offsets (falling back to safe concat on error).
  * - Mixed codecs/dimensions/audio: safe `filter_complex` normalization with optional short fades
  *   and synthetic silence for clips lacking audio.
  *
@@ -584,11 +672,13 @@ function buildEncodeArgs(encoder, fps) {
  *   ffmpegPath?: string,
  *   ffprobePath?: string,
  *   encoder?: string,
+ *   quality?: 'standard' | 'high' | 'ultra',
+ *   transition?: string,
  *   fadeSec?: number,
  *   onProgress?: (info: { stage: string, percent: number, outTimeSec?: number }) => void,
  *   signal?: AbortSignal,
  * }} [options]
- * @returns {Promise<{ outputPath: string, method: 'remux' | 'concat-demuxer' | 'filter-complex', encoderUsed: string, clipCount: number, durationSec: number, sizeBytes: number }>}
+ * @returns {Promise<{ outputPath: string, method: 'remux' | 'concat-demuxer' | 'xfade' | 'filter-complex', encoderUsed: string, clipCount: number, durationSec: number, sizeBytes: number }>}
  */
 export async function concatClips(
   clipPaths,
@@ -597,6 +687,8 @@ export async function concatClips(
     ffmpegPath,
     ffprobePath,
     encoder,
+    quality = DEFAULT_QUALITY,
+    transition = 'none',
     fadeSec = DEFAULT_FADE_SEC,
     onProgress,
     signal,
@@ -678,7 +770,9 @@ export async function concatClips(
       };
     }
 
-    // Probe all clips when ffprobe is available to decide fast demuxer vs filter_complex.
+    // Probe all clips when ffprobe is available to decide fast demuxer vs xfade vs filter_complex.
+    const safeQuality = normalizeQuality(quality);
+    const safeTransition = normalizeTransition(transition);
     let probes = null;
     if (probeBin) {
       try {
@@ -691,8 +785,8 @@ export async function concatClips(
       ? probes.reduce((sum, item) => sum + (item.durationSec || 0), 0)
       : 0;
 
-    // Try fast lossless concat demuxer when stream layouts match.
-    if (probes && clipsAreStreamCompatible(probes)) {
+    // Try fast lossless concat demuxer when stream layouts match and no visual transition is requested.
+    if (safeTransition === 'none' && probes && clipsAreStreamCompatible(probes)) {
       try {
         fs.writeFileSync(
           listFile,
@@ -735,13 +829,109 @@ export async function concatClips(
       }
     }
 
-    // Safe filter_complex normalization path.
+    // Optional FFmpeg xfade + acrossfade path when requested and every clip duration supports it.
     const refVideo = probes?.find((p) => p.video?.width && p.video?.height)?.video || null;
     const targetW = refVideo ? Math.max(2, refVideo.width & ~1) : DEFAULT_WIDTH;
     const targetH = refVideo ? Math.max(2, refVideo.height & ~1) : DEFAULT_HEIGHT;
     const targetFps = refVideo?.fps ? Math.max(15, Math.min(120, Math.round(refVideo.fps))) : DEFAULT_FPS;
     const safeFade = Math.max(0, Number.isFinite(Number(fadeSec)) ? Number(fadeSec) : 0);
 
+    const preferredEncoder = encoder || pickBestEncoder(detectCsDemoEnv());
+    const encoderCandidates = preferredEncoder && preferredEncoder !== 'libx264'
+      ? [preferredEncoder, 'libx264']
+      : ['libx264'];
+
+    const canXfade = safeTransition !== 'none'
+      && safeFade > 0.05
+      && probes
+      && probes.every((p) => Number.isFinite(p?.durationSec) && p.durationSec > Math.max(0.6, safeFade * 2.2));
+
+    if (canXfade) {
+      const xfadeDur = Math.min(safeFade, ...probes.map((p) => p.durationSec * 0.35));
+      const xfadeInputs = [];
+      const xfadeParts = [];
+      for (let i = 0; i < resolvedClips.length; i += 1) {
+        xfadeInputs.push('-i', resolvedClips[i]);
+        const p = probes[i];
+        xfadeParts.push(
+          `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos,`
+          + `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=0x0c1017,setsar=1,fps=${targetFps},settb=AVTB,format=yuv420p[xv${i}]`,
+        );
+        if (p?.audio) {
+          xfadeParts.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[xa${i}]`);
+        } else {
+          const silDur = Math.max(0.2, p?.durationSec || 1);
+          xfadeParts.push(`anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:${silDur.toFixed(3)},asetpts=PTS-STARTPTS[xa${i}]`);
+        }
+      }
+      let prevV = 'xv0';
+      let prevA = 'xa0';
+      let runningDur = probes[0].durationSec;
+      for (let i = 1; i < resolvedClips.length; i += 1) {
+        const offset = Math.max(0.05, runningDur - xfadeDur);
+        const outV = i === resolvedClips.length - 1 ? 'vout' : `vx${i}`;
+        const outA = i === resolvedClips.length - 1 ? 'aout' : `ax${i}`;
+        xfadeParts.push(`[${prevV}][xv${i}]xfade=transition=${safeTransition}:duration=${xfadeDur.toFixed(3)}:offset=${offset.toFixed(3)}[${outV}]`);
+        xfadeParts.push(`[${prevA}][xa${i}]acrossfade=d=${xfadeDur.toFixed(3)}:c1=tri:c2=tri[${outA}]`);
+        prevV = outV;
+        prevA = outA;
+        runningDur = offset + probes[i].durationSec;
+      }
+      const xfadeGraph = xfadeParts.join(';');
+      for (const candidateEncoder of encoderCandidates) {
+        try {
+          await runFfmpeg(
+            bin,
+            [
+              '-y',
+              ...xfadeInputs,
+              '-filter_complex', xfadeGraph,
+              '-map', '[vout]',
+              '-map', '[aout]',
+              ...buildEncodeArgs(candidateEncoder, targetFps, safeQuality),
+              '-c:a', 'aac',
+              '-aac_coder', 'twoloop',
+              '-b:a', '192k',
+              '-ar', '48000',
+              '-ac', '2',
+              '-movflags', '+faststart',
+              tempOut,
+            ],
+            {
+              totalDurationSec: runningDur,
+              onProgress: onProgress
+                ? (p) => onProgress({ stage: 'concat', percent: p.percent, outTimeSec: p.outTimeSec })
+                : undefined,
+              signal,
+            },
+          );
+          await renameWithRetry(tempOut, resolvedOut);
+          let finalDur = runningDur;
+          if (probeBin) {
+            try {
+              finalDur = (await probeVideo(resolvedOut, probeBin)).durationSec;
+            } catch {
+              // Keep estimated duration.
+            }
+          }
+          const sizeBytes = fs.statSync(resolvedOut).size;
+          return {
+            outputPath: resolvedOut,
+            method: 'xfade',
+            encoderUsed: candidateEncoder,
+            clipCount: resolvedClips.length,
+            durationSec: Math.round(finalDur * 1000) / 1000,
+            sizeBytes,
+          };
+        } catch (err) {
+          if (err?.name === 'AbortError') throw err;
+          safeUnlink(tempOut);
+          // Try next encoder, then fall through to filter_complex concat.
+        }
+      }
+    }
+
+    // Safe filter_complex normalization path.
     const inputArgs = [];
     const filterParts = [];
     const concatInputs = [];
@@ -753,7 +943,7 @@ export async function concatClips(
       const clipFade = safeFade > 0 && dur > 0.4 ? Math.min(safeFade, dur / 3) : 0;
 
       const vFilters = [
-        `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease`,
+        `scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos`,
         `pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:color=0x0c1017`,
         'setsar=1',
         `fps=${targetFps}`,
@@ -784,11 +974,6 @@ export async function concatClips(
     filterParts.push(`${concatInputs.join('')}concat=n=${resolvedClips.length}:v=1:a=1[vout][aout]`);
     const filterGraph = filterParts.join(';');
 
-    const preferredEncoder = encoder || pickBestEncoder(detectCsDemoEnv());
-    const encoderCandidates = preferredEncoder && preferredEncoder !== 'libx264'
-      ? [preferredEncoder, 'libx264']
-      : ['libx264'];
-
     let lastError = null;
     for (const candidateEncoder of encoderCandidates) {
       try {
@@ -798,7 +983,7 @@ export async function concatClips(
           '-filter_complex', filterGraph,
           '-map', '[vout]',
           '-map', '[aout]',
-          ...buildEncodeArgs(candidateEncoder, targetFps),
+          ...buildEncodeArgs(candidateEncoder, targetFps, safeQuality),
           '-c:a', 'aac',
           '-aac_coder', 'twoloop',
           '-b:a', '192k',
@@ -928,6 +1113,7 @@ function resolveDemoInputPath(demoPath, workspaceRoot, { trustedPath = false } =
 
   const discovered = listAvailableDemos({ workspaceRoot });
   const env = detectCsDemoEnv({ workspaceRoot });
+  const extraDirs = getExtraDemoDirs({ workspaceRoot }).allExtraDirs;
   const allowedRoots = [];
   for (const dir of [
     path.join(workspaceRoot, 'demos'),
@@ -935,6 +1121,7 @@ function resolveDemoInputPath(demoPath, workspaceRoot, { trustedPath = false } =
     ...(env.cs2?.libraryDirs || []).map((lib) =>
       path.join(lib, 'steamapps', 'common', 'Counter-Strike Global Offensive', 'game', 'csgo', 'replays'),
     ),
+    ...extraDirs,
   ]) {
     if (!dir) continue;
     try {
@@ -1773,10 +1960,441 @@ function targetsHighMultiKill({ minKills = 1, types }) {
  *   signal?: AbortSignal,
  * }} params
  */
+/**
+ * Composite a video-only mini-radar MP4 into a corner of a rendered 3D HLAE clip.
+ */
+async function applyRadarPipOverlay({
+  baseVideoPath,
+  pipVideoPath,
+  outputPath,
+  position = 'bottom-left',
+  size = 280,
+  margin = 20,
+  ffmpegPath,
+  encoder,
+  fps,
+  quality = DEFAULT_QUALITY,
+  durationSec = 0,
+  signal,
+}) {
+  const safeSize = Math.max(160, Math.min(640, Math.round(size) & ~1));
+  const m = Math.max(0, Math.min(120, Math.round(margin)));
+  const overlayXY = position === 'top-left'
+    ? `${m}:${m}`
+    : position === 'top-right'
+      ? `W-w-${m}:${m}`
+      : position === 'bottom-right'
+        ? `W-w-${m}:H-h-${m}`
+        : `${m}:H-h-${m}`;
+  const filterGraph = [
+    `[1:v]scale=${safeSize}:${safeSize}:flags=lanczos,pad=${safeSize + 4}:${safeSize + 4}:2:2:color=0xe0a43b@0.85,format=yuva420p[pip]`,
+    `[0:v][pip]overlay=${overlayXY}:eof_action=pass:format=auto,format=yuv420p[vout]`,
+  ].join(';');
+  const preferred = encoder || 'libx264';
+  const candidates = preferred !== 'libx264' ? [preferred, 'libx264'] : ['libx264'];
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      await runFfmpeg(
+        ffmpegPath,
+        [
+          '-y',
+          '-i', baseVideoPath,
+          '-i', pipVideoPath,
+          '-filter_complex', filterGraph,
+          '-map', '[vout]',
+          '-map', '0:a?',
+          ...buildEncodeArgs(cand, fps, quality),
+          '-c:a', 'copy',
+          '-movflags', '+faststart',
+          outputPath,
+        ],
+        { totalDurationSec: durationSec, signal },
+      );
+      return { outputPath, encoderUsed: cand };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err;
+      safeUnlink(outputPath);
+    }
+  }
+  throw lastErr || new Error('Failed to apply radar PiP overlay');
+}
+
+/**
+ * Normalize `slowMo` option for FFmpeg post-process speed ramping.
+ * @param {boolean | object | null | undefined} slowMo
+ * @returns {{ factor: number, preSec: number, postSec: number, lastKillOnly: boolean } | null}
+ */
+function normalizeSlowMoOptions(slowMo) {
+  if (!slowMo) return null;
+  if (slowMo === true) {
+    return { factor: 0.45, preSec: 0.45, postSec: 0.65, lastKillOnly: true };
+  }
+  if (typeof slowMo === 'object') {
+    if (slowMo.enabled === false) return null;
+    const rawFactor = Number(slowMo.factor);
+    const rawPre = Number(slowMo.preSec);
+    const rawPost = Number(slowMo.postSec);
+    return {
+      factor: Number.isFinite(rawFactor) ? Math.max(0.2, Math.min(0.9, rawFactor)) : 0.45,
+      preSec: Number.isFinite(rawPre) ? Math.max(0.1, Math.min(2.0, rawPre)) : 0.45,
+      postSec: Number.isFinite(rawPost) ? Math.max(0.1, Math.min(2.5, rawPost)) : 0.65,
+      lastKillOnly: slowMo.lastKillOnly !== undefined ? Boolean(slowMo.lastKillOnly) : true,
+    };
+  }
+  return null;
+}
+
+/**
+ * Build a valid FFmpeg `atempo` filter chain for any playback speed in `[0.05, 100]`.
+ * Each individual `atempo` stage strictly stays inside `[0.5, 2.0]`.
+ * @param {number} speed
+ * @returns {string}
+ */
+export function buildAtempoChain(speed) {
+  let remaining = Math.max(0.05, Math.min(100, Number(speed) || 1));
+  const stages = [];
+  while (remaining < 0.5) {
+    stages.push('atempo=0.5');
+    remaining /= 0.5;
+  }
+  while (remaining > 2.0) {
+    stages.push('atempo=2.0');
+    remaining /= 2.0;
+  }
+  stages.push(`atempo=${remaining.toFixed(6)}`);
+  return stages.join(',');
+}
+
+/**
+ * Compute merged non-overlapping slow-motion windows in clip-local seconds.
+ * @param {object} clip
+ * @param {boolean | object | null | undefined} slowMo
+ * @param {number} durationSec
+ * @param {number} [tickrate=64]
+ * @returns {Array<{ startSec: number, endSec: number, factor: number }>}
+ */
+export function computeSlowMoWindows(clip, slowMo, durationSec, tickrate = 64) {
+  const cfg = normalizeSlowMoOptions(slowMo);
+  const dur = Number(durationSec);
+  const rate = Number(tickrate) > 0 ? Number(tickrate) : 64;
+  if (!cfg || !Number.isFinite(dur) || dur <= 0.3 || !clip) return [];
+
+  const startTick = Number(clip.startTick);
+  const endTick = Number(clip.endTick);
+  if (!Number.isFinite(startTick) || !Number.isFinite(endTick) || endTick <= startTick) return [];
+
+  const rawTargets = Array.isArray(clip.kills) && clip.kills.length > 0
+    ? clip.kills.map((k) => Number(k?.tick ?? k))
+    : Array.isArray(clip.focusTicks)
+      ? clip.focusTicks.map((t) => Number(t))
+      : [];
+  const validTargets = rawTargets
+    .filter((t) => Number.isFinite(t) && t > startTick && t < endTick)
+    .sort((a, b) => a - b);
+  if (validTargets.length === 0) return [];
+
+  const chosen = cfg.lastKillOnly ? [validTargets[validTargets.length - 1]] : validTargets;
+  const rawWindows = chosen
+    .map((tick) => {
+      const centerSec = (tick - startTick) / rate;
+      const winStart = Math.max(0.05, Math.min(dur - 0.1, centerSec - cfg.preSec));
+      const winEnd = Math.max(winStart + 0.08, Math.min(dur - 0.05, centerSec + cfg.postSec));
+      return { startSec: winStart, endSec: winEnd, factor: cfg.factor };
+    })
+    .filter((w) => w.endSec - w.startSec >= 0.08)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const merged = [];
+  for (const w of rawWindows) {
+    const prev = merged[merged.length - 1];
+    if (prev && w.startSec <= prev.endSec + 0.08) {
+      prev.endSec = Math.max(prev.endSec, w.endSec);
+    } else {
+      merged.push({
+        startSec: Math.round(w.startSec * 1000) / 1000,
+        endSec: Math.round(w.endSec * 1000) / 1000,
+        factor: Math.round(w.factor * 1000) / 1000,
+      });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Apply true frame-accurate slow-motion segments via FFmpeg `trim`/`setpts` + `atrim`/`atempo`
+ * while keeping constant CFR output fps and synchronized 48kHz stereo audio.
+ */
+export async function applySlowMoPostProcess({
+  inputPath,
+  outputPath,
+  windows,
+  ffmpegPath,
+  ffprobePath,
+  encoder,
+  fps = DEFAULT_FPS,
+  quality = DEFAULT_QUALITY,
+  signal,
+}) {
+  if (!Array.isArray(windows) || windows.length === 0) {
+    return { applied: false, outputPath: inputPath, durationSec: 0, encoderUsed: 'copy', windows: [] };
+  }
+
+  let probe = null;
+  if (ffprobePath) {
+    try {
+      probe = await probeVideo(inputPath, ffprobePath);
+    } catch {
+      probe = null;
+    }
+  }
+  const sourceDur = probe?.durationSec || 0;
+  const hasAudio = probe ? Boolean(probe.audio) : true;
+  const targetFps = Math.max(15, Math.min(120, Math.round(probe?.video?.fps || fps || DEFAULT_FPS)));
+
+  // Build contiguous normal/slow segments covering [0, sourceDur].
+  const segments = [];
+  let cursor = 0;
+  const sorted = [...windows].sort((a, b) => a.startSec - b.startSec);
+  for (const w of sorted) {
+    const ws = Math.max(cursor, Math.min(sourceDur > 0 ? sourceDur : w.startSec, w.startSec));
+    const we = sourceDur > 0 ? Math.min(sourceDur, w.endSec) : w.endSec;
+    if (ws - cursor >= 0.04) {
+      segments.push({ startSec: cursor, endSec: ws, factor: 1 });
+    }
+    if (we - ws >= 0.08) {
+      segments.push({ startSec: ws, endSec: we, factor: w.factor });
+      cursor = we;
+    }
+  }
+  if (sourceDur > 0 && sourceDur - cursor >= 0.04) {
+    segments.push({ startSec: cursor, endSec: sourceDur, factor: 1 });
+  } else if (sourceDur === 0 && sorted.length > 0) {
+    // Unknown duration: keep tail unbounded.
+    segments.push({ startSec: cursor, endSec: null, factor: 1 });
+  }
+
+  if (segments.every((s) => s.factor >= 0.999)) {
+    return { applied: false, outputPath: inputPath, durationSec: sourceDur, encoderUsed: 'copy', windows: [] };
+  }
+
+  const expectedDur = segments.reduce((sum, s) => {
+    if (s.endSec === null) return sum;
+    return sum + (s.endSec - s.startSec) / s.factor;
+  }, 0);
+
+  const filterParts = [];
+  const concatInputs = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const s = segments[i];
+    const startStr = s.startSec.toFixed(3);
+    const endPart = s.endSec !== null ? `:end=${s.endSec.toFixed(3)}` : '';
+    const isSlow = s.factor < 0.999;
+    const ptsExpr = isSlow
+      ? `(PTS-STARTPTS)*${(1 / s.factor).toFixed(6)}`
+      : 'PTS-STARTPTS';
+    filterParts.push(
+      `[0:v]trim=start=${startStr}${endPart},setpts=${ptsExpr},fps=${targetFps},settb=AVTB,format=yuv420p[sv${i}]`,
+    );
+    if (hasAudio) {
+      const tempoPart = isSlow ? `,${buildAtempoChain(s.factor)}` : '';
+      filterParts.push(
+        `[0:a]atrim=start=${startStr}${endPart},asetpts=PTS-STARTPTS${tempoPart},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sa${i}]`,
+      );
+      concatInputs.push(`[sv${i}][sa${i}]`);
+    } else {
+      concatInputs.push(`[sv${i}]`);
+    }
+  }
+  filterParts.push(
+    `${concatInputs.join('')}concat=n=${segments.length}:v=1:a=${hasAudio ? 1 : 0}${hasAudio ? '[vout][aout]' : '[vout]'}`,
+  );
+  const filterGraph = filterParts.join(';');
+
+  const preferred = encoder || 'libx264';
+  const candidates = preferred !== 'libx264' ? [preferred, 'libx264'] : ['libx264'];
+  let lastErr = null;
+  for (const cand of candidates) {
+    try {
+      const args = [
+        '-y',
+        '-i', inputPath,
+        '-filter_complex', filterGraph,
+        '-map', '[vout]',
+        ...(hasAudio ? ['-map', '[aout]'] : []),
+        ...buildEncodeArgs(cand, targetFps, quality),
+        ...(hasAudio ? ['-c:a', 'aac', '-aac_coder', 'twoloop', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : ['-an']),
+        '-movflags', '+faststart',
+        outputPath,
+      ];
+      await runFfmpeg(ffmpegPath, args, { totalDurationSec: expectedDur, signal });
+      let finalDur = expectedDur;
+      if (ffprobePath) {
+        try {
+          finalDur = (await probeVideo(outputPath, ffprobePath)).durationSec;
+        } catch {
+          // Keep estimated duration.
+        }
+      }
+      return {
+        applied: true,
+        outputPath,
+        durationSec: Math.round(finalDur * 1000) / 1000,
+        encoderUsed: cand,
+        windows: sorted,
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastErr = err;
+      safeUnlink(outputPath);
+    }
+  }
+  throw lastErr || new Error('Slow-motion FFmpeg post-process failed');
+}
+
+/**
+ * Build a clean UTF-8 ASS title card file (handles CJK names safely on Windows via libass).
+ * Positioned near the upper band (`0.15` / `0.23`) so it never covers the crosshair or weapon.
+ */
+function buildTitleCardAss({ width, height, title, subtitle, durationSec = 2.2 }) {
+  const safeDur = Math.max(0.8, Math.min(5.0, Number(durationSec) || 2.2));
+  const titleSize = Math.max(28, Math.round(height * 0.058));
+  const subSize = Math.max(17, Math.round(height * 0.028));
+  const endTs = formatAssTimestamp(safeDur);
+  const lines = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: QTitle,Microsoft YaHei,${titleSize},&H00FFFFFF,&H000000FF,&H400C1017,&H900C1017,-1,0,0,0,100,100,2,0,1,4,2,5,40,40,40,1`,
+    `Style: QSub,Microsoft YaHei,${subSize},&H003BA4E0,&H000000FF,&H400C1017,&H900C1017,0,0,0,0,100,100,1,0,1,2,1,5,40,40,40,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    `Dialogue: 1,0:00:00.00,${endTs},QTitle,,0,0,0,,{\\fad(220,420)\\pos(${Math.round(width / 2)},${Math.round(height * 0.15)})}${escapeAssTextSimple(title)}`,
+  ];
+  if (subtitle) {
+    lines.push(
+      `Dialogue: 1,0:00:00.00,${endTs},QSub,,0,0,0,,{\\fad(260,420)\\pos(${Math.round(width / 2)},${Math.round(height * 0.23)})}${escapeAssTextSimple(subtitle)}`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Optionally apply intro title card and/or 9:16 vertical export (blur-bg or center crop).
+ */
+async function applyTitleCardAndAspect({
+  inputPath,
+  outputPath,
+  workDir,
+  titleCard = false,
+  aspect = '16:9',
+  verticalMode = 'blur',
+  mapName = '',
+  scoreText = '',
+  playerName = '',
+  mode = 'highlights',
+  inWidth = DEFAULT_WIDTH,
+  inHeight = DEFAULT_HEIGHT,
+  ffmpegPath,
+  encoder,
+  fps = DEFAULT_FPS,
+  quality = DEFAULT_QUALITY,
+  durationSec = 0,
+  signal,
+}) {
+  const safeAspect = normalizeAspect(aspect);
+  const needsVertical = safeAspect === '9:16';
+  const hasTitle = Boolean(titleCard);
+  if (!needsVertical && !hasTitle) {
+    return { applied: false, outputPath: inputPath, width: inWidth, height: inHeight, encoderUsed: 'copy' };
+  }
+
+  const outW = needsVertical ? (inHeight >= 900 ? 1080 : 720) : (inWidth & ~1);
+  const outH = needsVertical ? (inHeight >= 900 ? 1920 : 1280) : (inHeight & ~1);
+  const safeVMode = normalizeVerticalMode(verticalMode);
+
+  let assFileName = null;
+  if (hasTitle) {
+    const cfg = typeof titleCard === 'object' ? titleCard : {};
+    const defaultTitle = cfg.title || `${mapName ? mapName.replace(/^de_/i, '').toUpperCase() : 'CS2'} · ${mode === 'lowlights' ? 'LOWLIGHTS' : 'HIGHLIGHTS'}`;
+    const defaultSub = cfg.subtitle || [playerName || null, scoreText || null].filter(Boolean).join(' · ');
+    const cardDur = cfg.durationSec ?? 2.2;
+    assFileName = `title_${crypto.randomBytes(3).toString('hex')}.ass`;
+    fs.writeFileSync(
+      path.join(workDir, assFileName),
+      buildTitleCardAss({ width: outW, height: outH, title: defaultTitle, subtitle: defaultSub, durationSec: cardDur }),
+      'utf8',
+    );
+  }
+
+  const filterParts = [];
+  if (needsVertical) {
+    if (safeVMode === 'crop') {
+      filterParts.push(`[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1[vbase]`);
+    } else {
+      filterParts.push(
+        `[0:v]split=2[bg][fg]`,
+        `[bg]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},boxblur=20:5,eq=brightness=-0.12[vbg]`,
+        `[fg]scale=${outW}:-2:flags=lanczos[vfg]`,
+        `[vbg][vfg]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]`,
+      );
+    }
+  } else {
+    filterParts.push('[0:v]null[vbase]');
+  }
+  if (assFileName) {
+    filterParts.push(`[vbase]ass=${assFileName},format=yuv420p[vout]`);
+  } else {
+    filterParts.push('[vbase]format=yuv420p[vout]');
+  }
+
+  const filterGraph = filterParts.join(';');
+  const preferred = encoder || 'libx264';
+  const candidates = preferred !== 'libx264' ? [preferred, 'libx264'] : ['libx264'];
+  let lastErr = null;
+  try {
+    for (const cand of candidates) {
+      try {
+        await runFfmpeg(
+          ffmpegPath,
+          [
+            '-y',
+            '-i', inputPath,
+            '-filter_complex', filterGraph,
+            '-map', '[vout]',
+            '-map', '0:a?',
+            ...buildEncodeArgs(cand, fps, quality),
+            '-c:a', 'copy',
+            '-movflags', '+faststart',
+            outputPath,
+          ],
+          { totalDurationSec: durationSec, cwd: workDir, signal },
+        );
+        return { applied: true, outputPath, width: outW, height: outH, encoderUsed: cand };
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        lastErr = err;
+        safeUnlink(outputPath);
+      }
+    }
+    throw lastErr || new Error('Title card / aspect conversion failed');
+  } finally {
+    if (assFileName) safeUnlink(path.join(workDir, assFileName));
+  }
+}
+
 export async function renderHighlightReel({
   demoPath,
   workspaceRoot = process.cwd(),
   engine = 'auto',
+  mode = 'highlights',
   player,
   minKills = 1,
   types,
@@ -1784,6 +2402,13 @@ export async function renderHighlightReel({
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   fps = DEFAULT_FPS,
+  quality = DEFAULT_QUALITY,
+  slowMo = false,
+  radarPip = false,
+  transition = 'none',
+  titleCard = false,
+  aspect = '16:9',
+  verticalMode = 'blur',
   outputName,
   dryRun = false,
   preRollSec = 4,
@@ -1817,6 +2442,12 @@ export async function renderHighlightReel({
   if (rawEngine !== 'radar' && rawEngine !== 'hlae' && rawEngine !== 'auto') {
     throw new Error(`Unsupported render engine "${engine}". Use "hlae", "radar", or "auto".`);
   }
+  const safeMode = String(mode || 'highlights').trim().toLowerCase() === 'lowlights' ? 'lowlights' : 'highlights';
+  const safeQuality = normalizeQuality(quality);
+  const safeTransition = normalizeTransition(transition);
+  const safeAspect = normalizeAspect(aspect);
+  const safeVerticalMode = normalizeVerticalMode(verticalMode);
+  const safeRadarPip = normalizeRadarPipOptions(radarPip);
 
   const safeWidth = Math.min(3840, Math.max(320, Math.round(Number(width) || DEFAULT_WIDTH) & ~1));
   const safeHeight = Math.min(2160, Math.max(240, Math.round(Number(height) || DEFAULT_HEIGHT) & ~1));
@@ -1848,6 +2479,18 @@ export async function renderHighlightReel({
   const mapName = parsedDemo?.header?.mapName || 'unknown';
   const tickrate = Number(parsedDemo?.header?.tickrate) > 0 ? Number(parsedDemo.header.tickrate) : 64;
 
+  // Best-effort SQLite demo metadata index warmup (never blocks rendering).
+  try {
+    const stat = fs.statSync(resolvedDemoPath);
+    upsertDemoMeta(
+      { path: resolvedDemoPath, name: demoName, size: stat.size, mtimeMs: stat.mtimeMs, source: 'workspace' },
+      parsedDemo,
+      { workspaceRoot: root },
+    );
+  } catch {
+    // Non-fatal cache warmup failure.
+  }
+
   const resolvedBgm = resolveBgmSelection(bgm, root);
   const safeBgmVolume = (() => {
     if (bgmVolume === undefined || bgmVolume === null || bgmVolume === '') return DEFAULT_BGM_VOLUME;
@@ -1857,14 +2500,15 @@ export async function renderHighlightReel({
   const hasExplicitSplitGap = splitGapSec !== undefined && splitGapSec !== null && splitGapSec !== '';
   const effectiveSplitGapSec = hasExplicitSplitGap
     ? (Number.isFinite(Number(splitGapSec)) ? Math.max(0, Number(splitGapSec)) : 0)
-    : targetsHighMultiKill({ minKills, types }) ? 12 : 0;
+    : safeMode === 'highlights' && targetsHighMultiKill({ minKills, types }) ? 12 : 0;
 
   if (signal?.aborted) throw createAbortError();
-  emit('highlights', 12, 'Detecting highlight moments...');
+  emit('highlights', 12, safeMode === 'lowlights' ? 'Detecting lowlight fails...' : 'Detecting highlight moments...');
   const hasExplicitClipIds = Array.isArray(clipIds) && clipIds.length > 0;
   const highlightOpts = {
+    mode: safeMode,
     player,
-    minKills,
+    minKills: safeMode === 'lowlights' ? 0 : minKills,
     types,
     maxClips: hasExplicitClipIds ? Math.max(Number(maxClips) || 6, 50) : maxClips,
     preRollSec,
@@ -1941,20 +2585,45 @@ export async function renderHighlightReel({
         height: safeHeight,
         fps: safeFps,
         encoder,
+        quality: safeQuality,
+        // True slow-motion is applied via FFmpeg post-process (setpts/atempo),
+        // because HLAE mirv_streams record fps captures by demo game time.
+        slowMo: false,
         tickrate,
         dryRun: true,
         signal,
       });
     }
+    const slowMoPlan = normalizeSlowMoOptions(slowMo)
+      ? renderUnits.map((u) => ({
+          clipId: u.unitClip.id,
+          windows: computeSlowMoWindows(
+            u.unitClip,
+            slowMo,
+            u.unitClip.durationSec || (u.unitClip.endTick - u.unitClip.startTick) / tickrate,
+            tickrate,
+          ),
+        }))
+      : [];
     emit('plan', 100, `Dry-run plan ready (${highlights.clips.length} clips, ${renderUnits.length} segments, ${resolvedEngine})`);
     return {
       dryRun: true,
       engine: resolvedEngine,
+      mode: safeMode,
       demoPath: resolvedDemoPath,
       demoName,
       mapName,
       player: player || null,
       encoder,
+      quality: safeQuality,
+      slowMo: Boolean(slowMo),
+      slowMoMode: slowMo ? 'ffmpeg-postprocess' : 'none',
+      ...(slowMoPlan.length > 0 ? { slowMoPlan } : {}),
+      radarPip: safeRadarPip,
+      transition: safeTransition,
+      titleCard: Boolean(titleCard),
+      aspect: safeAspect,
+      verticalMode: safeVerticalMode,
       width: safeWidth,
       height: safeHeight,
       fps: safeFps,
@@ -2033,7 +2702,8 @@ export async function renderHighlightReel({
   let wroteFinalStoryboard = false;
   let newlyComposedWavPath = null;
   const mapMeta = getMapMeta(mapName);
-  const radarAsset = resolvedEngine === 'radar'
+  const needRadarAsset = resolvedEngine === 'radar' || Boolean(safeRadarPip);
+  const radarAsset = needRadarAsset
     ? resolveRadarImage(mapMeta.name, { workspaceRoot: root, cs2Dir: env.cs2?.dir || null })
     : { path: null, hasImage: false };
 
@@ -2057,6 +2727,8 @@ export async function renderHighlightReel({
       });
 
       let clipResult;
+      const slowMoEnabled = Boolean(normalizeSlowMoOptions(slowMo));
+      const baseClipPath = slowMoEnabled ? path.join(tempDir, `preslow_${clipFileName}`) : clipPath;
       if (resolvedEngine === 'radar') {
         const ticksData = extractClipTicks(resolvedDemoPath, {
           startTick: clip.startTick,
@@ -2073,12 +2745,13 @@ export async function renderHighlightReel({
           lowerRadarImagePath: radarAsset.lowerPath ?? null,
           ffmpegPath: env.ffmpeg.path,
           encoder,
-          outputPath: clipPath,
+          quality: safeQuality,
+          outputPath: baseClipPath,
           width: safeWidth,
           height: safeHeight,
           fps: safeFps,
           onProgress: (info) => {
-            const pct = basePct + ((info?.percent || 0) / 100) * clipSpan;
+            const pct = basePct + ((info?.percent || 0) / 100) * (slowMoEnabled ? clipSpan * 0.85 : clipSpan);
             emit('render', pct, `Rendering ${clipLabel} (${info?.percent || 0}%)`, {
               clipIndex: i,
               totalClips,
@@ -2088,18 +2761,23 @@ export async function renderHighlightReel({
           signal,
         });
       } else {
+        const rawClipPath = safeRadarPip ? path.join(tempDir, `raw_${clipFileName}`) : baseClipPath;
         clipResult = await renderHlaeClip({
           env,
           demoPath: resolvedDemoPath,
           clip,
-          outputPath: clipPath,
+          outputPath: rawClipPath,
           width: safeWidth,
           height: safeHeight,
           fps: safeFps,
           encoder,
+          quality: safeQuality,
+          // Keep demo_timescale at 1 during capture; true slow-motion runs via FFmpeg below.
+          slowMo: false,
           tickrate,
           onProgress: (info) => {
-            const pct = basePct + ((info?.percent || 0) / 100) * clipSpan;
+            const ratio = safeRadarPip && slowMoEnabled ? 0.72 : safeRadarPip ? 0.84 : slowMoEnabled ? 0.84 : 1;
+            const pct = basePct + ((info?.percent || 0) / 100) * (clipSpan * ratio);
             emit('render', pct, info?.message || `Recording ${clipLabel}...`, {
               clipIndex: i,
               totalClips,
@@ -2109,6 +2787,87 @@ export async function renderHighlightReel({
           signal,
           dryRun: false,
         });
+        if (safeRadarPip) {
+          emit('render', basePct + clipSpan * (slowMoEnabled ? 0.76 : 0.88), `Adding mini-radar PiP to ${clipLabel}...`, {
+            clipIndex: i,
+            totalClips,
+            clipId: clip.id,
+          });
+          const pipPath = path.join(tempDir, `pip_${clipFileName}`);
+          const pipTicks = extractClipTicks(resolvedDemoPath, {
+            startTick: clip.startTick,
+            endTick: clip.endTick,
+            tickStep: 2,
+          });
+          await renderMiniRadarClip({
+            demoPath: resolvedDemoPath,
+            parsedDemo,
+            clip,
+            ticksData: pipTicks,
+            mapMeta,
+            radarImagePath: radarAsset.hasImage ? radarAsset.path : null,
+            lowerRadarImagePath: radarAsset.lowerPath ?? null,
+            ffmpegPath: env.ffmpeg.path,
+            encoder,
+            quality: safeQuality,
+            outputPath: pipPath,
+            size: safeRadarPip.size,
+            fps: safeFps,
+            signal,
+          });
+          await applyRadarPipOverlay({
+            baseVideoPath: rawClipPath,
+            pipVideoPath: pipPath,
+            outputPath: baseClipPath,
+            position: safeRadarPip.position,
+            size: safeRadarPip.size,
+            margin: safeRadarPip.margin,
+            ffmpegPath: env.ffmpeg.path,
+            encoder,
+            fps: safeFps,
+            quality: safeQuality,
+            durationSec: clipResult.durationSec ?? clip.durationSec,
+            signal,
+          });
+          safeUnlink(rawClipPath);
+          safeUnlink(pipPath);
+        }
+      }
+
+      let appliedSlowMoWindows = [];
+      if (slowMoEnabled) {
+        const probeBeforeSlow = env.ffprobe?.available && env.ffprobe.path
+          ? await probeVideo(baseClipPath, env.ffprobe.path).catch(() => null)
+          : null;
+        const clipDurBeforeSlow = probeBeforeSlow?.durationSec || clipResult.durationSec || clip.durationSec;
+        const windows = computeSlowMoWindows(clip, slowMo, clipDurBeforeSlow, tickrate);
+        if (windows.length > 0) {
+          emit('render', basePct + clipSpan * 0.90, `Applying FFmpeg slow-motion (${windows.length} window${windows.length > 1 ? 's' : ''}) to ${clipLabel}...`, {
+            clipIndex: i,
+            totalClips,
+            clipId: clip.id,
+          });
+          const slowRes = await applySlowMoPostProcess({
+            inputPath: baseClipPath,
+            outputPath: clipPath,
+            windows,
+            ffmpegPath: env.ffmpeg.path,
+            ffprobePath: env.ffprobe?.path || undefined,
+            encoder,
+            fps: safeFps,
+            quality: safeQuality,
+            signal,
+          });
+          if (slowRes.applied) {
+            clipResult = { ...clipResult, durationSec: slowRes.durationSec };
+            appliedSlowMoWindows = slowRes.windows;
+            safeUnlink(baseClipPath);
+          } else {
+            await renameWithRetry(baseClipPath, clipPath);
+          }
+        } else {
+          await renameWithRetry(baseClipPath, clipPath);
+        }
       }
 
       clipPaths.push(clipPath);
@@ -2131,6 +2890,7 @@ export async function renderHighlightReel({
         score: clip.score,
         killCount: renderUnits[i].parentClip.killCount,
         durationSec: clipResult.durationSec ?? clip.durationSec,
+        ...(appliedSlowMoWindows.length > 0 ? { slowMoWindows: appliedSlowMoWindows } : {}),
         engine: clipResult.engine || resolvedEngine,
         encoderUsed: clipResult.encoderUsed || clipResult.encoder || encoder,
       });
@@ -2144,14 +2904,51 @@ export async function renderHighlightReel({
       ffmpegPath: env.ffmpeg.path,
       ffprobePath: env.ffprobe?.path || undefined,
       encoder,
+      quality: safeQuality,
+      transition: safeTransition,
       onProgress: (p) => {
-        emit('concat', 84 + ((p?.percent || 0) / 100) * 10, `Stitching MP4 (${p?.percent || 0}%)...`);
+        emit('concat', 84 + ((p?.percent || 0) / 100) * 6, `Stitching MP4 (${p?.percent || 0}%)...`);
       },
       signal,
     });
 
+    let postProcessedPath = tempConcatPath;
+    let finalWidth = safeWidth;
+    let finalHeight = safeHeight;
+    if (titleCard || safeAspect === '9:16') {
+      if (signal?.aborted) throw createAbortError();
+      emit('postprocess', 90, safeAspect === '9:16' ? 'Applying title card / 9:16 vertical layout...' : 'Applying intro title card...');
+      const tempPostPath = path.join(tempDir, 'post.mp4');
+      const scoreText = `${parsedDemo?.stats?.ctScore ?? 0}:${parsedDemo?.stats?.tScore ?? 0}`;
+      const pp = await applyTitleCardAndAspect({
+        inputPath: tempConcatPath,
+        outputPath: tempPostPath,
+        workDir: tempDir,
+        titleCard,
+        aspect: safeAspect,
+        verticalMode: safeVerticalMode,
+        mapName,
+        scoreText,
+        playerName: player || highlights.clips[0]?.playerName || '',
+        mode: safeMode,
+        inWidth: safeWidth,
+        inHeight: safeHeight,
+        ffmpegPath: env.ffmpeg.path,
+        encoder,
+        fps: safeFps,
+        quality: safeQuality,
+        durationSec: concatResult.durationSec,
+        signal,
+      });
+      if (pp.applied) {
+        postProcessedPath = pp.outputPath;
+        finalWidth = pp.width;
+        finalHeight = pp.height;
+      }
+    }
+
     let bgmInfo = { applied: false, mode: 'none', id: 'none', name: 'none', volume: 0, ducking: false };
-    let stagedMp4Path = tempConcatPath;
+    let stagedMp4Path = postProcessedPath;
     if (resolvedBgm.mode === 'compose') {
       if (signal?.aborted) throw createAbortError();
       emit('bgm', 92, 'Composing original kill-synced BGM...');
@@ -2173,7 +2970,7 @@ export async function renderHighlightReel({
       if (signal?.aborted) throw createAbortError();
       emit('bgm', 94, `Mixing BGM (${composed.score?.title || saved.id})...`);
       const mixed = await mixBgmIntoVideo({
-        videoPath: tempConcatPath,
+        videoPath: postProcessedPath,
         outputPath: tempFinalPath,
         bgm: saved.id,
         workspaceRoot: root,
@@ -2202,7 +2999,7 @@ export async function renderHighlightReel({
       if (signal?.aborted) throw createAbortError();
       emit('bgm', 94, `Mixing BGM (${resolvedBgm.name})...`);
       const mixed = await mixBgmIntoVideo({
-        videoPath: tempConcatPath,
+        videoPath: postProcessedPath,
         outputPath: tempFinalPath,
         bgm,
         workspaceRoot: root,
@@ -2267,6 +3064,17 @@ export async function renderHighlightReel({
       ...storyboard,
       renderedAt: new Date().toISOString(),
       engine: resolvedEngine,
+      mode: safeMode,
+      quality: safeQuality,
+      aspect: safeAspect,
+      transition: safeTransition,
+      slowMo: Boolean(slowMo),
+      slowMoMode: slowMo ? 'ffmpeg-postprocess' : 'none',
+      slowMoClips: renderedClips
+        .filter((c) => Array.isArray(c.slowMoWindows) && c.slowMoWindows.length > 0)
+        .map((c) => ({ clipId: c.id, windows: c.slowMoWindows })),
+      radarPip: Boolean(safeRadarPip),
+      titleCard: Boolean(titleCard),
       encoder: concatResult.encoderUsed !== 'copy' ? concatResult.encoderUsed : encoder,
       bgm: bgmInfo,
       output: {
@@ -2279,8 +3087,8 @@ export async function renderHighlightReel({
         concatMethod: concatResult.method,
         durationSec: probe?.durationSec ?? concatResult.durationSec,
         sizeBytes: probe?.sizeBytes ?? concatResult.sizeBytes,
-        width: probe?.video?.width ?? safeWidth,
-        height: probe?.video?.height ?? safeHeight,
+        width: probe?.video?.width ?? finalWidth,
+        height: probe?.video?.height ?? finalHeight,
         fps: probe?.video?.fps ?? safeFps,
         bgm: bgmInfo,
       },
@@ -2294,6 +3102,13 @@ export async function renderHighlightReel({
     return {
       dryRun: false,
       engine: resolvedEngine,
+      mode: safeMode,
+      quality: safeQuality,
+      aspect: safeAspect,
+      transition: safeTransition,
+      slowMo: Boolean(slowMo),
+      radarPip: Boolean(safeRadarPip),
+      titleCard: Boolean(titleCard),
       demoPath: resolvedDemoPath,
       demoName,
       mapName,
@@ -2345,6 +3160,7 @@ const TERMINAL_STATUSES = new Set(['done', 'error', 'cancelled', 'interrupted'])
 const SERIALIZABLE_PARAM_KEYS = Object.freeze([
   'demoPath',
   'engine',
+  'mode',
   'player',
   'minKills',
   'types',
@@ -2358,6 +3174,13 @@ const SERIALIZABLE_PARAM_KEYS = Object.freeze([
   'width',
   'height',
   'fps',
+  'quality',
+  'slowMo',
+  'radarPip',
+  'transition',
+  'titleCard',
+  'aspect',
+  'verticalMode',
   'outputName',
   'bgm',
   'bgmStyle',

@@ -288,9 +288,9 @@ function normalizeEnvPayload(payload) {
 }
 
 function normalizeResolution(value) {
-  const [wRaw, hRaw] = String(value || '1280x720').split('x');
-  const width = Number(wRaw) === 1920 ? 1920 : 1280;
-  const height = Number(hRaw) === 1080 ? 1080 : 720;
+  const [wRaw, hRaw] = String(value || '1920x1080').split('x');
+  const width = Number(wRaw) === 1280 ? 1280 : 1920;
+  const height = Number(hRaw) === 720 ? 720 : 1080;
   return { width, height };
 }
 
@@ -396,8 +396,8 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     types: [],
     maxClips: 6,
     engine: 'hlae',
-    resolution: '1280x720',
-    fps: 30,
+    resolution: '1920x1080',
+    fps: 60,
     bgm: 'none',
     bgmVolume: 0.25,
     bgmDucking: true,

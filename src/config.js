@@ -105,8 +105,8 @@ export function loadConfig(overrides = {}) {
     outputDir: String(env.OUTPUT_DIR || 'outputs').trim() || 'outputs',
     enabledToolPacks: parseEnabledToolPacks(env.ENABLED_TOOL_PACKS),
     maxToolRounds: parseNumber(env.MAX_TOOL_ROUNDS, 60),
-    maxContextMessages: parseNumber(env.MAX_CONTEXT_MESSAGES, 60),
-    keepRecentMessages: parseNumber(env.KEEP_RECENT_MESSAGES, 24),
+    maxContextMessages: parseNumber(env.MAX_CONTEXT_MESSAGES, 240),
+    keepRecentMessages: parseNumber(env.KEEP_RECENT_MESSAGES, 60),
     contextWindowTokens: parseNumber(env.CONTEXT_WINDOW_TOKENS, 128000),
     compactTokenThreshold: parseNumber(env.COMPACT_TOKEN_THRESHOLD, 0),
     permissionMode: ['read-only', 'ask', 'auto'].includes(String(env.PERMISSION_MODE || '').trim().toLowerCase())

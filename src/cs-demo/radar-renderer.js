@@ -1171,54 +1171,36 @@ function pickActiveLevel(players, mapMeta, hasLowerImage, spotlightSteamId) {
 // Static Broadcast Canvas Builder
 // ---------------------------------------------------------------------------
 
-function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, projector, level = 'upper') {
-  const { width: W, height: H, radar, sidebar, spotlight, roster, killfeed, scrubber } = layout;
-  const buf = Buffer.alloc(W * H * 4);
-
-  // 1. Subtle vertical obsidian gradient + subtle right radial vignette.
-  for (let y = 0; y < H; y += 1) {
-    const ty = y / Math.max(1, H - 1);
-    const br = lerp(PALETTE.bgTop[0], PALETTE.bgBottom[0], ty);
-    const bg = lerp(PALETTE.bgTop[1], PALETTE.bgBottom[1], ty);
-    const bb = lerp(PALETTE.bgTop[2], PALETTE.bgBottom[2], ty);
-    let idx = y * W * 4;
-    for (let x = 0; x < W; x += 1) {
-      const dx = (x - W * 0.35) / W;
-      const dy = (y - H * 0.48) / H;
-      const glow = Math.max(0, 1 - (dx * dx * 2.2 + dy * dy * 2.6)) * 5;
-      buf[idx] = clamp((br + glow * 0.6) | 0, 0, 255);
-      buf[idx + 1] = clamp((bg + glow * 0.8) | 0, 0, 255);
-      buf[idx + 2] = clamp((bb + glow * 1.3) | 0, 0, 255);
-      buf[idx + 3] = 255;
-      idx += 4;
-    }
-  }
-
-  // 2. Top header bar & hairline divider.
-  fillRect(buf, W, H, 0, 0, W, layout.headerH, [14, 18, 26], 0.96);
-  fillRect(buf, W, H, 0, layout.headerH - 1, W, 1, PALETTE.panelBorder, 0.9);
-  // Subtle spotlight accent stripe left side of header.
-  fillRect(buf, W, H, layout.pad, Math.round(11 * layout.sy), Math.max(3, Math.round(4 * layout.u)), layout.headerH - Math.round(22 * layout.sy), PALETTE.gold, 0.95);
-  // Center scoreboard pill backdrop.
-  const sbW = Math.round(316 * layout.sx);
-  const sbH = Math.round(36 * layout.sy);
-  const sbX = Math.round((W - sbW) / 2);
-  const sbY = Math.round((layout.headerH - sbH) / 2);
-  drawRoundedRect(buf, W, H, sbX, sbY, sbW, sbH, Math.round(8 * layout.u), [22, 28, 40], 0.95, PALETTE.panelBorder, 0.9, 1);
-
-  // 3. Tactical Radar Viewport frame + dark slate blueprint grid.
+/**
+ * Draw the square tactical radar viewport (grid, concentric rings, toned radar PNG or
+ * schematic fallback, bombsite A/B markers, inner vignette, and corner L-brackets).
+ */
+function drawRadarViewportBackground(
+  buf,
+  W,
+  H,
+  radar,
+  u,
+  radarRgba,
+  mapMeta,
+  samplePoints,
+  projector,
+  level = 'upper',
+  { drawCornerPills = true, fillBase = false } = {},
+) {
   const rx = radar.x;
   const ry = radar.y;
   const rs = radar.size;
-  const radarRad = Math.round(12 * layout.u);
-  drawRoundedRect(buf, W, H, rx - 1, ry - 1, rs + 2, rs + 2, radarRad + 1, PALETTE.radarBg, 1, PALETTE.panelBorder, 1, 1.2);
+  if (fillBase) {
+    fillRect(buf, W, H, rx, ry, rs, rs, PALETTE.radarBg, 1);
+    drawRoundedRect(buf, W, H, rx, ry, rs, rs, Math.round(6 * u), null, 0, PALETTE.panelBorder, 0.95, 1.5);
+  }
   const clip = { x0: rx + 1, y0: ry + 1, x1: rx + rs - 1, y1: ry + rs - 1 };
 
   // Concentric blueprint rings & subtle coordinate grid inside radar viewport.
   const rcx = rx + rs / 2;
   const rcy = ry + rs / 2;
   const minorStep = rs / 16;
-  const majorStep = rs / 4;
   for (let i = 1; i < 16; i += 1) {
     const posX = Math.round(rx + i * minorStep);
     const posY = Math.round(ry + i * minorStep);
@@ -1233,7 +1215,7 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
   drawDashedRingClipped(buf, W, H, clip, rcx, rcy, rs * 0.46, 1, PALETTE.radarRing, 0.24, 48);
 
   // Cardinal tick marks around bezel.
-  const tickLen = Math.round(6 * layout.u);
+  const tickLen = Math.round(6 * u);
   for (let i = 1; i < 8; i += 1) {
     const p = i / 8;
     const px = Math.round(rx + p * rs);
@@ -1245,11 +1227,11 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
     fillRect(buf, W, H, rx + rs - tickLen - 1, py, tickLen, 1, tColor, 0.6);
   }
 
-  // 4. Real radar PNG (alpha-blended over tactical grid with subtle dark silhouette drop + toning)
-  //    OR schematic density silhouette heatmap if no PNG exists!
+  // Real radar PNG (alpha-blended over tactical grid with subtle dark silhouette drop + toning)
+  // OR schematic density silhouette heatmap if no PNG exists.
   if (radarRgba && radarRgba.length >= rs * rs * 4) {
     // Pass A: subtle soft shadow offset beneath opaque map islands for crisp depth.
-    const shOff = Math.max(2, Math.round(3 * layout.u));
+    const shOff = Math.max(1, Math.round(3 * u));
     for (let y = 0; y < rs; y += 1) {
       const dstY = ry + y + shOff;
       if (dstY <= ry || dstY >= ry + rs - 1) continue;
@@ -1284,10 +1266,10 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
       }
     }
   } else {
-    // Schematic fallback: render traversed player corridors as a subtle slate-teal blueprint glow!
+    // Schematic fallback: render traversed player corridors as a subtle slate-teal blueprint glow.
     if (Array.isArray(samplePoints) && samplePoints.length > 0) {
       const stride = Math.max(1, Math.floor(samplePoints.length / 260));
-      const rGlow = Math.max(12, Math.round(22 * layout.u));
+      const rGlow = Math.max(8, Math.round(22 * u));
       for (let i = 0; i < samplePoints.length; i += stride) {
         const p = samplePoints[i];
         const sp = projector.project(p.x, p.y, p.z || 0);
@@ -1303,16 +1285,16 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
       if (!site || !Number.isFinite(site.x) || !Number.isFinite(site.y)) continue;
       if (site.level && site.level !== level) continue;
       const pt = projector.project(site.x, site.y, site.z || 0);
-      const zoneR = clamp(projector.worldUnitsToPx(150), 14 * layout.u, 32 * layout.u);
+      const zoneR = clamp(projector.worldUnitsToPx(150), 10 * u, 32 * u);
       drawSoftGlowClipped(buf, W, H, clip, pt.x, pt.y, zoneR * 1.4, PALETTE.orange, 0.10, 2.0);
       if (!radarRgba) {
-        drawDashedRingClipped(buf, W, H, clip, pt.x, pt.y, zoneR, 1.5, PALETTE.orange, 0.65, 14);
+        drawDashedRingClipped(buf, W, H, clip, pt.x, pt.y, zoneR, Math.max(1, 1.5 * u), PALETTE.orange, 0.65, 14);
       }
     }
   }
 
   // Subtle inner edge vignette inside radar box.
-  const vigDepth = Math.round(28 * layout.u);
+  const vigDepth = Math.max(10, Math.round(28 * u));
   for (let y = ry + 1; y < ry + rs - 1; y += 1) {
     const dyEdge = Math.min(y - ry, ry + rs - 1 - y);
     for (let x = rx + 1; x < rx + rs - 1; x += 1) {
@@ -1326,7 +1308,7 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
   }
 
   // Corner L-brackets on radar frame for razor-sharp tactical look.
-  const brLen = Math.round(16 * layout.u);
+  const brLen = Math.max(8, Math.round(16 * u));
   const brCol = PALETTE.gold;
   for (const [cx, cy, dx, dy] of [
     [rx, ry, 1, 1],
@@ -1338,7 +1320,54 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
     fillRect(buf, W, H, cx - (dx > 0 ? 0 : 2), dy > 0 ? cy : cy - brLen, 2, brLen, brCol, 0.72);
   }
 
-  // 5. Right Sidebar Cards (Spotlight, Live Teams Roster, Live Killfeed).
+  // Subtle radar corner HUD badge pills (bottom-left level tag, top-left alive pill).
+  if (drawCornerPills) {
+    drawRoundedRect(buf, W, H, rx + Math.round(10 * u), ry + Math.round(10 * u), Math.round(132 * u), Math.round(24 * u), Math.round(6 * u), [10, 14, 21], 0.78, PALETTE.panelBorder, 0.7, 1);
+    drawRoundedRect(buf, W, H, rx + Math.round(10 * u), ry + rs - Math.round(32 * u), Math.round(126 * u), Math.round(22 * u), Math.round(6 * u), [10, 14, 21], 0.78, PALETTE.panelBorder, 0.7, 1);
+  }
+}
+
+function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, projector, level = 'upper') {
+  const { width: W, height: H, radar, spotlight, roster, killfeed, scrubber } = layout;
+  const buf = Buffer.alloc(W * H * 4);
+
+  // 1. Subtle vertical obsidian gradient + subtle right radial vignette.
+  for (let y = 0; y < H; y += 1) {
+    const ty = y / Math.max(1, H - 1);
+    const br = lerp(PALETTE.bgTop[0], PALETTE.bgBottom[0], ty);
+    const bg = lerp(PALETTE.bgTop[1], PALETTE.bgBottom[1], ty);
+    const bb = lerp(PALETTE.bgTop[2], PALETTE.bgBottom[2], ty);
+    let idx = y * W * 4;
+    for (let x = 0; x < W; x += 1) {
+      const dx = (x - W * 0.35) / W;
+      const dy = (y - H * 0.48) / H;
+      const glow = Math.max(0, 1 - (dx * dx * 2.2 + dy * dy * 2.6)) * 5;
+      buf[idx] = clamp((br + glow * 0.6) | 0, 0, 255);
+      buf[idx + 1] = clamp((bg + glow * 0.8) | 0, 0, 255);
+      buf[idx + 2] = clamp((bb + glow * 1.3) | 0, 0, 255);
+      buf[idx + 3] = 255;
+      idx += 4;
+    }
+  }
+
+  // 2. Top header bar & hairline divider.
+  fillRect(buf, W, H, 0, 0, W, layout.headerH, [14, 18, 26], 0.96);
+  fillRect(buf, W, H, 0, layout.headerH - 1, W, 1, PALETTE.panelBorder, 0.9);
+  // Subtle spotlight accent stripe left side of header.
+  fillRect(buf, W, H, layout.pad, Math.round(11 * layout.sy), Math.max(3, Math.round(4 * layout.u)), layout.headerH - Math.round(22 * layout.sy), PALETTE.gold, 0.95);
+  // Center scoreboard pill backdrop.
+  const sbW = Math.round(316 * layout.sx);
+  const sbH = Math.round(36 * layout.sy);
+  const sbX = Math.round((W - sbW) / 2);
+  const sbY = Math.round((layout.headerH - sbH) / 2);
+  drawRoundedRect(buf, W, H, sbX, sbY, sbW, sbH, Math.round(8 * layout.u), [22, 28, 40], 0.95, PALETTE.panelBorder, 0.9, 1);
+
+  // 3. Tactical Radar Viewport frame + contents.
+  const radarRad = Math.round(12 * layout.u);
+  drawRoundedRect(buf, W, H, radar.x - 1, radar.y - 1, radar.size + 2, radar.size + 2, radarRad + 1, PALETTE.radarBg, 1, PALETTE.panelBorder, 1, 1.2);
+  drawRadarViewportBackground(buf, W, H, radar, layout.u, radarRgba, mapMeta, samplePoints, projector, level, { drawCornerPills: true });
+
+  // 4. Right Sidebar Cards (Spotlight, Live Teams Roster, Live Killfeed).
   const cardRad = Math.round(10 * layout.u);
   drawRoundedRect(buf, W, H, spotlight.x, spotlight.y, spotlight.w, spotlight.h, cardRad, PALETTE.panelBg, 0.96, PALETTE.panelBorder, 0.9, 1);
   drawRoundedRect(buf, W, H, roster.x, roster.y, roster.w, roster.h, cardRad, PALETTE.panelBg, 0.96, PALETTE.panelBorder, 0.9, 1);
@@ -1358,10 +1387,6 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
   // Scrubber track background.
   drawRoundedRect(buf, W, H, scrubber.x, scrubber.y, scrubber.w, scrubber.h, scrubber.h / 2, PALETTE.scrubberBg, 1, PALETTE.panelBorderSoft, 0.8, 1);
 
-  // Subtle radar corner HUD badge pills (bottom-left level tag, top-left alive pill).
-  drawRoundedRect(buf, W, H, rx + Math.round(10 * layout.u), ry + Math.round(10 * layout.u), Math.round(132 * layout.u), Math.round(24 * layout.u), Math.round(6 * layout.u), [10, 14, 21], 0.78, PALETTE.panelBorder, 0.7, 1);
-  drawRoundedRect(buf, W, H, rx + Math.round(10 * layout.u), ry + rs - Math.round(32 * layout.u), Math.round(126 * layout.u), Math.round(22 * layout.u), Math.round(6 * layout.u), [10, 14, 21], 0.78, PALETTE.panelBorder, 0.7, 1);
-
   return buf;
 }
 
@@ -1369,10 +1394,12 @@ function buildStaticBackground(layout, radarRgba, mapMeta, samplePoints, project
 // Per-Frame Dynamic Pixel Rendering
 // ---------------------------------------------------------------------------
 
-function drawDynamicFrame(buf, staticBg, layout, state) {
-  buf.set(staticBg);
-  const { width: W, height: H, radar, spotlight, roster, killfeed, scrubber, intro, u } = layout;
-  const clip = { x0: radar.x + 1, y0: radar.y + 1, x1: radar.x + radar.size - 1, y1: radar.y + radar.size - 1 };
+/**
+ * Draw all dynamic tactical radar entities (utility, C4, trails, dead Xs, FOV cones,
+ * bullet tracers, shockwaves, and alive player dots) clipped to `clip`.
+ * Shared between full broadcast `drawDynamicFrame` and compact `renderMiniRadarClip`.
+ */
+function drawRadarViewportDynamic(buf, W, H, clip, u, state) {
   const {
     projector,
     players,
@@ -1387,10 +1414,7 @@ function drawDynamicFrame(buf, staticBg, layout, state) {
     clip: clipMeta,
     curTick,
     curSec,
-    totalDurationSec,
     tickrate,
-    allBombEvents,
-    spotlightTeam,
     mapMeta,
     activeLevel = 'upper',
     isMultiLevel = false,
@@ -1401,9 +1425,6 @@ function drawDynamicFrame(buf, staticBg, layout, state) {
     const pLevel = z < lowerAlt ? 'lower' : 'upper';
     return pLevel === activeLevel ? 1 : 0.28;
   };
-
-  // Spotlight card left accent stripe matching spotlight player team.
-  fillRect(buf, W, H, spotlight.x, spotlight.y + Math.round(10 * u), Math.max(3, Math.round(4 * u)), spotlight.h - Math.round(20 * u), teamColor(spotlightTeam), 0.96);
 
   // 1. Utility zones (drawn under players for clarity): Smokes & Infernos.
   const smokeR = clamp(projector.worldUnitsToPx(144), 14 * u, 42 * u);
@@ -1421,7 +1442,7 @@ function drawDynamicFrame(buf, staticBg, layout, state) {
     drawCircleClipped(buf, W, H, clip, p.x - puffOff, p.y - puffOff * 0.6, smokeR * 0.68 * fadeIn, [198, 210, 224], 0.28 * a);
     drawCircleClipped(buf, W, H, clip, p.x + puffOff, p.y + puffOff * 0.5, smokeR * 0.64 * fadeIn, [158, 174, 192], 0.26 * a);
     drawCircleClipped(buf, W, H, clip, p.x - puffOff * 0.4, p.y + puffOff * 0.85, smokeR * 0.56 * fadeIn, [188, 200, 215], 0.22 * a);
-    drawDashedRingClipped(buf, W, H, clip, p.x, p.y, smokeR * fadeIn, 1.3, [220, 232, 244], 0.45 * a, 16);
+    drawDashedRingClipped(buf, W, H, clip, p.x, p.y, smokeR * fadeIn, Math.max(0.9, 1.3 * u), [220, 232, 244], 0.45 * a, 16);
   }
 
   const molyR = clamp(projector.worldUnitsToPx(135), 14 * u, 38 * u);
@@ -1434,7 +1455,7 @@ function drawDynamicFrame(buf, staticBg, layout, state) {
     const p = projector.project(inf.x, inf.y, inf.z || 0);
     drawSoftGlowClipped(buf, W, H, clip, p.x, p.y, molyR * 1.15 * flicker, PALETTE.orange, 0.48 * a, 1.4);
     drawCircleClipped(buf, W, H, clip, p.x, p.y, molyR * 0.58 * flicker, [255, 92, 42], 0.35 * a);
-    drawDashedRingClipped(buf, W, H, clip, p.x, p.y, molyR * 0.92, 1.4, [255, 196, 86], 0.55 * a, 18);
+    drawDashedRingClipped(buf, W, H, clip, p.x, p.y, molyR * 0.92, Math.max(0.9, 1.4 * u), [255, 196, 86], 0.55 * a, 18);
   }
 
   // HE grenade blasts & Flashbang detonation bursts.
@@ -1619,6 +1640,37 @@ function drawDynamicFrame(buf, staticBg, layout, state) {
       drawRingClipped(buf, W, H, clip, sp.x, sp.y, dotR + 0.4 * u, 1.3 * u, PALETTE.white, 0.92 * lAlpha);
     }
   }
+}
+
+function drawMiniFrame(buf, staticBg, layout, state) {
+  buf.set(staticBg);
+  const { width: W, height: H, radar, u } = layout;
+  const clip = { x0: radar.x + 1, y0: radar.y + 1, x1: radar.x + radar.size - 1, y1: radar.y + radar.size - 1 };
+  drawRadarViewportDynamic(buf, W, H, clip, u, state);
+}
+
+function drawDynamicFrame(buf, staticBg, layout, state) {
+  buf.set(staticBg);
+  const { width: W, height: H, radar, spotlight, roster, killfeed, scrubber, intro, u } = layout;
+  const clip = { x0: radar.x + 1, y0: radar.y + 1, x1: radar.x + radar.size - 1, y1: radar.y + radar.size - 1 };
+  const {
+    players,
+    clipKills,
+    spotlightKillSet,
+    clip: clipMeta,
+    curTick,
+    curSec,
+    totalDurationSec,
+    tickrate,
+    allBombEvents,
+    spotlightTeam,
+  } = state;
+
+  // Spotlight card left accent stripe matching spotlight player team.
+  fillRect(buf, W, H, spotlight.x, spotlight.y + Math.round(10 * u), Math.max(3, Math.round(4 * u)), spotlight.h - Math.round(20 * u), teamColor(spotlightTeam), 0.96);
+
+  // 1-7. Radar viewport dynamic entities.
+  drawRadarViewportDynamic(buf, W, H, clip, u, state);
 
   // 8. Live Sidebar Roster HP Bars & Row Cards (aligned pixel-perfectly with ASS text!).
   const ctPlayers = players.filter((p) => p.team === 'CT').sort((a, b) => a.name.localeCompare(b.name));
@@ -2306,7 +2358,49 @@ function buildSyntheticWav({ durationSec, clipKills, spotlightKillSet, clip, bom
 // FFmpeg Process Runner & AbortSignal Tree Cleanup
 // ---------------------------------------------------------------------------
 
-function buildFfmpegArgs({ width, height, fps, encoder, useAss, outputPath }) {
+/**
+ * Normalize radar render quality preset (`'standard' | 'high' | 'ultra'`), defaulting to `'high'`.
+ * @param {string | undefined} quality
+ * @returns {'standard' | 'high' | 'ultra'}
+ */
+function normalizeRadarQuality(quality) {
+  const key = String(quality ?? 'high').trim().toLowerCase();
+  if (key === 'standard' || key === 'ultra') return key;
+  return 'high';
+}
+
+/**
+ * Build FFmpeg CLI arguments for piping raw RGBA radar frames (with optional ASS overlay & WAV audio).
+ *
+ * Quality presets:
+ * - `standard`: QP/CRF 20 (`libx264 -preset veryfast`, `h264_nvenc -rc constqp -qp 20 -preset p5 -tune hq`)
+ * - `high` (default): QP/CRF 16 (`libx264 -preset medium`, `h264_nvenc -rc vbr -cq 16 -b:v 0 -preset p5 -tune hq -spatial-aq 1`)
+ * - `ultra`: QP/CRF 14 (`libx264 -preset slow`, `h264_nvenc -rc vbr -cq 14 -b:v 0 -preset p5 -tune hq -multipass fullres -spatial-aq 1`)
+ *
+ * @param {{
+ *   width: number,
+ *   height: number,
+ *   fps: number,
+ *   encoder: string,
+ *   useAss?: boolean,
+ *   outputPath: string,
+ *   quality?: 'standard' | 'high' | 'ultra',
+ *   includeAudio?: boolean,
+ * }} opts
+ * @returns {string[]}
+ */
+export function buildFfmpegArgs({
+  width,
+  height,
+  fps,
+  encoder,
+  useAss = false,
+  outputPath,
+  quality = 'high',
+  includeAudio = true,
+}) {
+  const preset = normalizeRadarQuality(quality);
+  const gop = String(Math.max(1, Math.round(fps * 2)));
   const args = [
     '-y',
     '-hide_banner',
@@ -2316,43 +2410,101 @@ function buildFfmpegArgs({ width, height, fps, encoder, useAss, outputPath }) {
     '-s', `${width}x${height}`,
     '-r', String(fps),
     '-i', 'pipe:0',
-    '-i', 'audio.wav',
   ];
+  if (includeAudio) {
+    args.push('-i', 'audio.wav');
+  }
   if (useAss) {
     args.push('-vf', 'ass=overlay.ass');
   }
   if (encoder === 'h264_nvenc') {
-    args.push(
-      '-c:v', 'h264_nvenc',
-      '-preset', 'p5',
-      '-tune', 'hq',
-      '-rc', 'constqp',
-      '-qp', '20',
-      '-profile:v', 'high',
-      '-pix_fmt', 'yuv420p',
-      '-g', String(fps * 2)
-    );
+    if (preset === 'ultra') {
+      args.push(
+        '-c:v', 'h264_nvenc',
+        '-rc', 'vbr',
+        '-cq', '14',
+        '-b:v', '0',
+        '-preset', 'p5',
+        '-tune', 'hq',
+        '-multipass', 'fullres',
+        '-spatial-aq', '1',
+      );
+    } else if (preset === 'high') {
+      args.push(
+        '-c:v', 'h264_nvenc',
+        '-rc', 'vbr',
+        '-cq', '16',
+        '-b:v', '0',
+        '-preset', 'p5',
+        '-tune', 'hq',
+        '-spatial-aq', '1',
+      );
+    } else {
+      args.push(
+        '-c:v', 'h264_nvenc',
+        '-preset', 'p5',
+        '-tune', 'hq',
+        '-rc', 'constqp',
+        '-qp', '20',
+      );
+    }
+    args.push('-profile:v', 'high', '-pix_fmt', 'yuv420p', '-g', gop);
   } else {
+    const x264Preset = preset === 'ultra' ? 'slow' : preset === 'high' ? 'medium' : 'veryfast';
+    const x264Crf = preset === 'ultra' ? '14' : preset === 'high' ? '16' : '20';
     args.push(
       '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '20',
+      '-preset', x264Preset,
+      '-crf', x264Crf,
       '-profile:v', 'high',
       '-pix_fmt', 'yuv420p',
-      '-g', String(fps * 2)
+      '-g', gop,
     );
   }
-  args.push(
-    '-c:a', 'aac',
-    '-aac_coder', 'twoloop',
-    '-b:a', '128k',
-    '-ar', String(AUDIO_SAMPLE_RATE),
-    '-ac', '2',
-    '-shortest',
-    '-movflags', '+faststart',
-    outputPath
-  );
+  if (includeAudio) {
+    args.push(
+      '-c:a', 'aac',
+      '-aac_coder', 'twoloop',
+      '-b:a', '128k',
+      '-ar', String(AUDIO_SAMPLE_RATE),
+      '-ac', '2',
+      '-shortest',
+    );
+  } else {
+    args.push('-an');
+  }
+  args.push('-movflags', '+faststart', outputPath);
   return args;
+}
+
+/**
+ * Resolve & Lanczos-decode upper (and optional lower deck) map radar PNG buffers.
+ */
+async function resolveAndDecodeRadars({ meta, radarImagePath, lowerRadarImagePath, size, ffmpegPath }) {
+  let resolvedPng = null;
+  let resolvedLowerPng = null;
+  if (typeof radarImagePath === 'string' && radarImagePath.length > 0) {
+    resolvedPng = radarImagePath;
+    if (typeof lowerRadarImagePath === 'string' && lowerRadarImagePath.length > 0) {
+      resolvedLowerPng = lowerRadarImagePath;
+    } else if (lowerRadarImagePath === undefined && typeof meta?.lowerAltitude === 'number') {
+      const siblingLower = radarImagePath.replace(/\.png$/i, '_lower.png');
+      if (siblingLower !== radarImagePath && fs.existsSync(siblingLower)) resolvedLowerPng = siblingLower;
+    }
+  } else if (radarImagePath === undefined) {
+    const found = resolveRadarImage(meta.name);
+    if (found?.hasImage && found.path) {
+      resolvedPng = found.path;
+      if (found.lowerPath) resolvedLowerPng = found.lowerPath;
+    }
+  }
+
+  const radarRgba = resolvedPng ? await decodeRadarPngRgba(resolvedPng, size, ffmpegPath) : null;
+  const radarRgbaLower =
+    radarRgba && resolvedLowerPng && typeof meta?.lowerAltitude === 'number'
+      ? await decodeRadarPngRgba(resolvedLowerPng, size, ffmpegPath)
+      : null;
+  return { radarRgba, radarRgbaLower, usedRadarImage: Boolean(radarRgba) };
 }
 
 function killProcessTree(proc) {
@@ -2378,7 +2530,10 @@ async function runSingleEncodePass({
   ffmpegPath,
   tempDir,
   encoder,
+  quality = 'high',
   useAss,
+  includeAudio = true,
+  renderFrame = drawDynamicFrame,
   outputPath,
   width,
   height,
@@ -2394,7 +2549,7 @@ async function runSingleEncodePass({
 }) {
   if (signal?.aborted) throw createAbortError();
 
-  const args = buildFfmpegArgs({ width, height, fps, encoder, useAss, outputPath });
+  const args = buildFfmpegArgs({ width, height, fps, encoder, useAss, outputPath, quality, includeAudio });
   const proc = spawn(ffmpegPath, args, {
     cwd: tempDir,
     stdio: ['pipe', 'ignore', 'pipe'],
@@ -2474,7 +2629,7 @@ async function runSingleEncodePass({
         ? pickActiveLevel(snap, renderStateBase.mapMeta, true, renderStateBase.clip.playerSteamId)
         : 'upper';
       const activeBg = activeLevel === 'lower' && staticBgLower ? staticBgLower : staticBg;
-      drawDynamicFrame(frameBuf, activeBg, layout, {
+      renderFrame(frameBuf, activeBg, layout, {
         ...renderStateBase,
         players: snap,
         trails,
@@ -2550,13 +2705,14 @@ async function runSingleEncodePass({
  * @param {string | null} [options.radarImagePath] - Pass `null` to force schematic fallback; leave `undefined` to auto-resolve local radar PNG.
  * @param {string} options.ffmpegPath
  * @param {string} [options.encoder='libx264']
+ * @param {'standard' | 'high' | 'ultra'} [options.quality='high']
  * @param {string} options.outputPath
  * @param {number} [options.width=1280]
  * @param {number} [options.height=720]
  * @param {number} [options.fps=30]
  * @param {(info: { clipId: string, frame: number, totalFrames: number, percent: number }) => void} [options.onProgress]
  * @param {AbortSignal} [options.signal]
- * @returns {Promise<{ outputPath: string, durationSec: number, width: number, height: number, fps: number, encoderUsed: string, usedAss: boolean, usedRadarImage: boolean, engine: 'radar' }>}
+ * @returns {Promise<{ outputPath: string, durationSec: number, width: number, height: number, fps: number, encoderUsed: string, quality: string, usedAss: boolean, usedRadarImage: boolean, engine: 'radar' }>}
  */
 export async function renderRadarClip({
   demoPath = '',
@@ -2568,6 +2724,7 @@ export async function renderRadarClip({
   lowerRadarImagePath = undefined,
   ffmpegPath,
   encoder = 'libx264',
+  quality = 'high',
   outputPath,
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
@@ -2589,6 +2746,7 @@ export async function renderRadarClip({
   const W = Math.max(320, Math.round(Number(width) || DEFAULT_WIDTH) & ~1);
   const H = Math.max(240, Math.round(Number(height) || DEFAULT_HEIGHT) & ~1);
   const safeFps = Math.max(10, Math.min(120, Math.round(Number(fps) || DEFAULT_FPS)));
+  const normalizedQuality = normalizeRadarQuality(quality);
   const tickrate = Number(parsedDemo?.header?.tickrate) || DEFAULT_TICKRATE;
   const startTick = Number(clip.startTick) || 0;
   const endTick = Math.max(startTick + 1, Number(clip.endTick) || startTick + Math.round((clip.durationSec || 5) * tickrate));
@@ -2599,31 +2757,13 @@ export async function renderRadarClip({
   const layout = computeLayout(W, H);
   const index = buildTickIndex(ticksData, clip, parsedDemo);
 
-  // Resolve radar PNG (+ optional `_lower.png` for multi-level maps de_nuke/de_vertigo/de_train).
-  let resolvedPng = null;
-  let resolvedLowerPng = null;
-  if (typeof radarImagePath === 'string' && radarImagePath.length > 0) {
-    resolvedPng = radarImagePath;
-    if (typeof lowerRadarImagePath === 'string' && lowerRadarImagePath.length > 0) {
-      resolvedLowerPng = lowerRadarImagePath;
-    } else if (lowerRadarImagePath === undefined && typeof meta?.lowerAltitude === 'number') {
-      const siblingLower = radarImagePath.replace(/\.png$/i, '_lower.png');
-      if (siblingLower !== radarImagePath && fs.existsSync(siblingLower)) resolvedLowerPng = siblingLower;
-    }
-  } else if (radarImagePath === undefined) {
-    const found = resolveRadarImage(meta.name);
-    if (found?.hasImage && found.path) {
-      resolvedPng = found.path;
-      if (found.lowerPath) resolvedLowerPng = found.lowerPath;
-    }
-  }
-
-  const radarRgba = resolvedPng ? await decodeRadarPngRgba(resolvedPng, layout.radar.size, ffmpegPath) : null;
-  const radarRgbaLower =
-    radarRgba && resolvedLowerPng && typeof meta?.lowerAltitude === 'number'
-      ? await decodeRadarPngRgba(resolvedLowerPng, layout.radar.size, ffmpegPath)
-      : null;
-  const usedRadarImage = Boolean(radarRgba);
+  const { radarRgba, radarRgbaLower, usedRadarImage } = await resolveAndDecodeRadars({
+    meta,
+    radarImagePath,
+    lowerRadarImagePath,
+    size: layout.radar.size,
+    ffmpegPath,
+  });
   const projector = createRadarProjector(layout.radar, meta, usedRadarImage, index.samplePoints);
   const staticBg = buildStaticBackground(layout, radarRgba, meta, index.samplePoints, projector, 'upper');
   const staticBgLower = radarRgbaLower
@@ -2707,7 +2847,10 @@ export async function renderRadarClip({
           ffmpegPath,
           tempDir,
           encoder: c.enc,
+          quality: normalizedQuality,
           useAss: c.ass,
+          includeAudio: true,
+          renderFrame: drawDynamicFrame,
           outputPath: resolvedOutput,
           width: W,
           height: H,
@@ -2744,10 +2887,218 @@ export async function renderRadarClip({
       height: H,
       fps: safeFps,
       encoderUsed: chosen.enc,
+      quality: normalizedQuality,
       usedAss: chosen.ass,
       usedRadarImage,
       engine: 'radar',
     };
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failure on Windows if file handle is draining.
+    }
+  }
+}
+
+/**
+ * Render a compact, square, video-only mini-radar MP4 suitable for FFmpeg PiP `overlay`
+ * compositing on top of an HLAE 3D highlight clip.
+ *
+ * Reuses the exact map projection, Lanczos radar PNG decoding, utility zones, bomb state,
+ * FOV cones, bullet tracers, trails, and player dots from `renderRadarClip`, with no sidebar,
+ * no header/footer, no ASS subtitles, and no audio track.
+ *
+ * @param {object} options
+ * @param {string} [options.demoPath]
+ * @param {object} options.parsedDemo
+ * @param {object} options.clip
+ * @param {object} [options.ticksData]
+ * @param {object} [options.mapMeta]
+ * @param {string | null} [options.radarImagePath] - Pass `null` for schematic fallback; leave `undefined` to auto-resolve.
+ * @param {string | null} [options.lowerRadarImagePath]
+ * @param {string} options.ffmpegPath
+ * @param {string} [options.encoder='libx264']
+ * @param {'standard' | 'high' | 'ultra'} [options.quality='high']
+ * @param {string} options.outputPath
+ * @param {number} [options.size=280] - Square pixel dimension (even integer clamped to 160..640).
+ * @param {number} [options.fps=30]
+ * @param {(info: { clipId: string, frame: number, totalFrames: number, percent: number }) => void} [options.onProgress]
+ * @param {AbortSignal} [options.signal]
+ * @returns {Promise<{ outputPath: string, durationSec: number, size: number, width: number, height: number, fps: number, encoderUsed: string, quality: string, usedRadarImage: boolean, hasAudio: false, engine: 'mini-radar' }>}
+ */
+export async function renderMiniRadarClip({
+  demoPath = '',
+  parsedDemo,
+  clip,
+  ticksData = null,
+  mapMeta = null,
+  radarImagePath = undefined,
+  lowerRadarImagePath = undefined,
+  ffmpegPath,
+  encoder = 'libx264',
+  quality = 'high',
+  outputPath,
+  size = 280,
+  fps = DEFAULT_FPS,
+  onProgress,
+  signal,
+} = {}) {
+  if (!parsedDemo || !clip) {
+    throw new Error('renderMiniRadarClip requires parsedDemo and clip');
+  }
+  if (!ffmpegPath) {
+    throw new Error('renderMiniRadarClip requires ffmpegPath');
+  }
+  if (!outputPath) {
+    throw new Error('renderMiniRadarClip requires outputPath');
+  }
+  if (signal?.aborted) throw createAbortError();
+
+  const S = Math.max(160, Math.min(640, Math.round(Number(size) || 280))) & ~1;
+  const safeFps = Math.max(10, Math.min(120, Math.round(Number(fps) || DEFAULT_FPS)));
+  const normalizedQuality = normalizeRadarQuality(quality);
+  const tickrate = Number(parsedDemo?.header?.tickrate) || DEFAULT_TICKRATE;
+  const startTick = Number(clip.startTick) || 0;
+  const endTick = Math.max(startTick + 1, Number(clip.endTick) || startTick + Math.round((clip.durationSec || 5) * tickrate));
+  const durationSec = Math.max(0.5, (endTick - startTick) / tickrate);
+  const totalFrames = Math.max(1, Math.round(durationSec * safeFps));
+
+  const meta = mapMeta || getMapMeta(parsedDemo?.header?.mapName || 'unknown');
+  const layout = {
+    width: S,
+    height: S,
+    u: clamp(S / 480, 0.38, 1.25),
+    radar: { x: 0, y: 0, size: S },
+  };
+  const index = buildTickIndex(ticksData, clip, parsedDemo);
+
+  const { radarRgba, radarRgbaLower, usedRadarImage } = await resolveAndDecodeRadars({
+    meta,
+    radarImagePath,
+    lowerRadarImagePath,
+    size: S,
+    ffmpegPath,
+  });
+  const projector = createRadarProjector(layout.radar, meta, usedRadarImage, index.samplePoints);
+
+  const staticBg = Buffer.alloc(S * S * 4);
+  drawRadarViewportBackground(staticBg, S, S, layout.radar, layout.u, radarRgba, meta, index.samplePoints, projector, 'upper', {
+    drawCornerPills: false,
+    fillBase: true,
+  });
+
+  let staticBgLower = null;
+  if (radarRgbaLower) {
+    staticBgLower = Buffer.alloc(S * S * 4);
+    drawRadarViewportBackground(staticBgLower, S, S, layout.radar, layout.u, radarRgbaLower, meta, index.samplePoints, projector, 'lower', {
+      drawCornerPills: false,
+      fillBase: true,
+    });
+  }
+
+  const clipKills = resolveClipKills(parsedDemo, clip);
+  const spotlightKillSet = buildSpotlightKillSet(clip);
+  const spotlightPlayerEntry = index.byPlayer.get(clip.playerSteamId);
+  const spotlightTeam = normalizeTeamLabel(spotlightPlayerEntry?.team || clip.team);
+
+  const bombEvents = Array.isArray(ticksData?.bombEvents) && ticksData.bombEvents.length > 0
+    ? ticksData.bombEvents
+    : (parsedDemo?.bombEvents || []).filter((e) => e.roundNum === clip.roundNum);
+
+  const smokes = Array.isArray(ticksData?.smokes) ? ticksData.smokes : [];
+  const infernos = Array.isArray(ticksData?.infernos) ? ticksData.infernos : [];
+  const flashes = Array.isArray(ticksData?.flashes) ? ticksData.flashes : [];
+  const heGrenades = Array.isArray(ticksData?.heGrenades) ? ticksData.heGrenades : [];
+
+  const resolvedOutput = path.resolve(outputPath);
+  fs.mkdirSync(path.dirname(resolvedOutput), { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'q-cs-miniradar-'));
+
+  try {
+    const renderStateBase = {
+      demoPath,
+      index,
+      projector,
+      clipKills,
+      spotlightKillSet,
+      smokes,
+      infernos,
+      flashes,
+      heGrenades,
+      bombEvents,
+      allBombEvents: bombEvents,
+      clip,
+      tickrate,
+      startTick,
+      totalDurationSec: durationSec,
+      spotlightTeam,
+      mapMeta: meta,
+    };
+
+    const candidates = encoder === 'h264_nvenc' ? ['h264_nvenc', 'libx264'] : ['libx264'];
+    let lastErr = null;
+    let chosenEnc = null;
+    for (const enc of candidates) {
+      if (signal?.aborted) throw createAbortError();
+      try {
+        await runSingleEncodePass({
+          ffmpegPath,
+          tempDir,
+          encoder: enc,
+          quality: normalizedQuality,
+          useAss: false,
+          includeAudio: false,
+          renderFrame: drawMiniFrame,
+          outputPath: resolvedOutput,
+          width: S,
+          height: S,
+          fps: safeFps,
+          totalFrames,
+          layout,
+          staticBg,
+          staticBgLower,
+          renderStateBase,
+          onProgress,
+          clipId: clip.id || `r${clip.roundNum}`,
+          signal,
+        });
+        chosenEnc = enc;
+        break;
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        lastErr = err;
+      }
+    }
+
+    if (!chosenEnc) {
+      throw lastErr || new Error('All mini-radar FFmpeg encode strategies failed');
+    }
+
+    if (onProgress) {
+      onProgress({ clipId: clip.id || `r${clip.roundNum}`, frame: totalFrames, totalFrames, percent: 100 });
+    }
+
+    return {
+      outputPath: resolvedOutput,
+      durationSec: Number(durationSec.toFixed(2)),
+      size: S,
+      width: S,
+      height: S,
+      fps: safeFps,
+      encoderUsed: chosenEnc,
+      quality: normalizedQuality,
+      usedRadarImage,
+      hasAudio: false,
+      engine: 'mini-radar',
+    };
+  } catch (err) {
+    try {
+      fs.rmSync(resolvedOutput, { force: true });
+    } catch {
+      // Ignore cleanup failure for partial output.
+    }
+    throw err;
   } finally {
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });

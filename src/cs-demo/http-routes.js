@@ -18,7 +18,11 @@ import path from 'node:path';
 import {
   ALLOWED_BGM_EXTENSIONS,
   detectCsDemoEnv,
+  getExtraDemoDirs,
   listAvailableDemos,
+  listDemoArchives,
+  enrichAndSearchDemos,
+  upsertDemoMeta,
   listAvailableBgms,
   listBgmComposeStyles,
   composeOriginalBgm,
@@ -335,10 +339,11 @@ function inspectRawRoutePath(rawPathname) {
  */
 function getAllowedDemoRoots(workspaceRoot, discovered) {
   const demosDir = path.join(path.resolve(workspaceRoot), 'demos');
-  const steamReplayDirs = discovered
-    .filter((entry) => entry.source === 'steam' && entry.path)
+  const externalRoots = discovered
+    .filter((entry) => (entry.source === 'steam' || entry.source === 'external') && entry.path)
     .map((entry) => path.dirname(entry.path));
-  return uniqueDirs([demosDir, ...steamReplayDirs]);
+  const extraDirs = getExtraDemoDirs({ workspaceRoot }).allExtraDirs;
+  return uniqueDirs([demosDir, ...externalRoots, ...extraDirs]);
 }
 
 /**
@@ -1271,8 +1276,11 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
    * @param {Record<string, any>} body
    */
   function parseHighlightBodyOptions(body) {
+    const mode = body.mode === 'lowlights' ? 'lowlights' : body.mode === 'highlights' ? 'highlights' : undefined;
     const player = parseOptionalString(body.player, 'player', 160);
-    const minKills = parseOptionalNumber(body.minKills, { name: 'minKills', min: 1, max: 5, integer: true });
+    const minKills = mode === 'lowlights'
+      ? parseOptionalNumber(body.minKills, { name: 'minKills', min: 0, max: 5, integer: true })
+      : parseOptionalNumber(body.minKills, { name: 'minKills', min: 1, max: 5, integer: true });
     const types = parseOptionalStringArray(body.types, 'types');
     const maxClips = parseOptionalNumber(body.maxClips, { name: 'maxClips', min: 1, max: 50, integer: true });
     const preRollSec = parseOptionalNumber(body.preRollSec, { name: 'preRollSec', min: 0, max: 30 });
@@ -1282,6 +1290,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
     const splitGapSec = parseOptionalNumber(body.splitGapSec, { name: 'splitGapSec', min: 0, max: 120 });
 
     return {
+      ...(mode !== undefined ? { mode } : {}),
       ...(player !== undefined ? { player } : {}),
       ...(minKills !== undefined ? { minKills } : {}),
       ...(types !== undefined ? { types } : {}),
@@ -1291,6 +1300,39 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
       ...(maxClipSec !== undefined ? { maxClipSec } : {}),
       ...(maxTotalSec !== undefined ? { maxTotalSec } : {}),
       ...(splitGapSec !== undefined ? { splitGapSec } : {}),
+    };
+  }
+
+  function parseRenderFxBodyOptions(body) {
+    const qualityRaw = parseOptionalString(body.quality, 'quality', 16);
+    const quality = qualityRaw && ['standard', 'high', 'ultra'].includes(qualityRaw.toLowerCase())
+      ? qualityRaw.toLowerCase()
+      : undefined;
+    const transitionRaw = parseOptionalString(body.transition, 'transition', 24);
+    const transition = transitionRaw && ['none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'wipeleft', 'circleopen'].includes(transitionRaw.toLowerCase())
+      ? transitionRaw.toLowerCase()
+      : undefined;
+    const aspectRaw = parseOptionalString(body.aspect, 'aspect', 16);
+    const aspect = aspectRaw && (aspectRaw === '16:9' || aspectRaw === '9:16') ? aspectRaw : undefined;
+    const verticalModeRaw = parseOptionalString(body.verticalMode, 'verticalMode', 16);
+    const verticalMode = verticalModeRaw && (verticalModeRaw === 'blur' || verticalModeRaw === 'crop') ? verticalModeRaw : undefined;
+    const slowMo = (typeof body.slowMo === 'boolean' || (body.slowMo && typeof body.slowMo === 'object' && !Array.isArray(body.slowMo)))
+      ? body.slowMo
+      : undefined;
+    const radarPip = (typeof body.radarPip === 'boolean' || (body.radarPip && typeof body.radarPip === 'object' && !Array.isArray(body.radarPip)))
+      ? body.radarPip
+      : undefined;
+    const titleCard = (typeof body.titleCard === 'boolean' || (body.titleCard && typeof body.titleCard === 'object' && !Array.isArray(body.titleCard)))
+      ? body.titleCard
+      : undefined;
+    return {
+      ...(quality !== undefined ? { quality } : {}),
+      ...(transition !== undefined ? { transition } : {}),
+      ...(aspect !== undefined ? { aspect } : {}),
+      ...(verticalMode !== undefined ? { verticalMode } : {}),
+      ...(slowMo !== undefined ? { slowMo } : {}),
+      ...(radarPip !== undefined ? { radarPip } : {}),
+      ...(titleCard !== undefined ? { titleCard } : {}),
     };
   }
 
@@ -1399,8 +1441,30 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         if (method !== 'GET') {
           throw new RouteHttpError(405, 'Method not allowed', { Allow: 'GET' });
         }
-        const demos = listAvailableDemos({ workspaceRoot: root });
-        sendJson(res, 200, { demos });
+        const rawDemos = listAvailableDemos({ workspaceRoot: root });
+        const query = url.searchParams.get('query') || undefined;
+        const map = url.searchParams.get('map') || undefined;
+        const player = url.searchParams.get('player') || undefined;
+        const tag = url.searchParams.get('tag') || undefined;
+        const indexMissing = url.searchParams.get('indexMissing') === '1';
+        const includeArchives = url.searchParams.get('includeArchives') !== '0';
+        const searched = await enrichAndSearchDemos({
+          demos: rawDemos,
+          query,
+          map,
+          player,
+          tag,
+          workspaceRoot: root,
+          indexMissing,
+          parseFn: (demoPath) => parseDemoSummary(demoPath),
+        });
+        const archives = includeArchives ? listDemoArchives({ workspaceRoot: root }) : [];
+        sendJson(res, 200, {
+          demos: searched.demos,
+          totalCount: searched.totalCount,
+          unindexedCount: searched.unindexedCount,
+          archives,
+        });
         return true;
       }
 
@@ -1838,6 +1902,15 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         const demo = resolveAllowedDemoPath(body.demoPath, root);
         const forceRefresh = Boolean(body.forceRefresh);
         const { data: parsedDemo, cached } = getCachedSummary(demo.path, demo.stat, forceRefresh);
+        try {
+          upsertDemoMeta(
+            { path: demo.path, name: path.basename(demo.path), size: demo.stat.size, mtimeMs: demo.stat.mtimeMs, source: 'workspace' },
+            parsedDemo,
+            { workspaceRoot: root },
+          );
+        } catch {
+          // Non-fatal cache warmup failure.
+        }
         sendJson(res, 200, { ...parsedDemo, cached });
         return true;
       }
@@ -1850,7 +1923,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         const body = await readJsonBody(req);
         const demo = resolveAllowedDemoPath(body.demoPath, root);
         const options = parseHighlightBodyOptions(body);
-        const autoSplit = (options.minKills >= 4) || (Array.isArray(options.types) && options.types.some((t) => /^(4K|5K|ACE)$/i.test(t)));
+        const autoSplit = options.mode !== 'lowlights' && ((options.minKills >= 4) || (Array.isArray(options.types) && options.types.some((t) => /^(4K|5K|ACE)$/i.test(t))));
         if (options.splitGapSec === undefined && autoSplit) {
           options.splitGapSec = 12;
         }
@@ -1858,6 +1931,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         const highlights = detectHighlights(parsedDemo, options);
         const storyboard = buildStoryboard(parsedDemo, highlights);
         sendJson(res, 200, {
+          mode: highlights.mode || options.mode || 'highlights',
           demo: {
             demoPath: parsedDemo.demoPath,
             fileName: parsedDemo.fileName,
@@ -1883,6 +1957,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         const engine = parseEngine(body.engine);
         const highlightOpts = parseHighlightBodyOptions(body);
         const bgmOpts = parseBgmBodyOptions(body);
+        const fxOpts = parseRenderFxBodyOptions(body);
         const width = parseOptionalNumber(body.width, { name: 'width', min: 320, max: 3840, integer: true });
         const height = parseOptionalNumber(body.height, { name: 'height', min: 240, max: 2160, integer: true });
         const fps = parseOptionalNumber(body.fps, { name: 'fps', min: 10, max: 120, integer: true });
@@ -1895,6 +1970,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
           engine,
           ...highlightOpts,
           ...bgmOpts,
+          ...fxOpts,
           ...(width !== undefined ? { width } : {}),
           ...(height !== undefined ? { height } : {}),
           ...(fps !== undefined ? { fps } : {}),
@@ -1916,6 +1992,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         const engine = parseEngine(body.engine);
         const highlightOpts = parseHighlightBodyOptions(body);
         const bgmOpts = parseBgmBodyOptions(body);
+        const fxOpts = parseRenderFxBodyOptions(body);
         const width = parseOptionalNumber(body.width, { name: 'width', min: 320, max: 3840, integer: true });
         const height = parseOptionalNumber(body.height, { name: 'height', min: 240, max: 2160, integer: true });
         const fps = parseOptionalNumber(body.fps, { name: 'fps', min: 10, max: 120, integer: true });
@@ -1928,6 +2005,7 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
           engine,
           ...highlightOpts,
           ...bgmOpts,
+          ...fxOpts,
           ...(width !== undefined ? { width } : {}),
           ...(height !== undefined ? { height } : {}),
           ...(fps !== undefined ? { fps } : {}),

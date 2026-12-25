@@ -10,37 +10,53 @@ const DEFAULT_CDP_ENDPOINT = 'http://127.0.0.1:9222';
 
 export function normalizeCdpStatus(payload) {
   const root = payload && typeof payload === 'object' ? payload : {};
-  const raw = root.status && typeof root.status === 'object' ? root.status : root;
-  const cfg = raw.config && typeof raw.config === 'object'
-    ? raw.config
+  const statusObj = root.status && typeof root.status === 'object' ? root.status : root;
+  const probeObj = root.probe && typeof root.probe === 'object' ? root.probe : {};
+  const cfg = statusObj.config && typeof statusObj.config === 'object'
+    ? statusObj.config
     : root.config && typeof root.config === 'object'
       ? root.config
       : {};
-  const tabsRaw = Array.isArray(raw.tabs)
-    ? raw.tabs
-    : Array.isArray(raw.pages)
-      ? raw.pages
-      : Array.isArray(raw.targets)
-        ? raw.targets.filter((t) => t && (!t.type || t.type === 'page'))
+  const statusTabs = Array.isArray(statusObj.tabs)
+    ? statusObj.tabs
+    : Array.isArray(statusObj.pages)
+      ? statusObj.pages
+      : Array.isArray(statusObj.targets)
+        ? statusObj.targets.filter((t) => t && (!t.type || t.type === 'page'))
         : [];
-  const connected = Boolean(raw.connected);
+  const probeTabs = Array.isArray(probeObj.tabs)
+    ? probeObj.tabs
+    : Array.isArray(probeObj.pages)
+      ? probeObj.pages
+      : [];
+  const connected = Boolean(statusObj.connected);
+  const tabsRaw = connected ? statusTabs : (probeTabs.length > 0 ? probeTabs : statusTabs);
   const reachable = Boolean(
-    raw.reachable ?? raw.portReachable ?? raw.debugPortReachable ?? raw.available ?? connected
+    probeObj.reachable
+    ?? statusObj.reachable
+    ?? statusObj.portReachable
+    ?? statusObj.debugPortReachable
+    ?? statusObj.available
+    ?? connected
   );
-  const endpoint = String(raw.endpoint || cfg.endpoint || DEFAULT_CDP_ENDPOINT).trim() || DEFAULT_CDP_ENDPOINT;
-  const allowInChat = Boolean(raw.allowInChat ?? cfg.allowInChat ?? false);
-  const allowNonLoopback = Boolean(raw.allowNonLoopback ?? cfg.allowNonLoopback ?? false);
+  const endpointRaw = connected
+    ? (statusObj.endpoint || probeObj.endpoint || cfg.endpoint)
+    : (probeObj.endpoint || statusObj.endpoint || cfg.endpoint);
+  const endpoint = String(endpointRaw || DEFAULT_CDP_ENDPOINT).trim() || DEFAULT_CDP_ENDPOINT;
+  const allowInChat = Boolean(statusObj.allowInChat ?? cfg.allowInChat ?? false);
+  const allowNonLoopback = Boolean(statusObj.allowNonLoopback ?? cfg.allowNonLoopback ?? false);
   const browserRaw =
-    raw.browser ||
-    raw.browserName ||
-    raw.browserVersion ||
-    raw.version?.Browser ||
-    raw.version?.browser ||
+    statusObj.browser ||
+    statusObj.browserName ||
+    statusObj.browserVersion ||
+    probeObj.browser ||
+    statusObj.version?.Browser ||
+    statusObj.version?.browser ||
     '';
   const browser = typeof browserRaw === 'string' ? browserRaw.trim() : '';
-  const tabCountRaw = Number(raw.tabCount ?? tabsRaw.length);
+  const tabCountRaw = Number(connected ? (statusObj.tabCount ?? tabsRaw.length) : (tabsRaw.length || statusObj.tabCount || 0));
   const tabCount = Number.isFinite(tabCountRaw) && tabCountRaw >= 0 ? tabCountRaw : tabsRaw.length;
-  const activeTabIndexRaw = raw.activeTabIndex;
+  const activeTabIndexRaw = statusObj.activeTabIndex ?? probeObj.activeTabIndex;
   const activeTabIndex =
     activeTabIndexRaw !== undefined &&
     activeTabIndexRaw !== null &&
@@ -48,7 +64,14 @@ export function normalizeCdpStatus(payload) {
     Number(activeTabIndexRaw) >= 0
       ? Number(activeTabIndexRaw)
       : null;
-  const error = typeof (raw.error || raw.lastError) === 'string' ? String(raw.error || raw.lastError).trim() : '';
+  const rawError = statusObj.error || statusObj.lastError || probeObj.error || root.error || '';
+  const error = typeof rawError === 'string' ? rawError.trim() : '';
+  const rawNote = statusObj.note || probeObj.note || '';
+  const note = typeof rawNote === 'string' ? rawNote.trim() : '';
+  const autoDetected = Boolean(statusObj.autoDetected ?? probeObj.autoDetected ?? false);
+  const source = typeof (statusObj.source || probeObj.source) === 'string'
+    ? String(statusObj.source || probeObj.source).trim()
+    : '';
   return {
     connected,
     reachable,
@@ -60,6 +83,9 @@ export function normalizeCdpStatus(payload) {
     tabCount,
     activeTabIndex,
     error,
+    note,
+    autoDetected,
+    source,
   };
 }
 

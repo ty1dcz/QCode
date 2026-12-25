@@ -228,11 +228,12 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
       const runCompactingTransform = createCompactingTransform({
         maxMessages: runtime.config.maxContextMessages,
         keepRecent: runtime.config.keepRecentMessages,
-        maxTokens: runCompactMaxTokens
+        maxTokens: runCompactMaxTokens,
+        stickyCut: true
       });
       runtime._compactingTransform = runCompactingTransform;
       const autoCompactCheck = shouldAutoCompact({
-        messages: existingMessages,
+        messages: [...existingMessages, userMessage],
         systemPrompt: activeSystemPrompt,
         tools: activeTools,
         contextWindowTokens: activeModelMeta.contextWindowTokens,

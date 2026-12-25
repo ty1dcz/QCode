@@ -9,12 +9,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import zlib from 'node:zlib';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const ENV_CACHE_TTL_MS = 15_000;
 const STEAM_CACHE_TTL_MS = 60_000;
 const EXEC_TIMEOUT_MS = 5_000;
+const EXTRACT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_EXTRACT_BYTES = 1024 * 1024 * 1024; // 1 GB
+const DEMO_MAGIC_HEADERS = Object.freeze([
+  Buffer.from('PBDEMS2\0', 'ascii'),
+  Buffer.from('HL2DEMO\0', 'ascii'),
+]);
 const ENCODER_PRIORITY = Object.freeze(['h264_nvenc', 'h264_qsv', 'h264_amf', 'libx264']);
 const TRACKED_ENCODERS = Object.freeze(['h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'h264_amf', 'libx264', 'aac']);
 
@@ -35,13 +44,34 @@ let steamCache = null;
  */
 
 /**
+ * @typedef {'workspace' | 'steam' | 'external'} DemoSource
+ */
+
+/**
+ * @typedef {'workspace' | 'steam' | 'perfectworld' | '5e' | 'custom'} DemoOriginLabel
+ */
+
+/**
  * @typedef {object} DemoFileEntry
  * @property {string} id Stable short ID for UI/API references.
  * @property {string} name File basename (e.g. `match730_...dem`).
  * @property {string} path Absolute normalized file path.
  * @property {number} size File size in bytes.
  * @property {number} mtimeMs Last modified timestamp in milliseconds.
- * @property {'workspace' | 'steam'} source Where the demo was discovered.
+ * @property {DemoSource} source Where the demo was discovered.
+ * @property {DemoOriginLabel} originLabel Platform/origin label (`workspace`, `steam`, `perfectworld`, `5e`, `custom`).
+ */
+
+/**
+ * @typedef {object} DemoArchiveEntry
+ * @property {string} id Stable short ID for UI/API references.
+ * @property {string} name File basename (e.g. `match.dem.gz`).
+ * @property {string} path Absolute normalized file path.
+ * @property {number} size File size in bytes.
+ * @property {number} mtimeMs Last modified timestamp in milliseconds.
+ * @property {DemoSource} source Where the archive was discovered.
+ * @property {'gz' | 'bz2' | 'zip'} format Archive compression format.
+ * @property {DemoOriginLabel} originLabel Platform/origin label.
  */
 
 /**
@@ -57,7 +87,7 @@ let steamCache = null;
  * @property {{ available: boolean, path: string | null, dir: string | null, hookDllPath: string | null, ffmpegIniPath: string | null }} hlae
  * @property {{ available: boolean, version: string | null, error: string | null }} demoparser
  * @property {boolean} cs2Running
- * @property {{ workspaceRoot: string, demosDir: string, rendersDir: string, toolsBinDir: string, radarsDir: string, steamReplaysDir: string | null }} directories
+ * @property {{ workspaceRoot: string, demosDir: string, rendersDir: string, toolsBinDir: string, radarsDir: string, steamReplaysDir: string | null, extraDirs: string[], configFile: string }} directories
  * @property {{ dir: string, count: number, maps: string[] }} radars
  */
 
@@ -604,13 +634,153 @@ export function isCs2Running() {
 }
 
 /**
- * Resolve workspace demo directories and the discovered Steam replays directory (if present).
+ * Infer a human-readable origin label from an external demo directory path.
+ * @param {string} dirPath
+ * @returns {DemoOriginLabel}
+ */
+function inferOriginLabel(dirPath) {
+  const lower = String(dirPath || '').toLowerCase();
+  if (/perfect[\s_-]*world|pwaclient|(^|[\\/])pwa([\\/]|$)|完美/.test(lower)) {
+    return 'perfectworld';
+  }
+  if (/(^|[\\/])5e(arena|client|share|play|win)?([\\/]|$)|5earena|5eclient|5eshare|5eplay/.test(lower)) {
+    return '5e';
+  }
+  return 'custom';
+}
+
+/**
+ * Normalize a configured directory string, rejecting null bytes or control chars.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function normalizeConfiguredDir(raw) {
+  if (typeof raw !== 'string') return null;
+  let trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+    || (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return path.resolve(trimmed);
+}
+
+/**
+ * Read optional extra demo directories configured in `<workspaceRoot>/.agent-data/cs-demo-dirs.json`.
+ * Supports either a JSON array of directory strings or `{ dirs: string[] }`.
+ * @param {string} configFile
+ * @returns {string[]}
+ */
+function readExtraDirsConfig(configFile) {
+  if (!isFile(configFile)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray(parsed.dirs)
+        ? parsed.dirs
+        : [];
+    return uniquePaths(rawList.map(normalizeConfiguredDir)).filter((dir) => isDir(dir));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Return direct candidate Windows Perfect World Arena / 5E client demo directories.
+ * Never scans drives recursively and never modifies discovered folders.
+ * @returns {string[]}
+ */
+function getWindowsPlatformCandidateDirs() {
+  if (process.platform !== 'win32') return [];
+  const candidates = [
+    // Perfect World Arena (完美世界竞技平台)
+    'C:\\Program Files (x86)\\Perfect World Arena',
+    'C:\\Program Files (x86)\\Perfect World Arena\\demo',
+    'C:\\Program Files (x86)\\Perfect World Arena\\plugin\\csgo\\demo',
+    'C:\\Program Files\\Perfect World Arena',
+    'C:\\Program Files\\Perfect World Arena\\demo',
+    'D:\\Perfect World Arena',
+    'D:\\Perfect World Arena\\demo',
+    'D:\\Perfect World Arena\\plugin\\csgo\\demo',
+    'E:\\Perfect World Arena',
+    'E:\\Perfect World Arena\\demo',
+    'C:\\Program Files (x86)\\PWAClient\\demo',
+    'D:\\PWAClient\\demo',
+    'C:\\完美世界竞技平台\\demo',
+    'D:\\完美世界竞技平台\\demo',
+    // 5E Arena / 5EClient / 5EShare
+    'C:\\5EArena',
+    'C:\\5EArena\\demo',
+    'D:\\5EArena',
+    'D:\\5EArena\\demo',
+    'C:\\5EClient\\demo',
+    'D:\\5EClient\\demo',
+    'C:\\5EShare\\Download',
+    'D:\\5EShare\\Download',
+    'E:\\5EShare\\Download',
+    'D:\\5EPlay\\demo',
+    'C:\\Program Files (x86)\\5EArena\\demo',
+    'C:\\Program Files (x86)\\5EClient\\demo',
+    'C:\\Program Files\\5EClient\\demo',
+    'D:\\Program Files (x86)\\5EClient\\demo',
+  ];
+  if (process.env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(process.env.LOCALAPPDATA, 'PerfectWorldArena', 'demo'),
+      path.join(process.env.LOCALAPPDATA, 'Perfect World Arena', 'demo'),
+      path.join(process.env.LOCALAPPDATA, '5EClient', 'demo'),
+    );
+  }
+  if (process.env.APPDATA) {
+    candidates.push(
+      path.join(process.env.APPDATA, 'Perfect World Arena', 'demo'),
+      path.join(process.env.APPDATA, '5EClient', 'demo'),
+    );
+  }
+  return candidates;
+}
+
+/**
+ * Discover read-only extra demo directories from `CS_DEMO_DIRS`, optional
+ * `<workspaceRoot>/.agent-data/cs-demo-dirs.json`, and existing Windows Perfect World / 5E folders.
+ *
+ * @param {{ workspaceRoot?: string }} [options]
+ * @returns {{ envDirs: string[], configDirs: string[], platformDirs: string[], allExtraDirs: string[] }}
+ */
+export function getExtraDemoDirs({ workspaceRoot = process.cwd() } = {}) {
+  const root = path.resolve(workspaceRoot);
+  const configFile = path.join(root, '.agent-data', 'cs-demo-dirs.json');
+
+  const rawEnv = typeof process.env.CS_DEMO_DIRS === 'string' ? process.env.CS_DEMO_DIRS : '';
+  const envDirs = uniquePaths(
+    rawEnv.split(path.delimiter).map(normalizeConfiguredDir),
+  ).filter((dir) => isDir(dir));
+
+  const configDirs = readExtraDirsConfig(configFile);
+  const platformDirs = uniquePaths(getWindowsPlatformCandidateDirs()).filter((dir) => isDir(dir));
+  const allExtraDirs = uniquePaths([...envDirs, ...configDirs, ...platformDirs]);
+
+  return {
+    envDirs,
+    configDirs,
+    platformDirs,
+    allExtraDirs,
+  };
+}
+
+/**
+ * Resolve workspace demo directories, discovered Steam replays, and extra demo directories.
  * @param {string} [workspaceRoot=process.cwd()]
- * @returns {{ workspaceRoot: string, demosDir: string, rendersDir: string, toolsBinDir: string, radarsDir: string, steamReplaysDir: string | null }}
+ * @returns {{ workspaceRoot: string, demosDir: string, rendersDir: string, toolsBinDir: string, radarsDir: string, steamReplaysDir: string | null, extraDirs: string[], configFile: string }}
  */
 export function getDemoDirectories(workspaceRoot = process.cwd()) {
   const root = path.resolve(workspaceRoot);
   const cs2 = discoverCs2();
+  const extra = getExtraDemoDirs({ workspaceRoot: root });
   return {
     workspaceRoot: root,
     demosDir: path.join(root, 'demos'),
@@ -618,11 +788,13 @@ export function getDemoDirectories(workspaceRoot = process.cwd()) {
     toolsBinDir: path.join(root, 'tools-bin'),
     radarsDir: path.join(root, 'tools-bin', 'radars'),
     steamReplaysDir: cs2.replaysDir,
+    extraDirs: extra.allExtraDirs,
+    configFile: path.join(root, '.agent-data', 'cs-demo-dirs.json'),
   };
 }
 
 /**
- * Generate a stable short ID for a demo entry.
+ * Generate a stable short ID for a demo or archive entry.
  * @param {string} filePath
  * @returns {string}
  */
@@ -634,10 +806,11 @@ function demoEntryId(filePath) {
 /**
  * Scan a single directory for `.dem` files.
  * @param {string | null | undefined} dirPath
- * @param {'workspace' | 'steam'} source
+ * @param {DemoSource} source
+ * @param {DemoOriginLabel} originLabel
  * @returns {DemoFileEntry[]}
  */
-function scanDemoDir(dirPath, source) {
+function scanDemoDir(dirPath, source, originLabel) {
   if (!isDir(dirPath)) return [];
   /** @type {DemoFileEntry[]} */
   const found = [];
@@ -660,6 +833,7 @@ function scanDemoDir(dirPath, source) {
         size: stat.size,
         mtimeMs: stat.mtimeMs,
         source,
+        originLabel,
       });
     } catch {
       // Skip unreadable file.
@@ -669,17 +843,22 @@ function scanDemoDir(dirPath, source) {
 }
 
 /**
- * List available CS2 `.dem` files from `<workspaceRoot>/demos/` and optionally Steam `game/csgo/replays/`.
- * Deduplicates by resolved path and by `(lowercase filename, byte size)`, preferring `'workspace'` entries.
- * Sorted newest first (`mtimeMs` descending).
+ * List available CS2 `.dem` files from `<workspaceRoot>/demos/`, Steam `game/csgo/replays/`,
+ * and configured/auto-discovered extra demo directories (Perfect World Arena / 5E / custom).
+ * Deduplicates by resolved path and by `(lowercase filename, byte size)`, preferring
+ * `'workspace'` -> `'steam'` -> `'external'` entries. Sorted newest first (`mtimeMs` descending).
  *
- * @param {{ workspaceRoot?: string, includeSteamReplays?: boolean }} [options]
+ * @param {{ workspaceRoot?: string, includeSteamReplays?: boolean, includeExtraDirs?: boolean }} [options]
  * @returns {DemoFileEntry[]}
  */
-export function listAvailableDemos({ workspaceRoot = process.cwd(), includeSteamReplays = true } = {}) {
+export function listAvailableDemos({
+  workspaceRoot = process.cwd(),
+  includeSteamReplays = true,
+  includeExtraDirs = true,
+} = {}) {
   const root = path.resolve(workspaceRoot);
   const demosDir = path.join(root, 'demos');
-  const raw = [...scanDemoDir(demosDir, 'workspace')];
+  const raw = [...scanDemoDir(demosDir, 'workspace', 'workspace')];
 
   if (includeSteamReplays) {
     const cs2 = discoverCs2();
@@ -690,7 +869,14 @@ export function listAvailableDemos({ workspaceRoot = process.cwd(), includeSteam
       ),
     ]);
     for (const dir of replayDirs) {
-      raw.push(...scanDemoDir(dir, 'steam'));
+      raw.push(...scanDemoDir(dir, 'steam', 'steam'));
+    }
+  }
+
+  if (includeExtraDirs) {
+    const { allExtraDirs } = getExtraDemoDirs({ workspaceRoot: root });
+    for (const dir of allExtraDirs) {
+      raw.push(...scanDemoDir(dir, 'external', inferOriginLabel(dir)));
     }
   }
 
@@ -713,6 +899,655 @@ export function listAvailableDemos({ workspaceRoot = process.cwd(), includeSteam
 }
 
 /**
+ * Determine archive compression format from a filename.
+ * @param {string} fileName
+ * @returns {{ format: 'gz' | 'bz2' | 'zip', isTarBz2: boolean, isExplicitDemoArchive: boolean } | null}
+ */
+function classifyArchiveName(fileName) {
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.dem.gz')) return { format: 'gz', isTarBz2: false, isExplicitDemoArchive: true };
+  if (lower.endsWith('.dem.bz2')) return { format: 'bz2', isTarBz2: false, isExplicitDemoArchive: true };
+  if (lower.endsWith('.dem.zip')) return { format: 'zip', isTarBz2: false, isExplicitDemoArchive: true };
+  if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2')) {
+    return { format: 'bz2', isTarBz2: true, isExplicitDemoArchive: true };
+  }
+  if (lower.endsWith('.gz')) return { format: 'gz', isTarBz2: false, isExplicitDemoArchive: false };
+  if (lower.endsWith('.bz2')) return { format: 'bz2', isTarBz2: false, isExplicitDemoArchive: false };
+  if (lower.endsWith('.zip')) return { format: 'zip', isTarBz2: false, isExplicitDemoArchive: false };
+  return null;
+}
+
+/**
+ * Scan a single directory for supported CS2 demo archive files.
+ * @param {string | null | undefined} dirPath
+ * @param {DemoSource} source
+ * @param {DemoOriginLabel} originLabel
+ * @param {boolean} requireDemoHint
+ * @returns {DemoArchiveEntry[]}
+ */
+function scanArchiveDir(dirPath, source, originLabel, requireDemoHint) {
+  if (!isDir(dirPath)) return [];
+  /** @type {DemoArchiveEntry[]} */
+  const found = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const info = classifyArchiveName(entry.name);
+    if (!info) continue;
+    if (
+      requireDemoHint
+      && !info.isExplicitDemoArchive
+      && !/(\.dem\.|match|demo|cs2|csgo|faceit|5e|pwa)/i.test(entry.name)
+    ) {
+      continue;
+    }
+    const fullPath = path.resolve(dirPath, entry.name);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile()) continue;
+      found.push({
+        id: demoEntryId(fullPath),
+        name: entry.name,
+        path: fullPath,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        source,
+        format: info.format,
+        originLabel,
+      });
+    } catch {
+      // Skip unreadable file.
+    }
+  }
+  return found;
+}
+
+/**
+ * List compressed CS2 demo archives (`.dem.gz`, `.dem.bz2`, `.dem.zip`, `.tar.bz2`, `.gz`, `.bz2`, `.zip`)
+ * from `<workspaceRoot>/demos/`, Steam replays, and extra demo directories.
+ * Deduplicated preferring `'workspace'` -> `'steam'` -> `'external'`, sorted newest first.
+ *
+ * @param {{ workspaceRoot?: string, includeSteamReplays?: boolean, includeExtraDirs?: boolean }} [options]
+ * @returns {DemoArchiveEntry[]}
+ */
+export function listDemoArchives({
+  workspaceRoot = process.cwd(),
+  includeSteamReplays = true,
+  includeExtraDirs = true,
+} = {}) {
+  const root = path.resolve(workspaceRoot);
+  const demosDir = path.join(root, 'demos');
+  const raw = [...scanArchiveDir(demosDir, 'workspace', 'workspace', false)];
+
+  if (includeSteamReplays) {
+    const cs2 = discoverCs2();
+    const replayDirs = uniquePaths([
+      cs2.replaysDir,
+      ...cs2.libraryDirs.map((lib) =>
+        path.join(lib, 'steamapps', 'common', 'Counter-Strike Global Offensive', 'game', 'csgo', 'replays'),
+      ),
+    ]);
+    for (const dir of replayDirs) {
+      raw.push(...scanArchiveDir(dir, 'steam', 'steam', true));
+    }
+  }
+
+  if (includeExtraDirs) {
+    const { allExtraDirs } = getExtraDemoDirs({ workspaceRoot: root });
+    for (const dir of allExtraDirs) {
+      raw.push(...scanArchiveDir(dir, 'external', inferOriginLabel(dir), false));
+    }
+  }
+
+  const seenPaths = new Set();
+  const seenFiles = new Set();
+  /** @type {DemoArchiveEntry[]} */
+  const deduped = [];
+
+  for (const entry of raw) {
+    const pathKey = process.platform === 'win32' ? entry.path.toLowerCase() : entry.path;
+    const fileKey = `${entry.name.toLowerCase()}:${entry.size}`;
+    if (seenPaths.has(pathKey) || seenFiles.has(fileKey)) continue;
+    seenPaths.add(pathKey);
+    seenFiles.add(fileKey);
+    deduped.push(entry);
+  }
+
+  deduped.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.name.localeCompare(b.name));
+  return deduped;
+}
+
+/**
+ * Return true if an archive entry name attempts path traversal / zip-slip or contains control chars.
+ * @param {string} entryName
+ * @returns {boolean}
+ */
+function isUnsafeArchiveEntry(entryName) {
+  if (typeof entryName !== 'string' || !entryName) return true;
+  if (/[\x00-\x1f\x7f]/.test(entryName)) return true;
+  if (entryName.startsWith('/') || entryName.startsWith('\\')) return true;
+  if (/^[a-zA-Z]:/.test(entryName)) return true;
+  const segments = entryName.split(/[\\/]+/);
+  return segments.some((seg) => seg === '..');
+}
+
+/**
+ * Sanitize a candidate demo basename into a safe `.dem` filename inside `demos/`.
+ * @param {string} rawName
+ * @returns {string}
+ */
+function sanitizeDemoFileName(rawName) {
+  const baseOnly = String(rawName || '').split(/[\\/]/).pop() || '';
+  let stem = baseOnly
+    .replace(/\.(tar\.bz2|tbz2|dem\.gz|dem\.bz2|dem\.zip|dem|gz|bz2|zip)$/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!stem || stem === '.' || stem === '..') {
+    stem = 'extracted_demo';
+  }
+  if (stem.length > 160) {
+    stem = stem.slice(0, 160).replace(/[.\s]+$/g, '') || 'extracted_demo';
+  }
+  return `${stem}.dem`;
+}
+
+/**
+ * Check whether `targetPath` is strictly inside `parentDir`.
+ * @param {string} parentDir
+ * @param {string} targetPath
+ * @returns {boolean}
+ */
+function isStrictlyInside(parentDir, targetPath) {
+  const rel = path.relative(parentDir, targetPath);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Create a Transform stream that enforces a strict uncompressed byte limit.
+ * @param {number} maxBytes
+ * @returns {{ transform: Transform, getTotalBytes: () => number }}
+ */
+function createByteCapTransform(maxBytes) {
+  let total = 0;
+  const transform = new Transform({
+    transform(chunk, _encoding, callback) {
+      total += chunk.length;
+      if (total > maxBytes) {
+        callback(new Error(`Decompressed demo exceeds maxBytes limit (${maxBytes} bytes).`));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+  return { transform, getTotalBytes: () => total };
+}
+
+/**
+ * Run a command asynchronously without invoking a shell.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ env?: NodeJS.ProcessEnv, timeoutMs?: number }} [options]
+ * @returns {Promise<string>}
+ */
+function execAsync(command, args, { env, timeoutMs = EXEC_TIMEOUT_MS } = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      command,
+      args,
+      {
+        encoding: 'utf8',
+        env,
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || stdout || err.message || '').trim();
+          rejectPromise(new Error(detail || `${command} exited with error`));
+          return;
+        }
+        resolvePromise(String(stdout || ''));
+      },
+    );
+  });
+}
+
+/**
+ * Stream a child process's stdout directly to `destPath` while enforcing `maxBytes`.
+ * Kills the child immediately if the limit or timeout is exceeded.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {string} destPath
+ * @param {number} maxBytes
+ * @param {number} [timeoutMs]
+ * @returns {Promise<number>}
+ */
+function streamProcessToFile(command, args, destPath, maxBytes, timeoutMs = EXTRACT_TIMEOUT_MS) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(command, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const outStream = fs.createWriteStream(destPath);
+    const { transform, getTotalBytes } = createByteCapTransform(maxBytes);
+
+    let settled = false;
+    let stderrText = '';
+    let closeCode = null;
+    let closeSignal = null;
+    let processClosed = false;
+    let streamFinished = false;
+    let streamError = null;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      outStream.destroy();
+      rejectPromise(new Error(`Archive extraction timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+
+    const finalize = () => {
+      if (settled || !processClosed || !streamFinished) return;
+      settled = true;
+      clearTimeout(timer);
+      if (streamError) {
+        rejectPromise(streamError);
+        return;
+      }
+      if (closeCode !== 0) {
+        const msg = stderrText.trim() || `${command} exited with code ${closeCode ?? closeSignal}`;
+        rejectPromise(new Error(msg));
+        return;
+      }
+      resolvePromise(getTotalBytes());
+    };
+
+    child.stderr.on('data', (chunk) => {
+      if (stderrText.length < 4096) {
+        stderrText += chunk.toString('utf8');
+      }
+    });
+
+    child.on('error', (err) => {
+      streamError = streamError || err;
+      outStream.destroy();
+      processClosed = true;
+      streamFinished = true;
+      finalize();
+    });
+
+    child.on('close', (code, signal) => {
+      closeCode = code;
+      closeSignal = signal;
+      processClosed = true;
+      finalize();
+    });
+
+    pipeline(child.stdout, transform, outStream)
+      .then(() => {
+        streamFinished = true;
+        finalize();
+      })
+      .catch((err) => {
+        streamError = err;
+        streamFinished = true;
+        child.kill();
+        finalize();
+      });
+  });
+}
+
+/**
+ * Inspect entries inside a tar/zip archive using `tar -tf` (validates ALL entries against zip-slip)
+ * and return the first `.dem` entry name.
+ * @param {string} tarBin
+ * @param {string} archivePath
+ * @returns {Promise<string>}
+ */
+async function listAndSelectTarDemEntry(tarBin, archivePath) {
+  const listing = await execAsync(tarBin, ['-tf', archivePath], { timeoutMs: EXTRACT_TIMEOUT_MS });
+  const entries = listing
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\r$/, ''))
+    .filter((line) => line.length > 0);
+
+  if (entries.length === 0) {
+    throw new Error('Archive is empty.');
+  }
+  for (const entry of entries) {
+    if (isUnsafeArchiveEntry(entry)) {
+      throw new Error(`Unsafe archive entry rejected (path traversal): ${entry}`);
+    }
+  }
+  const demEntry = entries.find((entry) => !entry.endsWith('/') && !entry.endsWith('\\') && /\.dem$/i.test(entry));
+  if (!demEntry) {
+    throw new Error('Archive does not contain a .dem replay file.');
+  }
+  return demEntry;
+}
+
+/**
+ * Extract a `.zip` / `.dem.zip` archive safely on Windows via .NET `ZipFile` (env-passed paths,
+ * UTF-8 entry names, full zip-slip scan, chunked byte-cap stream — zero shell interpolation).
+ * @param {string} archivePath
+ * @param {string} destPath
+ * @param {number} maxBytes
+ * @returns {Promise<{ entryName: string, bytes: number }>}
+ */
+async function extractZipWindows(archivePath, destPath, maxBytes) {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+    '$archivePath = $env:Q_ARCHIVE_PATH',
+    '$destPath = $env:Q_DEST_PATH',
+    '[long]$maxBytes = [long]$env:Q_MAX_BYTES',
+    '$zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)',
+    'try {',
+    '  $demEntry = $null',
+    '  foreach ($entry in $zip.Entries) {',
+    '    $name = $entry.FullName',
+    "    if ([string]::IsNullOrEmpty($name) -or $name -match '[\\x00-\\x1f\\x7f]' -or $name.StartsWith('/') -or $name.StartsWith('\\') -or $name -match '^[a-zA-Z]:') {",
+    '      throw ("UNSAFE_ENTRY:" + $name)',
+    '    }',
+    "    $parts = $name -split '[\\\\/]+'",
+    "    if ($parts -contains '..') {",
+    '      throw ("UNSAFE_ENTRY:" + $name)',
+    '    }',
+    "    if (-not $demEntry -and -not [string]::IsNullOrEmpty($entry.Name) -and -not $name.EndsWith('/') -and -not $name.EndsWith('\\') -and ($entry.Name -match '\\.dem$')) {",
+    '      $demEntry = $entry',
+    '    }',
+    '  }',
+    '  if (-not $demEntry) { throw "NO_DEM_ENTRY" }',
+    '  if ($demEntry.Length -gt $maxBytes) { throw ("SIZE_LIMIT_EXCEEDED:" + $demEntry.Length) }',
+    '  $inStream = $demEntry.Open()',
+    '  $outStream = [System.IO.File]::Create($destPath)',
+    '  try {',
+    '    $buf = New-Object byte[] 65536',
+    '    [long]$total = 0',
+    '    while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {',
+    '      $total += $read',
+    '      if ($total -gt $maxBytes) { throw "SIZE_LIMIT_EXCEEDED" }',
+    '      $outStream.Write($buf, 0, $read)',
+    '    }',
+    '  } finally {',
+    '    $outStream.Dispose()',
+    '    $inStream.Dispose()',
+    '  }',
+    '  @{ entryName = $demEntry.FullName; bytes = $total } | ConvertTo-Json -Compress',
+    '} finally {',
+    '  $zip.Dispose()',
+    '}',
+  ].join('\n');
+
+  const stdout = await execAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', script],
+    {
+      env: {
+        ...process.env,
+        Q_ARCHIVE_PATH: archivePath,
+        Q_DEST_PATH: destPath,
+        Q_MAX_BYTES: String(maxBytes),
+      },
+      timeoutMs: EXTRACT_TIMEOUT_MS,
+    },
+  );
+  const lastLine = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop();
+  if (!lastLine) {
+    throw new Error('Zip extraction returned empty output.');
+  }
+  return JSON.parse(lastLine);
+}
+
+/**
+ * Verify that an extracted file starts with a valid CS2/Source demo magic header
+ * (`PBDEMS2\0` or `HL2DEMO\0`).
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function hasValidDemoMagicHeader(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(8);
+    const bytesRead = fs.readSync(fd, buf, 0, 8, 0);
+    if (bytesRead < 8) return false;
+    return DEMO_MAGIC_HEADERS.some((magic) => buf.equals(magic));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Safely extract a compressed CS2 demo archive (`.gz`/`.dem.gz`, `.zip`/`.dem.zip`,
+ * `.tar.bz2`/`.tbz2`, or `.bz2`/`.dem.bz2` when `bzip2`/`7z` is installed) into
+ * `<workspaceRoot>/demos/`. Never modifies or deletes the source archive.
+ *
+ * Security invariants:
+ * - Enforces `maxBytes` (default 1 GB) to block decompression bombs.
+ * - Rejects zip-slip / path traversal entries before extracting any data.
+ * - Verifies `PBDEMS2\0` or `HL2DEMO\0` magic header before committing to `demos/`.
+ * - Atomically moves validated output into `demos/` and always removes temp files.
+ *
+ * @param {{ archivePath: string, workspaceRoot?: string, maxBytes?: number }} options
+ * @returns {Promise<{ ok: true, outputPath: string, fileName: string, size: number, format: 'gz' | 'bz2' | 'zip', alreadyExists: boolean }>}
+ */
+export async function extractDemoArchive({
+  archivePath,
+  workspaceRoot = process.cwd(),
+  maxBytes = DEFAULT_MAX_EXTRACT_BYTES,
+} = {}) {
+  if (typeof archivePath !== 'string' || !archivePath.trim()) {
+    throw new Error('archivePath must be a non-empty string.');
+  }
+  if (/[\x00-\x1f\x7f]/.test(archivePath)) {
+    throw new Error('Invalid archivePath: control characters are not allowed.');
+  }
+  const limitBytes = Number(maxBytes);
+  if (!Number.isFinite(limitBytes) || limitBytes <= 0) {
+    throw new Error('maxBytes must be a positive number.');
+  }
+  const capBytes = Math.floor(limitBytes);
+
+  const resolvedArchive = path.resolve(archivePath.trim());
+  let archiveStat;
+  try {
+    archiveStat = fs.statSync(resolvedArchive);
+  } catch {
+    throw new Error(`Archive file not found: ${resolvedArchive}`);
+  }
+  if (!archiveStat.isFile()) {
+    throw new Error(`Archive path is not a regular file: ${resolvedArchive}`);
+  }
+
+  const archiveInfo = classifyArchiveName(path.basename(resolvedArchive));
+  if (!archiveInfo) {
+    throw new Error(
+      `Unsupported archive format for "${path.basename(resolvedArchive)}". Supported: .dem.gz, .gz, .dem.zip, .zip, .tar.bz2, .tbz2, .dem.bz2, .bz2.`,
+    );
+  }
+
+  const root = path.resolve(workspaceRoot);
+  const demosDir = path.join(root, 'demos');
+  fs.mkdirSync(demosDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(demosDir, '.tmp-extract-'));
+  const tmpDemPath = path.join(tmpDir, 'payload.dem');
+
+  try {
+    let targetBaseHint = path.basename(resolvedArchive);
+    let extractedBytes = 0;
+
+    if (archiveInfo.format === 'gz') {
+      const { transform, getTotalBytes } = createByteCapTransform(capBytes);
+      await pipeline(
+        fs.createReadStream(resolvedArchive),
+        zlib.createGunzip(),
+        transform,
+        fs.createWriteStream(tmpDemPath),
+      );
+      extractedBytes = getTotalBytes();
+    } else if (archiveInfo.format === 'zip') {
+      if (process.platform === 'win32') {
+        const result = await extractZipWindows(resolvedArchive, tmpDemPath, capBytes);
+        targetBaseHint = result.entryName || targetBaseHint;
+        extractedBytes = Number(result.bytes) || fs.statSync(tmpDemPath).size;
+      } else {
+        const unzipBin = findOnPath('unzip')[0];
+        if (unzipBin) {
+          const listing = await execAsync(unzipBin, ['-Z1', '--', resolvedArchive], { timeoutMs: EXTRACT_TIMEOUT_MS });
+          const entries = listing.split(/\r?\n/).filter((line) => line.length > 0);
+          if (entries.length === 0) throw new Error('Archive is empty.');
+          for (const entry of entries) {
+            if (isUnsafeArchiveEntry(entry)) {
+              throw new Error(`Unsafe archive entry rejected (path traversal): ${entry}`);
+            }
+          }
+          const demEntry = entries.find((entry) => !entry.endsWith('/') && /\.dem$/i.test(entry));
+          if (!demEntry) throw new Error('Archive does not contain a .dem replay file.');
+          targetBaseHint = demEntry;
+          extractedBytes = await streamProcessToFile(unzipBin, ['-p', '--', resolvedArchive, demEntry], tmpDemPath, capBytes);
+        } else {
+          const tarBin = findOnPath('tar')[0] || 'tar';
+          const demEntry = await listAndSelectTarDemEntry(tarBin, resolvedArchive);
+          targetBaseHint = demEntry;
+          extractedBytes = await streamProcessToFile(tarBin, ['-xOf', resolvedArchive, demEntry], tmpDemPath, capBytes);
+        }
+      }
+    } else {
+      // bz2 / dem.bz2 / tar.bz2 / tbz2
+      const tarBin = process.platform === 'win32'
+        ? (findOnPath('tar.exe')[0] || 'tar.exe')
+        : (findOnPath('tar')[0] || 'tar');
+
+      if (archiveInfo.isTarBz2) {
+        const demEntry = await listAndSelectTarDemEntry(tarBin, resolvedArchive);
+        targetBaseHint = demEntry;
+        extractedBytes = await streamProcessToFile(tarBin, ['-xOf', resolvedArchive, demEntry], tmpDemPath, capBytes);
+      } else {
+        const bzip2Bin = findOnPath('bzip2')[0];
+        const sevenZipCandidates = [
+          ...findOnPath('7z'),
+          ...(process.platform === 'win32'
+            ? [
+                'C:\\Program Files\\7-Zip\\7z.exe',
+                'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+              ]
+            : []),
+        ];
+        const sevenZipBin = sevenZipCandidates.find((candidate) => isFile(candidate)) || null;
+
+        if (bzip2Bin) {
+          extractedBytes = await streamProcessToFile(bzip2Bin, ['-dc', '--', resolvedArchive], tmpDemPath, capBytes);
+        } else if (sevenZipBin) {
+          extractedBytes = await streamProcessToFile(sevenZipBin, ['e', '-so', '--', resolvedArchive], tmpDemPath, capBytes);
+        } else {
+          // Handle misnamed .tar.bz2 files when system tar can inspect them; otherwise give actionable guidance.
+          let demEntry = null;
+          try {
+            demEntry = await listAndSelectTarDemEntry(tarBin, resolvedArchive);
+          } catch (tarErr) {
+            const msg = tarErr instanceof Error ? tarErr.message : String(tarErr);
+            if (/Unsafe archive entry|does not contain a \.dem/i.test(msg)) {
+              throw tarErr;
+            }
+          }
+          if (demEntry) {
+            targetBaseHint = demEntry;
+            extractedBytes = await streamProcessToFile(tarBin, ['-xOf', resolvedArchive, demEntry], tmpDemPath, capBytes);
+          } else {
+            throw new Error(
+              'Raw single-file .bz2 extraction requires bzip2 or 7-Zip on PATH (built-in tar.exe only extracts .tar.bz2 archives). Install 7-Zip or bzip2, or extract the .bz2 replay into demos/.',
+            );
+          }
+        }
+      }
+    }
+
+    if (!isFile(tmpDemPath) || !hasValidDemoMagicHeader(tmpDemPath)) {
+      throw new Error('Invalid CS2 demo header: extracted file does not start with PBDEMS2 or HL2DEMO magic bytes.');
+    }
+
+    const actualSize = fs.statSync(tmpDemPath).size;
+    if (actualSize > capBytes) {
+      throw new Error(`Decompressed demo exceeds maxBytes limit (${capBytes} bytes).`);
+    }
+    const finalSize = actualSize || extractedBytes;
+
+    const safeFileName = sanitizeDemoFileName(targetBaseHint);
+    let finalPath = path.resolve(demosDir, safeFileName);
+    if (!isStrictlyInside(demosDir, finalPath)) {
+      throw new Error('Access denied: extracted output path escapes demos/ directory.');
+    }
+
+    if (fs.existsSync(finalPath)) {
+      const existingStat = fs.statSync(finalPath);
+      if (existingStat.isFile() && existingStat.size === finalSize) {
+        return {
+          ok: true,
+          outputPath: finalPath,
+          fileName: path.basename(finalPath),
+          size: existingStat.size,
+          format: archiveInfo.format,
+          alreadyExists: true,
+        };
+      }
+      const hash8 = crypto
+        .createHash('sha1')
+        .update(`${resolvedArchive}:${archiveStat.size}:${archiveStat.mtimeMs}`)
+        .digest('hex')
+        .slice(0, 8);
+      const stem = safeFileName.replace(/\.dem$/i, '');
+      const altName = `${stem}-${hash8}.dem`;
+      finalPath = path.resolve(demosDir, altName);
+      if (!isStrictlyInside(demosDir, finalPath)) {
+        throw new Error('Access denied: extracted output path escapes demos/ directory.');
+      }
+      if (fs.existsSync(finalPath)) {
+        const altStat = fs.statSync(finalPath);
+        if (altStat.isFile() && altStat.size === finalSize) {
+          return {
+            ok: true,
+            outputPath: finalPath,
+            fileName: path.basename(finalPath),
+            size: altStat.size,
+            format: archiveInfo.format,
+            alreadyExists: true,
+          };
+        }
+      }
+    }
+
+    fs.renameSync(tmpDemPath, finalPath);
+    return {
+      ok: true,
+      outputPath: finalPath,
+      fileName: path.basename(finalPath),
+      size: finalSize,
+      format: archiveInfo.format,
+      alreadyExists: false,
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of extraction staging dir.
+    }
+  }
+}
+
+/**
  * Inspect and cache the local CS2 Demo Agent environment (FFmpeg, encoders, CS2, HLAE, demoparser2, radars).
  *
  * @param {{ workspaceRoot?: string, forceRefresh?: boolean }} [options]
@@ -732,6 +1567,7 @@ export function detectCsDemoEnv({ workspaceRoot = process.cwd(), forceRefresh = 
   const hlae = discoverHlae(root);
   const demoparser = checkDemoparser(root);
   const cs2Running = isCs2Running();
+  const extra = getExtraDemoDirs({ workspaceRoot: root });
   const directories = {
     workspaceRoot: root,
     demosDir: path.join(root, 'demos'),
@@ -739,6 +1575,8 @@ export function detectCsDemoEnv({ workspaceRoot = process.cwd(), forceRefresh = 
     toolsBinDir: path.join(root, 'tools-bin'),
     radarsDir: path.join(root, 'tools-bin', 'radars'),
     steamReplaysDir: cs2.replaysDir,
+    extraDirs: extra.allExtraDirs,
+    configFile: path.join(root, '.agent-data', 'cs-demo-dirs.json'),
   };
   const radars = scanRadars(directories.radarsDir);
 

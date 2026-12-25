@@ -1,16 +1,22 @@
 // Zero-extra-dependency Chrome DevTools Protocol (CDP) browser control pack
 // built on `playwright-core` so Q can attach to the user's running Chrome/Edge
-// instance launched with `--remote-debugging-port=9222`.
+// instance via either native `DevToolsActivePort` (`chrome://inspect/#remote-debugging`)
+// or classic `--remote-debugging-port=9222`.
+import { existsSync, readFileSync } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { mkdir } from 'node:fs/promises';
-import { isIP } from 'node:net';
+import { createConnection, isIP } from 'node:net';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { saveUpload } from '../runtime/uploads.js';
 
 export const DEFAULT_CDP_ENDPOINT = 'http://127.0.0.1:9222';
 
 const PROBE_TIMEOUT_MS = 3_000;
+const TCP_PROBE_TIMEOUT_MS = 400;
 const CONNECT_TIMEOUT_MS = 8_000;
+const WS_CONNECT_TIMEOUT_MS = 30_000;
 const ACTION_TIMEOUT_MS = 5_000;
 const NAVIGATE_TIMEOUT_MS = 15_000;
 const SCREENSHOT_TIMEOUT_MS = 10_000;
@@ -22,8 +28,13 @@ const MAX_EVAL_RESULT_BYTES = 16 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const VALID_WAIT_UNTIL = new Set(['load', 'domcontentloaded', 'networkidle', 'commit']);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const SAFE_WS_PATH_RE = /^\/[A-Za-z0-9._~!$&'()*+,;=:@/-]*$/;
+const ACTIVE_PORT_WS_PATH_RE = /^\/devtools\/browser\/[A-Za-z0-9._-]+$/;
+const AUTO_DETECTED_NOTE = '已检测到本机浏览器原生远程调试（DevToolsActivePort，直连 WebSocket 模式）。点击「连接」或调用 cdp_connect 时，浏览器可能会弹出「允许远程调试」确认框，点允许即可。';
 
 const CDP_LAUNCH_HINTS = Object.freeze({
+  inspectChrome: 'chrome://inspect/#remote-debugging',
+  inspectEdge: 'edge://inspect/#remote-debugging',
   windowsChrome: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --remote-debugging-port=9222 --user-data-dir="%TEMP%\\chrome-cdp"',
   windowsEdge: '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --remote-debugging-port=9222 --user-data-dir="%TEMP%\\edge-cdp"',
   macChrome: 'open -a "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-cdp',
@@ -31,12 +42,14 @@ const CDP_LAUNCH_HINTS = Object.freeze({
 });
 
 /**
- * Format actionable launch instructions for starting Chrome/Edge with CDP enabled.
+ * Format actionable instructions for enabling Chrome/Edge CDP remote debugging.
  * @returns {string}
  */
 function formatLaunchHint() {
   return [
-    'Start Chrome or Edge with remote debugging enabled (a separate --user-data-dir is recommended for modern Chrome/Edge):',
+    'Option 1 (Recommended, no restart or custom address needed):',
+    `  Open ${CDP_LAUNCH_HINTS.inspectChrome} (or ${CDP_LAUNCH_HINTS.inspectEdge}) and enable remote debugging. Q auto-discovers DevToolsActivePort and prompts the browser Allow dialog on connect.`,
+    'Option 2 (Classic HTTP debugging port):',
     `  Chrome (Windows): ${CDP_LAUNCH_HINTS.windowsChrome}`,
     `  Edge   (Windows): ${CDP_LAUNCH_HINTS.windowsEdge}`,
     `  Chrome (macOS):   ${CDP_LAUNCH_HINTS.macChrome}`,
@@ -184,10 +197,11 @@ function extractRawAuthority(trimmed, protocol) {
 }
 
 /**
- * Validate a CDP endpoint URL and return its normalized `http://` or `https://` origin.
+ * Validate a CDP endpoint URL.
  *
- * - Accepts `http:` and `https:` (and converts `ws:`/`wss:` to `http:`/`https:`).
- * - Rejects control chars, backslashes in authority, embedded credentials,
+ * - For `http:` / `https:` (and bare `ws:` / `wss:` without a path), returns the normalized `http://` or `https://` origin.
+ * - For `ws:` / `wss:` with a browser WebSocket path (e.g. `/devtools/browser/<id>`), preserves the `ws://` / `wss://` URL.
+ * - Rejects control chars, backslashes, traversal, query/hash on WS paths, embedded credentials,
  *   `169.254.0.0/16`, `metadata.google.internal`, and unspecified/link-local IPs.
  * - Requires loopback host (`127.0.0.1`, `localhost`, `[::1]`) unless `allowNonLoopback === true`.
  *
@@ -214,6 +228,7 @@ export function validateCdpEndpoint(rawUrl, { allowNonLoopback = false } = {}) {
     throw new Error(`Invalid CDP endpoint URL: ${trimmed}`);
   }
 
+  const isWsProtocol = parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
   let normalizedProtocol;
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
     normalizedProtocol = parsed.protocol;
@@ -246,7 +261,192 @@ export function validateCdpEndpoint(rawUrl, { allowNonLoopback = false } = {}) {
     );
   }
 
+  if (isWsProtocol && parsed.pathname && parsed.pathname !== '/') {
+    const afterScheme = trimmed.slice(parsed.protocol.length).replace(/^\/+/, '');
+    const pathStart = afterScheme.indexOf('/');
+    const rawPathPart = pathStart >= 0 ? afterScheme.slice(pathStart).split(/[?#]/)[0] : '';
+    if (parsed.search || parsed.hash) {
+      throw new Error('CDP WebSocket endpoint must not include query parameters or hash fragments.');
+    }
+    if (
+      rawPathPart.includes('\\')
+      || rawPathPart.includes('..')
+      || /%2e/i.test(rawPathPart)
+      || parsed.pathname.includes('\\')
+      || parsed.pathname.includes('..')
+      || !SAFE_WS_PATH_RE.test(parsed.pathname)
+    ) {
+      throw new Error(`Invalid CDP WebSocket path: ${rawPathPart || parsed.pathname}`);
+    }
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  }
+
   return `${normalizedProtocol}//${parsed.host}`;
+}
+
+/**
+ * Return true if a validated CDP endpoint is a direct `ws://` / `wss://` WebSocket URL.
+ * @param {string} endpoint
+ * @returns {boolean}
+ */
+function isWsCdpEndpoint(endpoint) {
+  return typeof endpoint === 'string' && /^wss?:\/\//i.test(endpoint);
+}
+
+/**
+ * Parse a URL's effective port number and normalized hostname.
+ * @param {string} endpoint
+ * @returns {{ host: string, port: number } | null}
+ */
+function parseEndpointHostPort(endpoint) {
+  try {
+    const parsed = new URL(endpoint);
+    const host = normalizeHostname(parsed.hostname);
+    let port = parsed.port ? Number(parsed.port) : 0;
+    if (!port) {
+      port = (parsed.protocol === 'https:' || parsed.protocol === 'wss:') ? 443 : 80;
+    }
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host, port };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Check whether a loopback TCP port is actively accepting connections.
+ * @param {string} host
+ * @param {number} port
+ * @param {number} [timeoutMs]
+ * @returns {Promise<boolean>}
+ */
+function checkTcpPort(host, port, timeoutMs = TCP_PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const socket = createConnection({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+/**
+ * Parse a Chromium `DevToolsActivePort` file payload safely.
+ * Returns null if the port or WebSocket browser path is malformed.
+ * @param {string} rawText
+ * @returns {{ port: number, wsPath: string, wsUrl: string } | null}
+ */
+export function parseDevToolsActivePort(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  const lines = rawText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) return null;
+  const portRaw = lines[0];
+  if (!/^\d{1,5}$/.test(portRaw)) return null;
+  const port = Number(portRaw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const wsPath = lines[1];
+  if (
+    wsPath.length > 256
+    || CONTROL_CHAR_RE.test(wsPath)
+    || wsPath.includes('..')
+    || !ACTIVE_PORT_WS_PATH_RE.test(wsPath)
+  ) {
+    return null;
+  }
+  const wsUrl = `ws://127.0.0.1:${port}${wsPath}`;
+  try {
+    return { port, wsPath, wsUrl: validateCdpEndpoint(wsUrl, { allowNonLoopback: false }) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Return standard platform-specific Chromium `DevToolsActivePort` file candidates.
+ * @returns {Array<{ browser: string, filePath: string }>}
+ */
+export function getDefaultDevToolsActivePortCandidates() {
+  const home = homedir();
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    return [
+      { browser: 'Google Chrome', filePath: path.join(localAppData, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort') },
+      { browser: 'Google Chrome Beta', filePath: path.join(localAppData, 'Google', 'Chrome Beta', 'User Data', 'DevToolsActivePort') },
+      { browser: 'Google Chrome Canary', filePath: path.join(localAppData, 'Google', 'Chrome SxS', 'User Data', 'DevToolsActivePort') },
+      { browser: 'Microsoft Edge', filePath: path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort') },
+      { browser: 'Chromium', filePath: path.join(localAppData, 'Chromium', 'User Data', 'DevToolsActivePort') },
+      { browser: 'Brave', filePath: path.join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'DevToolsActivePort') }
+    ];
+  }
+  if (process.platform === 'darwin') {
+    const appSupport = path.join(home, 'Library', 'Application Support');
+    return [
+      { browser: 'Google Chrome', filePath: path.join(appSupport, 'Google', 'Chrome', 'DevToolsActivePort') },
+      { browser: 'Google Chrome Beta', filePath: path.join(appSupport, 'Google', 'Chrome Beta', 'DevToolsActivePort') },
+      { browser: 'Google Chrome Canary', filePath: path.join(appSupport, 'Google', 'Chrome Canary', 'DevToolsActivePort') },
+      { browser: 'Microsoft Edge', filePath: path.join(appSupport, 'Microsoft Edge', 'DevToolsActivePort') },
+      { browser: 'Chromium', filePath: path.join(appSupport, 'Chromium', 'DevToolsActivePort') },
+      { browser: 'Brave', filePath: path.join(appSupport, 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort') }
+    ];
+  }
+  const configHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+  return [
+    { browser: 'Google Chrome', filePath: path.join(configHome, 'google-chrome', 'DevToolsActivePort') },
+    { browser: 'Google Chrome Beta', filePath: path.join(configHome, 'google-chrome-beta', 'DevToolsActivePort') },
+    { browser: 'Google Chrome Canary', filePath: path.join(configHome, 'google-chrome-unstable', 'DevToolsActivePort') },
+    { browser: 'Microsoft Edge', filePath: path.join(configHome, 'microsoft-edge', 'DevToolsActivePort') },
+    { browser: 'Chromium', filePath: path.join(configHome, 'chromium', 'DevToolsActivePort') },
+    { browser: 'Brave', filePath: path.join(configHome, 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort') }
+  ];
+}
+
+/**
+ * Auto-discover live local Chromium `DevToolsActivePort` WebSocket CDP endpoints.
+ * Skips stale files whose loopback TCP port is no longer listening.
+ * @param {{ candidates?: Array<{ browser: string, filePath: string }>, checkPort?: (host: string, port: number, timeoutMs?: number) => Promise<boolean> }} [options]
+ * @returns {Promise<Array<{ browser: string, port: number, wsPath: string, wsUrl: string, endpoint: string, activePortFile: string, source: 'devtools-active-port' }>>}
+ */
+export async function discoverLocalCdpEndpoints({
+  candidates = getDefaultDevToolsActivePortCandidates(),
+  checkPort = checkTcpPort
+} = {}) {
+  /** @type {Array<{ browser: string, port: number, wsPath: string, wsUrl: string, endpoint: string, activePortFile: string, source: 'devtools-active-port' }>} */
+  const found = [];
+  const seen = new Set();
+
+  for (const candidate of candidates) {
+    if (!candidate?.filePath) continue;
+    let raw = '';
+    try {
+      if (!existsSync(candidate.filePath)) continue;
+      raw = readFileSync(candidate.filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const parsed = parseDevToolsActivePort(raw);
+    if (!parsed || seen.has(parsed.wsUrl)) continue;
+    const alive = await checkPort('127.0.0.1', parsed.port, TCP_PROBE_TIMEOUT_MS).catch(() => false);
+    if (!alive) continue;
+    seen.add(parsed.wsUrl);
+    found.push({
+      browser: candidate.browser || 'Chromium',
+      port: parsed.port,
+      wsPath: parsed.wsPath,
+      wsUrl: parsed.wsUrl,
+      endpoint: parsed.wsUrl,
+      activePortFile: candidate.filePath,
+      source: 'devtools-active-port'
+    });
+  }
+
+  return found;
 }
 
 /**
@@ -412,9 +612,21 @@ function toolOk(content, details) {
 /**
  * Create a lazy CDP browser connection manager backed by `playwright-core`.
  *
- * @param {{ getConfig?: () => Record<string, any> | null | undefined, uploadsRoot?: string }} [options]
+ * @param {{
+ *   getConfig?: () => Record<string, any> | null | undefined,
+ *   uploadsRoot?: string,
+ *   discoverEndpoints?: () => Promise<Array<{ browser: string, port: number, wsPath: string, wsUrl: string, endpoint: string, activePortFile?: string, source: string }>>,
+ *   connectOverCDP?: (endpoint: string, options?: Record<string, any>) => Promise<any>,
+ *   checkPort?: (host: string, port: number, timeoutMs?: number) => Promise<boolean>
+ * }} [options]
  */
-export function createCdpManager({ getConfig, uploadsRoot } = {}) {
+export function createCdpManager({
+  getConfig,
+  uploadsRoot,
+  discoverEndpoints = discoverLocalCdpEndpoints,
+  connectOverCDP = (target, opts) => chromium.connectOverCDP(target, opts),
+  checkPort = checkTcpPort
+} = {}) {
   /** @type {import('playwright-core').Browser | null} */
   let browser = null;
   /** @type {string | null} */
@@ -443,6 +655,30 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
       return configured.trim();
     }
     return DEFAULT_CDP_ENDPOINT;
+  };
+
+  const isDefaultEndpointTarget = (explicitEndpoint, validatedOrigin) => {
+    const hasExplicit = typeof explicitEndpoint === 'string' && explicitEndpoint.trim().length > 0;
+    if (!hasExplicit) return validatedOrigin === DEFAULT_CDP_ENDPOINT;
+    return validatedOrigin === DEFAULT_CDP_ENDPOINT;
+  };
+
+  const matchDiscoveredEndpoint = async (validatedOrigin, { allowAnyPort = false } = {}) => {
+    const hp = parseEndpointHostPort(validatedOrigin);
+    if (!hp || !LOOPBACK_HOSTS.has(hp.host)) return null;
+    let discovered = [];
+    try {
+      discovered = await discoverEndpoints();
+    } catch {
+      discovered = [];
+    }
+    if (!Array.isArray(discovered) || discovered.length === 0) return null;
+    const samePort = discovered.find((item) => Number(item?.port) === hp.port && typeof item?.wsUrl === 'string');
+    if (samePort) return samePort;
+    if (allowAnyPort) {
+      return discovered.find((item) => typeof item?.wsUrl === 'string' && item.wsUrl.length > 0) || null;
+    }
+    return null;
   };
 
   const resolveAllowNonLoopback = () => {
@@ -567,6 +803,26 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
       };
     }
 
+    if (isWsCdpEndpoint(origin)) {
+      const hp = parseEndpointHostPort(origin);
+      const reachable = hp ? await checkPort(hp.host, hp.port, PROBE_TIMEOUT_MS).catch(() => false) : false;
+      return {
+        reachable,
+        endpoint: origin,
+        transport: 'ws',
+        source: 'explicit-ws',
+        autoDetected: false,
+        browser: null,
+        protocolVersion: null,
+        tabs: [],
+        connected: isConnected(),
+        activeTabIndex,
+        ...(reachable
+          ? { note: '已检测到直连 WebSocket CDP 端点。调用 cdp_connect 或点击「连接」时，浏览器可能会弹出「允许远程调试」确认框。' }
+          : { error: `Unable to reach TCP port for ${origin}` })
+      };
+    }
+
     const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
     const fetchJson = async (urlPath) => {
       const res = await fetch(`${origin}${urlPath}`, {
@@ -577,7 +833,9 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
       });
       if (!res.ok) {
         await res.body?.cancel?.().catch(() => {});
-        throw new Error(`HTTP ${res.status} from ${urlPath}`);
+        const httpErr = new Error(`HTTP ${res.status} from ${urlPath}`);
+        /** @type {any} */ (httpErr).httpStatus = res.status;
+        throw httpErr;
       }
       return res.json();
     };
@@ -589,6 +847,24 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
 
     if (versionSettled.status !== 'fulfilled') {
       const err = versionSettled.reason;
+      const isHttp404 = err?.httpStatus === 404;
+      const allowAnyPort = isDefaultEndpointTarget(endpoint, origin);
+      const discovered = await matchDiscoveredEndpoint(origin, { allowAnyPort });
+      if (discovered) {
+        return {
+          reachable: true,
+          endpoint: discovered.wsUrl,
+          transport: 'ws',
+          source: 'devtools-active-port',
+          autoDetected: true,
+          browser: discovered.browser || null,
+          protocolVersion: null,
+          tabs: [],
+          connected: isConnected(),
+          activeTabIndex,
+          note: AUTO_DETECTED_NOTE
+        };
+      }
       const errMsg = err?.name === 'TimeoutError'
         ? `Timed out after ${PROBE_TIMEOUT_MS}ms connecting to ${origin}`
         : (err instanceof Error ? err.message : String(err));
@@ -600,7 +876,9 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
         tabs: [],
         connected: isConnected(),
         activeTabIndex,
-        error: errMsg
+        error: isHttp404
+          ? `${errMsg}（新版 Chrome 的 /json/version 会返回 404，需通过 DevToolsActivePort 的 ws:// 地址连接）`
+          : errMsg
       };
     }
 
@@ -630,6 +908,9 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
     return {
       reachable: true,
       endpoint: origin,
+      transport: 'http',
+      source: 'http',
+      autoDetected: false,
       browser: browserName,
       protocolVersion,
       tabs,
@@ -665,14 +946,46 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
 
   const connect = async (endpoint) => {
     const rawEndpoint = resolveEndpointInput(endpoint);
-    const origin = validateCdpEndpoint(rawEndpoint, { allowNonLoopback: resolveAllowNonLoopback() });
+    const validated = validateCdpEndpoint(rawEndpoint, { allowNonLoopback: resolveAllowNonLoopback() });
+    let connectTarget = validated;
+    let connectSource = isWsCdpEndpoint(validated) ? 'explicit-ws' : 'http';
+    let connectTimeout = isWsCdpEndpoint(validated) ? WS_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS;
 
-    if (isConnected() && connectedEndpoint === origin) {
+    if (!isWsCdpEndpoint(validated)) {
+      // Check classic HTTP /json/version first; on Chrome 136+ (404) or default endpoint failure,
+      // fall back cleanly to the live local DevToolsActivePort WebSocket URL.
+      let httpOk = false;
+      try {
+        const res = await fetch(`${validated}/json/version`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(1_500)
+        });
+        httpOk = res.ok;
+        await res.body?.cancel?.().catch(() => {});
+      } catch {
+        httpOk = false;
+      }
+
+      if (!httpOk) {
+        const allowAnyPort = isDefaultEndpointTarget(endpoint, validated);
+        const discovered = await matchDiscoveredEndpoint(validated, { allowAnyPort });
+        if (discovered) {
+          connectTarget = discovered.wsUrl;
+          connectSource = 'devtools-active-port';
+          connectTimeout = WS_CONNECT_TIMEOUT_MS;
+        }
+      }
+    }
+
+    if (isConnected() && connectedEndpoint === connectTarget) {
       const tabs = await listTabs();
       return {
         connected: true,
         reused: true,
-        endpoint: origin,
+        endpoint: connectTarget,
+        source: connectSource,
         browserVersion,
         tabCount: tabs.length,
         activeTabIndex: tabs.length > 0 ? activeTabIndex : 0,
@@ -684,12 +997,12 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
       await disconnect();
     }
 
-    const nextBrowser = await chromium.connectOverCDP(origin, {
-      timeout: CONNECT_TIMEOUT_MS
+    const nextBrowser = await connectOverCDP(connectTarget, {
+      timeout: connectTimeout
     });
 
     browser = nextBrowser;
-    connectedEndpoint = origin;
+    connectedEndpoint = connectTarget;
     activeTabIndex = 0;
     try {
       browserVersion = nextBrowser.version();
@@ -707,7 +1020,8 @@ export function createCdpManager({ getConfig, uploadsRoot } = {}) {
     return {
       connected: true,
       reused: false,
-      endpoint: origin,
+      endpoint: connectTarget,
+      source: connectSource,
       browserVersion,
       tabCount: tabs.length,
       activeTabIndex: tabs.length > 0 ? activeTabIndex : 0,
@@ -871,12 +1185,12 @@ export function createCdpPack({ cdpManager, uploadsRoot } = {}) {
     {
       name: 'cdp_status',
       label: 'CDP Status',
-      description: 'Probe the Chrome DevTools Protocol (CDP) endpoint and report connection status and open browser tabs.',
-      promptSnippet: 'cdp_status: Probe CDP endpoint reachability, browser version, connection state, and tabs.',
+      description: 'Probe Chrome/Edge DevTools Protocol (CDP) reachability (auto-discovers local DevToolsActivePort on Chrome 136+ as well as http://127.0.0.1:9222) and report connection status and open tabs.',
+      promptSnippet: 'cdp_status: Auto-discover and probe local Chrome/Edge CDP endpoint, connection state, and tabs.',
       parameters: {
         type: 'object',
         properties: {
-          endpoint: { type: 'string', description: 'Optional CDP endpoint URL (default: http://127.0.0.1:9222).' }
+          endpoint: { type: 'string', description: 'Optional CDP endpoint URL (omit to auto-discover DevToolsActivePort or http://127.0.0.1:9222).' }
         },
         additionalProperties: false
       },
@@ -885,13 +1199,16 @@ export function createCdpPack({ cdpManager, uploadsRoot } = {}) {
         const status = manager.getStatus();
         const lines = [];
         if (probeResult.reachable) {
-          lines.push(`CDP reachable at ${probeResult.endpoint}`);
+          lines.push(`CDP reachable at ${probeResult.endpoint}${probeResult.autoDetected ? ' (auto-detected via DevToolsActivePort)' : ''}`);
           if (probeResult.browser) lines.push(`Browser: ${probeResult.browser}`);
           if (probeResult.protocolVersion) lines.push(`Protocol: ${probeResult.protocolVersion}`);
           lines.push(`Connected: ${status.connected ? 'yes' : 'no'} (activeTabIndex: ${status.activeTabIndex})`);
           lines.push(`Tabs: ${probeResult.tabs.length}`);
           for (const tab of probeResult.tabs.slice(0, 20)) {
             lines.push(`  [${tab.index}] ${tab.title || '(untitled)'} — ${tab.url}`);
+          }
+          if (probeResult.note) {
+            lines.push(`Note: ${probeResult.note}`);
           }
           if (probeResult.error) {
             lines.push(`Note: ${probeResult.error}`);
@@ -1269,12 +1586,12 @@ export function createCdpPack({ cdpManager, uploadsRoot } = {}) {
     {
       name: 'cdp_connect',
       label: 'CDP Connect',
-      description: 'Attach to a running Chrome/Edge browser via the loopback CDP endpoint (does not launch or kill the browser).',
-      promptSnippet: 'cdp_connect: Attach to Chrome/Edge over CDP (optional endpoint, tabIndex).',
+      description: 'Attach to a running Chrome/Edge browser via CDP. Automatically discovers local DevToolsActivePort (Chrome 136+ `chrome://inspect/#remote-debugging`) or connects to http://127.0.0.1:9222 without killing the browser.',
+      promptSnippet: 'cdp_connect: Auto-discover and attach to Chrome/Edge over CDP (optional endpoint, tabIndex).',
       parameters: {
         type: 'object',
         properties: {
-          endpoint: { type: 'string', description: 'Optional CDP endpoint URL (default: http://127.0.0.1:9222).' },
+          endpoint: { type: 'string', description: 'Optional CDP endpoint URL (omit to auto-discover DevToolsActivePort or http://127.0.0.1:9222).' },
           tabIndex: { type: 'number', description: 'Optional 0-based tab index to select after connecting.' }
         },
         additionalProperties: false

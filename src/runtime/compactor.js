@@ -407,7 +407,7 @@ export function shouldAutoCompact({
   contextWindowTokens = 128000,
   compactThreshold = 0,
   compactRatio = 0.78,
-  maxMessages = 60
+  maxMessages = 240
 } = {}) {
   const msgList = Array.isArray(messages) ? messages : [];
   const messageCount = msgList.length;

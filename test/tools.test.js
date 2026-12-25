@@ -367,7 +367,7 @@ describe('createTools & ExtensionHost', () => {
   it('filters packs via enabledPacks while keeping core 4 tools always registered', () => {
     assert.deepEqual(AVAILABLE_PACKS, ['files', 'web', 'data', 'cs-demo', 'coding', 'intel', 'cdp']);
     const allTools = createTools({ workspaceRoot: tmpdir(), enabledPacks: 'all' });
-    assert.equal(allTools.tools.length, 58);
+    assert.equal(allTools.tools.length, 59);
     assert.equal(allTools.registry.has('apply_patch'), true);
     assert.equal(allTools.registry.has('view_image'), true);
     assert.equal(allTools.registry.has('save_memory'), false);

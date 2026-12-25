@@ -1597,10 +1597,10 @@ export function initSettingsModals({
     launchBox.className = 'agent-form-card';
     const launchTitle = document.createElement('div');
     launchTitle.className = 'settings-section-title';
-    launchTitle.textContent = '启动浏览器调试端口命令';
+    launchTitle.textContent = '启用浏览器远程调试（推荐免配置）';
     const launchHint = document.createElement('div');
     launchHint.className = 'agent-modal-meta';
-    launchHint.textContent = '在 PowerShell 中运行以下命令启动独立调试窗口，再点击「连接」：';
+    launchHint.textContent = '推荐：在 Chrome 地址栏打开 chrome://inspect/#remote-debugging（Edge 为 edge://inspect/#remote-debugging）开启远程调试，Q 会自动发现 DevToolsActivePort，无需手填地址。如需旧版 HTTP 调试端口，也可在 PowerShell 运行以下命令：';
     const cmdList = document.createElement('div');
     cmdList.className = 'cdp-cmd-list';
 
@@ -1675,6 +1675,10 @@ export function initSettingsModals({
         const browserPart = nextStatus.browser ? ` · ${nextStatus.browser}` : '';
         statusBadge.className = 'agent-status-pill is-ok';
         statusBadge.textContent = `已连接${browserPart} · ${nextStatus.tabCount} 个标签页`;
+      } else if (nextStatus.reachable && nextStatus.autoDetected) {
+        const browserPart = nextStatus.browser ? ` · ${nextStatus.browser}` : '';
+        statusBadge.className = 'agent-status-pill is-warn';
+        statusBadge.textContent = `已自动发现${browserPart} · 待连接`;
       } else if (nextStatus.reachable) {
         statusBadge.className = 'agent-status-pill is-warn';
         statusBadge.textContent = '未连接 · 调试端口可达';
@@ -1687,9 +1691,15 @@ export function initSettingsModals({
 
       if (nextStatus.error) {
         errorEl.hidden = false;
+        errorEl.className = 'agent-error-text cdp-error-text';
         errorEl.textContent = nextStatus.error;
+      } else if (nextStatus.note && !nextStatus.connected) {
+        errorEl.hidden = false;
+        errorEl.className = 'agent-modal-meta cdp-error-text';
+        errorEl.textContent = nextStatus.note;
       } else {
         errorEl.hidden = true;
+        errorEl.className = 'agent-error-text cdp-error-text';
         errorEl.textContent = '';
       }
 
@@ -1794,10 +1804,12 @@ export function initSettingsModals({
         empty.className = 'agent-modal-empty';
         if (nextStatus.connected) {
           empty.textContent = '已连接，当前没有打开的网页标签页';
+        } else if (nextStatus.reachable && nextStatus.autoDetected) {
+          empty.textContent = '已自动发现本机浏览器 DevToolsActivePort，点击「连接」并在浏览器中点击允许后查看标签页';
         } else if (nextStatus.reachable) {
           empty.textContent = '调试端口可达，暂无可见标签页';
         } else {
-          empty.textContent = '启动带远程调试端口的 Chrome 或 Edge 后，点击「刷新」查看标签页';
+          empty.textContent = '开启 chrome://inspect/#remote-debugging 或启动带远程调试端口的 Chrome / Edge 后，点击「刷新」查看标签页';
         }
         tabsContainer.appendChild(empty);
       }

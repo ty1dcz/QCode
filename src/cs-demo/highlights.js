@@ -1,7 +1,9 @@
 /**
- * Deterministic CS2 highlight detection and storyboard/EDL generation.
+ * Deterministic CS2 highlight & lowlight detection and storyboard/EDL generation.
  * Zero external dependencies — pure Node ESM.
  */
+
+import * as mapData from './map-data.js';
 
 const ROUND_EPS = 1e-6;
 
@@ -54,8 +56,88 @@ function normalizeTypeFilter(rawType) {
     CLUTCH_DEFUSE: 'DEFUSE',
     OPENING: 'ENTRY',
     FIRST_KILL: 'ENTRY',
+    ECO_ROUND: 'ECO',
+    ECOWIN: 'ECO_WIN',
+    PISTOL_ROUND: 'PISTOL',
+    FLASHASSIST: 'FLASH_ASSIST',
+    TK: 'TEAM_KILL',
+    TEAMKILL: 'TEAM_KILL',
+    TEAM_FLASH: 'TEAM_FLASH',
+    TEAMFLASH: 'TEAM_FLASH',
+    FLASH_TEAM: 'TEAM_FLASH',
+    SELF: 'SUICIDE',
+    SELF_KILL: 'SUICIDE',
+    DEFUSE_MISS: 'NEAR_DEFUSE',
+    NEAR_DEFUSE_MISS: 'NEAR_DEFUSE',
+    MISS: 'WHIFF',
+    AIRBALL: 'WHIFF',
+    TEAM_DMG: 'TEAM_DAMAGE',
+    FF: 'TEAM_DAMAGE',
+    FRIENDLY_FIRE: 'TEAM_DAMAGE',
+    OPENING_DEATH: 'FIRST_DEATH',
   };
   return aliases[key] || key;
+}
+
+/**
+ * Safely resolve map metadata via `map-data.js`.
+ * @param {string} mapName
+ * @returns {object | null}
+ */
+function safeGetMapMeta(mapName) {
+  if (!mapName || typeof mapData.getMapMeta !== 'function') return null;
+  try {
+    return mapData.getMapMeta(mapName) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely resolve a CS2 callout `{ name, zh, label, source }` for a kill event.
+ * Guards against concurrent upgrades to `map-data.js`.
+ * @param {object | null} mapMeta
+ * @param {object | null | undefined} kill
+ * @param {boolean} [preferVictim=false]
+ * @returns {{ name: string, zh: string, label: string, source: string } | null}
+ */
+function resolveClipCallout(mapMeta, kill, preferVictim = false) {
+  if (!kill || typeof mapData.resolveCallout !== 'function') return null;
+  const x = preferVictim
+    ? (kill.victimX ?? kill.attackerX ?? null)
+    : (kill.attackerX ?? kill.victimX ?? null);
+  const y = preferVictim
+    ? (kill.victimY ?? kill.attackerY ?? null)
+    : (kill.attackerY ?? kill.victimY ?? null);
+  const z = preferVictim
+    ? (kill.victimZ ?? kill.attackerZ ?? null)
+    : (kill.attackerZ ?? kill.victimZ ?? null);
+  const placeName = preferVictim
+    ? (kill.victimPlace || kill.attackerPlace || null)
+    : (kill.attackerPlace || kill.victimPlace || null);
+  try {
+    return mapData.resolveCallout(mapMeta, x, y, z, placeName) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a CS2 callout using raw coordinates / site fallback when no kill object applies.
+ * @param {object | null} mapMeta
+ * @param {number | null} x
+ * @param {number | null} y
+ * @param {number | null} z
+ * @param {string | null} placeName
+ * @returns {{ name: string, zh: string, label: string, source: string } | null}
+ */
+function resolvePointCallout(mapMeta, x, y, z, placeName) {
+  if (typeof mapData.resolveCallout !== 'function') return null;
+  try {
+    return mapData.resolveCallout(mapMeta, x, y, z, placeName) || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -500,7 +582,60 @@ function formatClipText(cand, mapName) {
   const weaponStr = weapons.length > 0 ? weapons.slice(0, 2).join(' / ') : 'UTILITY';
   const hsStr = cand.headshotCount > 0 ? ` · ${cand.headshotCount} HS` : '';
   const mapStr = mapName ? ` · ${mapName}` : '';
-  const subtitle = `${cand.team}${mapStr} · ${weaponStr}${hsStr} · Score ${cand.score}`;
+  const calloutStr = cand.callout?.label ? ` · ${cand.callout.label}` : '';
+  const subtitle = `${cand.team}${mapStr}${calloutStr} · ${weaponStr}${hsStr} · Score ${cand.score}`;
+  return { title, subtitle };
+}
+
+/**
+ * Format a crisp bilingual Chinese/English lowlight title and subtitle.
+ * @param {object} cand
+ * @param {string} mapName
+ * @returns {{ title: string, subtitle: string }}
+ */
+function formatLowlightText(cand, mapName) {
+  const tags = cand.tags;
+  const parts = [];
+  if (tags.includes('TEAM_KILL')) parts.push('误杀队友 (TK)');
+  if (tags.includes('SUICIDE')) {
+    const suicideKill = cand.kills.find((k) => k.isSuicide);
+    const w = String(suicideKill?.weapon || '').toLowerCase();
+    if (w === 'world' || w === 'fall') parts.push('摔死/自杀');
+    else if (w === 'hegrenade') parts.push('自爆');
+    else if (w === 'molotov' || w === 'incgrenade' || w === 'inferno') parts.push('自烧');
+    else parts.push('自爆/自烧');
+  }
+  if (tags.includes('NEAR_DEFUSE') && cand.nearDefuseMiss) {
+    const reqSec = cand.nearDefuseMiss.hasKit ? 5 : 10;
+    const secBefore = Number(cand.nearDefuseMiss.secBeforeExplode) || 0;
+    if (secBefore < reqSec) {
+      parts.push(`差${roundTo(Math.max(0.1, reqSec - secBefore), 1).toFixed(1)}秒没拆掉`);
+    } else {
+      parts.push(`爆前${secBefore.toFixed(1)}秒拆包失败`);
+    }
+  }
+  if (tags.includes('TEAM_FLASH')) {
+    parts.push('全白闪队友');
+  }
+  if (tags.includes('WHIFF') && cand.whiffInfo) {
+    parts.push(`空枪马枪 (${cand.whiffInfo.shots}发${cand.whiffInfo.damage}伤)`);
+  }
+  if (tags.includes('TEAM_DAMAGE') && cand.teamDamageAmount > 0) {
+    parts.push(`友伤${Math.round(cand.teamDamageAmount)}血`);
+  }
+  if (tags.includes('FIRST_DEATH')) {
+    parts.push('白给首死');
+  }
+  if (parts.length === 0) parts.push('下饭失误');
+
+  const title = `R${cand.roundNum} · ${cand.playerName} · ${parts.slice(0, 2).join(' + ')}`;
+  const weapons = [...new Set(cand.kills.map((k) => formatWeaponLabel(k.weapon)).filter(Boolean))];
+  const weaponStr = weapons.length > 0
+    ? weapons.slice(0, 2).join(' / ')
+    : (tags.includes('NEAR_DEFUSE') ? 'C4' : 'UTILITY');
+  const mapStr = mapName ? ` · ${mapName}` : '';
+  const calloutStr = cand.callout?.label ? ` · ${cand.callout.label}` : '';
+  const subtitle = `${cand.team}${mapStr}${calloutStr} · ${weaponStr} · Fail ${cand.score}`;
   return { title, subtitle };
 }
 
@@ -533,6 +668,10 @@ function formatClipText(cand, mapName) {
  * }}
  */
 export function detectHighlights(parsedDemo, options = {}) {
+  if (options?.mode === 'lowlights') {
+    return detectLowlights(parsedDemo, options);
+  }
+
   const {
     player,
     minKills = 1,
@@ -551,6 +690,7 @@ export function detectHighlights(parsedDemo, options = {}) {
 
   const tickrate = Number(parsedDemo?.header?.tickrate) > 0 ? Number(parsedDemo.header.tickrate) : 64;
   const mapName = parsedDemo?.header?.mapName || '';
+  const mapMeta = safeGetMapMeta(mapName);
   const allPlayers = Array.isArray(parsedDemo?.players) ? parsedDemo.players : [];
   const allRounds = Array.isArray(parsedDemo?.rounds) ? parsedDemo.rounds : [];
   const allKills = Array.isArray(parsedDemo?.kills) ? parsedDemo.kills : [];
@@ -742,9 +882,33 @@ export function detectHighlights(parsedDemo, options = {}) {
           headshotCount += 1;
           score += 4;
         }
+        if (k.assistedflash) {
+          score += 6;
+          tags.add('FLASH_ASSIST');
+        }
         if (k.isFirstKill) {
           score += 8;
           tags.add('ENTRY');
+        }
+      }
+
+      if (round.isPistol) {
+        tags.add('PISTOL');
+      }
+
+      if (round.economy) {
+        const teamBuyType =
+          team === 'CT' ? round.economy.ctRoundType : team === 'T' ? round.economy.tRoundType : null;
+        const enemyBuyType =
+          team === 'CT' ? round.economy.tRoundType : team === 'T' ? round.economy.ctRoundType : null;
+        if (
+          (teamBuyType === 'ECO' || teamBuyType === 'FORCE') &&
+          enemyBuyType === 'FULL_BUY' &&
+          (round.winnerTeam === team || killCount >= 2)
+        ) {
+          score += 15;
+          tags.add('ECO');
+          if (round.winnerTeam === team) tags.add('ECO_WIN');
         }
       }
 
@@ -825,6 +989,7 @@ export function detectHighlights(parsedDemo, options = {}) {
         durationSec = roundTo(Math.max(0.5, (endTick - startTick) / tickrate), 2);
       }
 
+      const callout = resolveClipCallout(mapMeta, kills[0] || null, false);
       const tagList = [...tags];
       const cand = {
         id: `r${roundNum}_${steamId.slice(-6)}_${startTick}`,
@@ -848,6 +1013,7 @@ export function detectHighlights(parsedDemo, options = {}) {
         durationSec,
         focusTicks,
         kills,
+        ...(callout ? { callout } : {}),
         ...(segments ? { segments } : {}),
       };
       const formatted = formatClipText(cand, mapName);
@@ -928,12 +1094,405 @@ export function detectHighlights(parsedDemo, options = {}) {
     durationSec: c.durationSec,
     focusTicks: c.focusTicks,
     kills: c.kills,
+    ...(c.callout ? { callout: c.callout } : {}),
     ...(Array.isArray(c.segments) && c.segments.length > 1 ? { segments: c.segments } : {}),
+    mode: 'highlights',
   }));
 
   return {
+    mode: 'highlights',
     clips,
     summary: {
+      mode: 'highlights',
+      totalCandidates: candidates.length,
+      selectedCount: clips.length,
+      totalDurationSec: roundTo(
+        clips.reduce((sum, c) => sum + c.durationSec, 0),
+        2
+      ),
+    },
+  };
+}
+
+/**
+ * Detect and deterministically score lowlight / fail clips (下饭集锦) from a
+ * `parseDemoSummary()` result using the same filter and output contract as
+ * `detectHighlights()`.
+ *
+ * @param {object} parsedDemo
+ * @param {object} [options={}]
+ * @param {string} [options.player] - Filter by exact SteamID64 OR case-insensitive name substring.
+ * @param {number} [options.minKills=0] - Treated as minimum fail incidents per clip (default `0`).
+ * @param {string[] | string} [options.types] - Optional tag filter list (e.g. `['tk', 'whiff', 'team_flash']`).
+ * @param {number} [options.maxClips=8]
+ * @param {number} [options.preRollSec=4]
+ * @param {number} [options.postRollSec=3]
+ * @param {number} [options.maxClipSec=35]
+ * @param {number} [options.maxTotalSec=180]
+ * @returns {{
+ *   mode: 'lowlights',
+ *   clips: object[],
+ *   summary: { mode: 'lowlights', totalCandidates: number, selectedCount: number, totalDurationSec: number }
+ * }}
+ */
+export function detectLowlights(parsedDemo, options = {}) {
+  const {
+    player,
+    minKills = 0,
+    types,
+    maxClips = 8,
+    preRollSec = 4,
+    postRollSec = 3,
+    maxClipSec = 35,
+    maxTotalSec = 180,
+  } = options || {};
+
+  const tickrate = Number(parsedDemo?.header?.tickrate) > 0 ? Number(parsedDemo.header.tickrate) : 64;
+  const mapName = parsedDemo?.header?.mapName || '';
+  const mapMeta = safeGetMapMeta(mapName);
+  const allPlayers = Array.isArray(parsedDemo?.players) ? parsedDemo.players : [];
+  const allRounds = Array.isArray(parsedDemo?.rounds) ? parsedDemo.rounds : [];
+  const allKills = Array.isArray(parsedDemo?.kills) ? parsedDemo.kills : [];
+  const allTeamDamageEvents = Array.isArray(parsedDemo?.teamDamageEvents) ? parsedDemo.teamDamageEvents : [];
+  const allNearDefuseMisses = Array.isArray(parsedDemo?.nearDefuseMisses) ? parsedDemo.nearDefuseMisses : [];
+  const allBombEvents = Array.isArray(parsedDemo?.bombEvents) ? parsedDemo.bombEvents : [];
+
+  const preRollTicks = Math.max(0, Math.round(preRollSec * tickrate));
+  const postRollTicks = Math.max(0, Math.round(postRollSec * tickrate));
+  const maxClipTicks = Math.max(Math.round(tickrate), Math.round(maxClipSec * tickrate));
+
+  const endTeamBySteamId = new Map();
+  const playerNameBySteamId = new Map();
+  const userIdBySteamId = new Map();
+  for (const p of allPlayers) {
+    if (!p?.steamId) continue;
+    endTeamBySteamId.set(p.steamId, p.team);
+    playerNameBySteamId.set(p.steamId, p.name || p.steamId);
+    if (Number.isInteger(p.userId) && p.userId >= 0) {
+      userIdBySteamId.set(p.steamId, p.userId);
+    }
+  }
+
+  const playerFilter = typeof player === 'string' && player.trim() ? player.trim() : null;
+  const playerFilterLower = playerFilter ? playerFilter.toLowerCase() : null;
+  const matchesPlayer = (steamId, name) => {
+    if (!playerFilter) return true;
+    if (steamId === playerFilter) return true;
+    if (name && name.toLowerCase().includes(playerFilterLower)) return true;
+    return false;
+  };
+
+  const normalizedTypes = typeof types === 'string'
+    ? types.split(',').map((s) => s.trim()).filter(Boolean)
+    : Array.isArray(types) ? types : [];
+  const typeSet =
+    normalizedTypes.length > 0
+      ? new Set(normalizedTypes.map(normalizeTypeFilter).filter(Boolean))
+      : null;
+
+  const roundMap = new Map();
+  for (const r of allRounds) {
+    if (isLiveRound(r)) roundMap.set(r.roundNum, r);
+  }
+
+  const deathsByRound = new Map();
+  for (const k of allKills) {
+    if (!roundMap.has(k.roundNum)) continue;
+    if (!deathsByRound.has(k.roundNum)) deathsByRound.set(k.roundNum, []);
+    deathsByRound.get(k.roundNum).push(k);
+  }
+
+  const teamDmgByRound = new Map();
+  for (const inc of allTeamDamageEvents) {
+    if (!roundMap.has(inc.roundNum)) continue;
+    if (!teamDmgByRound.has(inc.roundNum)) teamDmgByRound.set(inc.roundNum, []);
+    teamDmgByRound.get(inc.roundNum).push(inc);
+  }
+
+  const ndmByRound = new Map();
+  for (const ndm of allNearDefuseMisses) {
+    if (!roundMap.has(ndm.roundNum)) continue;
+    if (!ndmByRound.has(ndm.roundNum)) ndmByRound.set(ndm.roundNum, ndm);
+  }
+
+  const bombByRound = new Map();
+  for (const b of allBombEvents) {
+    if (!roundMap.has(b.roundNum)) continue;
+    if (!bombByRound.has(b.roundNum)) bombByRound.set(b.roundNum, []);
+    bombByRound.get(b.roundNum).push(b);
+  }
+
+  const minIncidents = Math.max(0, Number(minKills) || 0);
+  const candidates = [];
+
+  for (const [roundNum, round] of roundMap.entries()) {
+    const roundDeaths = deathsByRound.get(roundNum) || [];
+    const roundTeamDmg = teamDmgByRound.get(roundNum) || [];
+    const roundBombEvents = bombByRound.get(roundNum) || [];
+    const ndm = round.nearDefuseMiss || ndmByRound.get(roundNum) || null;
+
+    /** @type {Map<string, object>} */
+    const bucketByPlayer = new Map();
+    const ensureBucket = (steamId, playerName, team) => {
+      if (!steamId) return null;
+      if (!bucketByPlayer.has(steamId)) {
+        bucketByPlayer.set(steamId, {
+          roundNum,
+          playerSteamId: steamId,
+          playerName: playerName || playerNameBySteamId.get(steamId) || steamId,
+          team: team && team !== 'UNKNOWN' ? team : (endTeamBySteamId.get(steamId) || 'UNKNOWN'),
+          score: 0,
+          incidentCount: 0,
+          tags: new Set(),
+          focusTicks: [],
+          kills: [],
+          nearDefuseMiss: null,
+          whiffInfo: null,
+          teamDamageAmount: 0,
+          calloutKill: null,
+          calloutPreferVictim: false,
+          calloutPoint: null,
+        });
+      }
+      return bucketByPlayer.get(steamId);
+    };
+
+    const tkPairs = new Set();
+
+    for (const k of roundDeaths) {
+      if (k.isTeamKill && k.attackerSteamId) {
+        const b = ensureBucket(k.attackerSteamId, k.attackerName, k.attackerTeam);
+        b.score += 70;
+        b.incidentCount += 1;
+        b.tags.add('TEAM_KILL');
+        b.focusTicks.push(k.tick);
+        b.kills.push(k);
+        if (!b.calloutKill) {
+          b.calloutKill = k;
+          b.calloutPreferVictim = false;
+        }
+        tkPairs.add(`${k.attackerSteamId}:${k.victimSteamId}`);
+      } else if (k.isSuicide && k.victimSteamId) {
+        const b = ensureBucket(k.victimSteamId, k.victimName, k.victimTeam);
+        b.score += 65;
+        b.incidentCount += 1;
+        b.tags.add('SUICIDE');
+        b.focusTicks.push(k.tick);
+        b.kills.push(k);
+        if (!b.calloutKill) {
+          b.calloutKill = k;
+          b.calloutPreferVictim = true;
+        }
+      } else if (isFragKill(k)) {
+        if (k.victimWasFlashedByTeammate && k.teamFlasherSteamId) {
+          const b = ensureBucket(k.teamFlasherSteamId, k.teamFlasherName, k.victimTeam);
+          b.score += 50;
+          b.incidentCount += 1;
+          b.tags.add('TEAM_FLASH');
+          b.focusTicks.push(k.tick);
+          b.kills.push(k);
+          if (!b.calloutKill) {
+            b.calloutKill = k;
+            b.calloutPreferVictim = true;
+          }
+        }
+        if ((k.victimShotsInDuel ?? 0) >= 5 && (k.victimDamageInDuel ?? 0) <= 25 && k.victimSteamId) {
+          const b = ensureBucket(k.victimSteamId, k.victimName, k.victimTeam);
+          b.score += 45;
+          b.incidentCount += 1;
+          b.tags.add('WHIFF');
+          b.focusTicks.push(k.tick);
+          b.kills.push(k);
+          const shots = Number(k.victimShotsInDuel) || 0;
+          const damage = Math.round(Number(k.victimDamageInDuel) || 0);
+          if (!b.whiffInfo || shots > b.whiffInfo.shots) {
+            b.whiffInfo = { shots, damage };
+          }
+          if (!b.calloutKill) {
+            b.calloutKill = k;
+            b.calloutPreferVictim = true;
+          }
+        }
+        if (k.isFirstKill && (k.victimDamageInDuel ?? 0) === 0 && k.victimSteamId) {
+          const b = ensureBucket(k.victimSteamId, k.victimName, k.victimTeam);
+          b.score += 25;
+          b.incidentCount += 1;
+          b.tags.add('FIRST_DEATH');
+          b.focusTicks.push(k.tick);
+          if (!b.kills.includes(k)) b.kills.push(k);
+          if (!b.calloutKill) {
+            b.calloutKill = k;
+            b.calloutPreferVictim = true;
+          }
+        }
+      }
+    }
+
+    if (ndm && ndm.playerSteamId) {
+      const b = ensureBucket(ndm.playerSteamId, ndm.playerName, 'CT');
+      b.score += 60;
+      b.incidentCount += 1;
+      b.tags.add('NEAR_DEFUSE');
+      b.focusTicks.push(ndm.tick);
+      if (Number.isFinite(ndm.explodeTick)) b.focusTicks.push(ndm.explodeTick);
+      b.nearDefuseMiss = ndm;
+      const planted = roundBombEvents.find((ev) => ev.type === 'planted');
+      if (!b.calloutPoint) {
+        b.calloutPoint = {
+          x: planted?.x ?? null,
+          y: planted?.y ?? null,
+          z: planted?.z ?? null,
+          placeName: ndm.site ? `Bombsite${ndm.site}` : null,
+        };
+      }
+    }
+
+    for (const inc of roundTeamDmg) {
+      if ((Number(inc.damage) || 0) < 40) continue;
+      if (tkPairs.has(`${inc.attackerSteamId}:${inc.victimSteamId}`)) continue;
+      const b = ensureBucket(inc.attackerSteamId, inc.attackerName, inc.attackerTeam);
+      b.score += 35;
+      b.incidentCount += 1;
+      b.tags.add('TEAM_DAMAGE');
+      b.teamDamageAmount += Number(inc.damage) || 0;
+      b.focusTicks.push(inc.endTick ?? inc.tick);
+    }
+
+    for (const b of bucketByPlayer.values()) {
+      if (b.score <= 0 || b.focusTicks.length === 0) continue;
+      if (!matchesPlayer(b.playerSteamId, b.playerName)) continue;
+      if (minIncidents > 0 && b.incidentCount < minIncidents) continue;
+
+      if (typeSet) {
+        let matched = false;
+        for (const t of b.tags) {
+          if (typeSet.has(t)) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      const focusTicks = [...new Set(b.focusTicks)].sort((a, c) => a - c);
+      const { startTick, endTick } = computeClipBounds(
+        focusTicks,
+        round,
+        preRollTicks,
+        postRollTicks,
+        maxClipTicks,
+        Boolean(b.nearDefuseMiss)
+      );
+      const startSec = roundTo(startTick / tickrate, 2);
+      const endSec = roundTo(endTick / tickrate, 2);
+      const durationSec = roundTo(Math.max(0.5, (endTick - startTick) / tickrate), 2);
+      const uniqueKills = [...new Set(b.kills)].sort((a, c) => a.tick - c.tick);
+      const callout = b.calloutKill
+        ? resolveClipCallout(mapMeta, b.calloutKill, b.calloutPreferVictim)
+        : (b.calloutPoint
+          ? resolvePointCallout(
+              mapMeta,
+              b.calloutPoint.x,
+              b.calloutPoint.y,
+              b.calloutPoint.z,
+              b.calloutPoint.placeName
+            )
+          : null);
+
+      const cand = {
+        id: `ll_r${roundNum}_${b.playerSteamId.slice(-6)}_${startTick}`,
+        rank: 0,
+        score: b.score,
+        roundNum,
+        playerSteamId: b.playerSteamId,
+        userId: userIdBySteamId.has(b.playerSteamId) ? userIdBySteamId.get(b.playerSteamId) : null,
+        playerName: b.playerName,
+        team: b.team,
+        killCount: uniqueKills.length,
+        incidentCount: b.incidentCount,
+        tags: [...b.tags],
+        title: '',
+        subtitle: '',
+        startTick,
+        endTick,
+        startSec,
+        endSec,
+        durationSec,
+        focusTicks,
+        kills: uniqueKills,
+        nearDefuseMiss: b.nearDefuseMiss,
+        whiffInfo: b.whiffInfo,
+        teamDamageAmount: b.teamDamageAmount,
+        ...(callout ? { callout } : {}),
+      };
+      const formatted = formatLowlightText(cand, mapName);
+      cand.title = formatted.title;
+      cand.subtitle = formatted.subtitle;
+      candidates.push(cand);
+    }
+  }
+
+  candidates.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.incidentCount - a.incidentCount ||
+      a.roundNum - b.roundNum ||
+      a.startTick - b.startTick
+  );
+
+  const selected = [];
+  let totalDurationSec = 0;
+
+  for (const cand of candidates) {
+    if (selected.length >= maxClips) break;
+
+    let duplicateOverlap = false;
+    for (const prev of selected) {
+      if (prev.roundNum !== cand.roundNum) continue;
+      const overlap = Math.min(prev.endTick, cand.endTick) - Math.max(prev.startTick, cand.startTick);
+      if (overlap <= 0) continue;
+      const shorter = Math.min(prev.endTick - prev.startTick, cand.endTick - cand.startTick);
+      if (shorter > 0 && overlap / shorter > 0.55) {
+        duplicateOverlap = true;
+        break;
+      }
+    }
+    if (duplicateOverlap) continue;
+    if (selected.length > 0 && totalDurationSec + cand.durationSec > maxTotalSec) continue;
+
+    selected.push(cand);
+    totalDurationSec = roundTo(totalDurationSec + cand.durationSec, 2);
+  }
+
+  const clips = selected.map((c, idx) => ({
+    id: c.id,
+    rank: idx + 1,
+    score: c.score,
+    roundNum: c.roundNum,
+    playerSteamId: c.playerSteamId,
+    userId: c.userId,
+    playerName: c.playerName,
+    team: c.team,
+    killCount: c.killCount,
+    tags: c.tags,
+    title: c.title,
+    subtitle: c.subtitle,
+    startTick: c.startTick,
+    endTick: c.endTick,
+    startSec: c.startSec,
+    endSec: c.endSec,
+    durationSec: c.durationSec,
+    focusTicks: c.focusTicks,
+    kills: c.kills,
+    ...(c.callout ? { callout: c.callout } : {}),
+    mode: 'lowlights',
+  }));
+
+  return {
+    mode: 'lowlights',
+    clips,
+    summary: {
+      mode: 'lowlights',
       totalCandidates: candidates.length,
       selectedCount: clips.length,
       totalDurationSec: roundTo(
@@ -954,6 +1513,9 @@ export function detectHighlights(parsedDemo, options = {}) {
 export function buildStoryboard(parsedDemo, highlights) {
   const clips = Array.isArray(highlights?.clips) ? highlights.clips : [];
   const allBombEvents = Array.isArray(parsedDemo?.bombEvents) ? parsedDemo.bombEvents : [];
+  const allRounds = Array.isArray(parsedDemo?.rounds) ? parsedDemo.rounds : [];
+  const roundMap = new Map(allRounds.map((r) => [r.roundNum, r]));
+  const mode = highlights?.mode || 'highlights';
 
   let cursorSec = 0;
   const segments = clips.map((clip, index) => {
@@ -964,6 +1526,7 @@ export function buildStoryboard(parsedDemo, highlights) {
     const bombEvents = allBombEvents.filter(
       (b) => b.roundNum === clip.roundNum && b.tick >= clip.startTick && b.tick <= clip.endTick
     );
+    const round = roundMap.get(clip.roundNum);
 
     return {
       order: index + 1,
@@ -990,6 +1553,8 @@ export function buildStoryboard(parsedDemo, highlights) {
       transitionOut: 'fade',
       focusTicks: clip.focusTicks,
       kills: clip.kills,
+      ...(clip.callout ? { callout: clip.callout } : {}),
+      ...(round?.economy ? { economy: round.economy } : {}),
       ...(Array.isArray(clip.segments) && clip.segments.length > 1 ? { subSegments: clip.segments } : {}),
       bombEvents,
     };
@@ -997,6 +1562,7 @@ export function buildStoryboard(parsedDemo, highlights) {
 
   return {
     version: 1,
+    mode,
     generatedAt: new Date().toISOString(),
     order: 'ranked',
     demo: {
@@ -1011,6 +1577,7 @@ export function buildStoryboard(parsedDemo, highlights) {
       totalKills: parsedDemo?.stats?.totalKills ?? 0,
     },
     summary: {
+      mode,
       totalCandidates: highlights?.summary?.totalCandidates ?? clips.length,
       selectedCount: clips.length,
       totalDurationSec: roundTo(cursorSec, 2),

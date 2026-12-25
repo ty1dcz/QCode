@@ -4,6 +4,10 @@ import {
   detectCsDemoEnv,
   pickBestEncoder,
   listAvailableDemos,
+  listDemoArchives,
+  extractDemoArchive,
+  enrichAndSearchDemos,
+  upsertDemoMeta,
   listAvailableBgms,
   listBgmComposeStyles,
   analyzeStoryboardForBgm,
@@ -115,7 +119,12 @@ function resolveSafeDemoPath(demoPath, workspaceRoot) {
     return {
       path: realTarget,
       realPath: realTarget,
-      source: discoveredMatch.source === 'steam' ? 'steam' : 'workspace',
+      source: discoveredMatch.source === 'steam'
+        ? 'steam'
+        : discoveredMatch.source === 'external'
+          ? 'external'
+          : 'workspace',
+      originLabel: discoveredMatch.originLabel || discoveredMatch.source,
       size: info.size,
       mtimeMs: info.mtimeMs,
     };
@@ -260,17 +269,19 @@ function compactPlayer(player) {
     adr: player.adr,
     kast: player.kast,
     mvps: player.mvps,
+    ...(player.utility ? { utility: player.utility } : {}),
   };
 }
 
 /**
- * Format a compact highlight clip entry without verbose raw demo payloads.
+ * Format a compact highlight or lowlight clip entry without verbose raw demo payloads.
  * @param {any} clip
  */
 function compactClip(clip) {
   return {
     id: clip.id,
     rank: clip.rank,
+    mode: clip.mode || 'highlights',
     score: clip.score,
     roundNum: clip.roundNum,
     playerSteamId: clip.playerSteamId,
@@ -280,6 +291,7 @@ function compactClip(clip) {
     tags: clip.tags,
     title: clip.title,
     subtitle: clip.subtitle,
+    ...(clip.callout ? { callout: clip.callout } : {}),
     startTick: clip.startTick,
     endTick: clip.endTick,
     startSec: clip.startSec,
@@ -310,6 +322,8 @@ function compactClip(clip) {
           thrusmoke: Boolean(k.thrusmoke),
           attackerblind: Boolean(k.attackerblind),
           airborne: Boolean(k.airborne),
+          ...(k.attackerPlace ? { attackerPlace: k.attackerPlace } : {}),
+          ...(k.victimPlace ? { victimPlace: k.victimPlace } : {}),
         }))
       : [],
   };
@@ -360,8 +374,8 @@ function abortResult(message = 'CS2 highlight render cancelled.') {
 }
 
 /**
- * Create the CS2 demo analysis and highlight video rendering tool pack (9 tools):
- * `cs_demo_env`, `cs_demo_list`, `cs_demo_analyze`, `cs_demo_highlights`,
+ * Create the CS2 demo analysis and highlight video rendering tool pack (10 tools):
+ * `cs_demo_env`, `cs_demo_list`, `cs_demo_extract`, `cs_demo_analyze`, `cs_demo_highlights`,
  * `cs_demo_render_plan`, `cs_demo_render`, `cs_demo_compose_bgm`, `cs_demo_apply_bgm`, and `cs_demo_probe`.
  *
  * @param {{ workspaceRoot?: string }} [options]
@@ -433,42 +447,152 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
     {
       name: 'cs_demo_list',
       label: 'CS2 Demo List',
-      description: 'List available .dem replay files in workspace demos/ and discovered Steam replays/ (newest first, deduplicated).',
-      promptSnippet: 'cs_demo_list: List available CS2 .dem replays in demos/ and Steam replays/.',
+      description: 'List and search available .dem replays across demos/, Steam replays/, and configured Perfect World/5E/custom folders, enriched with SQLite match metadata (map, score, players, highlight tags) plus discoverable demo archives.',
+      promptSnippet: 'cs_demo_list: List/search CS2 .dem replays (map/player/tag/query) and discover archives across demos/, Steam, Perfect World/5E folders.',
       parameters: {
         type: 'object',
         properties: {
           includeSteamReplays: { type: 'boolean', description: 'Include Steam CS2 replays/ folder (default: true).' },
+          includeExtraDirs: { type: 'boolean', description: 'Include CS_DEMO_DIRS, cs-demo-dirs.json, and detected Perfect World/5E folders (default: true).' },
+          includeArchives: { type: 'boolean', description: 'Also list discoverable .gz/.zip/.bz2 demo archives (default: true).' },
+          query: { type: 'string', description: 'Optional free-text search across map, players, score (e.g. "13:11"), tags, and filenames.' },
+          map: { type: 'string', description: 'Optional map filter (e.g. "ancient", "mirage", "dust2").' },
+          player: { type: 'string', description: 'Optional player name substring or SteamID64.' },
+          tag: { type: 'string', description: 'Optional highlight tag filter (e.g. "4K", "ACE", "CLUTCH").' },
+          indexMissing: { type: 'boolean', description: 'Parse and cache unindexed demos in SQLite before searching (default: false).' },
+          maxToIndex: { type: 'number', description: 'Max unindexed demos to parse when indexMissing=true (default: 5).' },
         },
         additionalProperties: false,
       },
-      execute: ({ includeSteamReplays = true } = {}) => {
+      execute: async ({
+        includeSteamReplays = true,
+        includeExtraDirs = true,
+        includeArchives = true,
+        query,
+        map,
+        player,
+        tag,
+        indexMissing = false,
+        maxToIndex = 5,
+      } = {}) => {
         const env = detectCsDemoEnv({ workspaceRoot: root });
-        const demos = listAvailableDemos({
+        const rawDemos = listAvailableDemos({
           workspaceRoot: root,
           includeSteamReplays: includeSteamReplays !== false,
-        }).map((item) => ({
+          includeExtraDirs: includeExtraDirs !== false,
+        });
+        const searched = await enrichAndSearchDemos({
+          demos: rawDemos,
+          query,
+          map,
+          player,
+          tag,
+          workspaceRoot: root,
+          indexMissing: Boolean(indexMissing),
+          maxToIndex: clampInt(maxToIndex, 5, 1, 20),
+          parseFn: (demoPath) => parseDemoSummary(demoPath),
+        });
+        const demos = searched.demos.map((item) => ({
           id: item.id,
           name: item.name,
           source: item.source,
+          originLabel: item.originLabel || item.source,
           size: item.size,
           sizeMB: toMB(item.size),
           mtimeMs: item.mtimeMs,
           modifiedAt: new Date(item.mtimeMs).toISOString(),
           path: item.source === 'workspace' ? join('demos', item.name) : item.path,
+          indexed: Boolean(item.indexed),
+          ...(item.indexed
+            ? {
+                mapName: item.mapName,
+                mapDisplayName: item.mapDisplayName,
+                score: item.score,
+                totalRounds: item.totalRounds,
+                totalKills: item.totalKills,
+                durationSec: item.durationSec,
+                players: item.players,
+                topHighlights: item.topHighlights,
+                highlightTags: item.highlightTags,
+              }
+            : {}),
         }));
+        const archives = includeArchives !== false
+          ? listDemoArchives({
+              workspaceRoot: root,
+              includeSteamReplays: includeSteamReplays !== false,
+              includeExtraDirs: includeExtraDirs !== false,
+            }).map((a) => ({
+              id: a.id,
+              name: a.name,
+              source: a.source,
+              originLabel: a.originLabel || a.source,
+              format: a.format,
+              sizeMB: toMB(a.size),
+              path: a.source === 'workspace' ? join('demos', a.name) : a.path,
+            }))
+          : [];
         return {
           count: demos.length,
+          totalCount: searched.totalCount,
+          unindexedCount: searched.unindexedCount,
+          hasActiveFilters: searched.hasActiveFilters,
+          ...(searched.indexResult ? { indexResult: searched.indexResult } : {}),
           demos,
+          archives,
           directories: env.directories,
+        };
+      },
+    },
+    {
+      name: 'cs_demo_extract',
+      label: 'CS2 Demo Extract Archive',
+      description: 'Safely extract a discovered .dem.gz / .gz / .dem.zip / .zip / .tar.bz2 demo archive into demos/, validating magic headers (PBDEMS2/HL2DEMO) and blocking zip-slip or decompression bombs without modifying the source archive.',
+      promptSnippet: 'cs_demo_extract: Safely extract a demo archive (.gz/.zip/.tar.bz2) into demos/ with magic-header check.',
+      parameters: {
+        type: 'object',
+        properties: {
+          archivePath: { type: 'string', description: 'Archive id/name/path from cs_demo_list.archives.' },
+        },
+        required: ['archivePath'],
+        additionalProperties: false,
+      },
+      execute: async ({ archivePath } = {}) => {
+        const input = assertCleanPathInput(archivePath, 'archivePath');
+        const archives = listDemoArchives({
+          workspaceRoot: root,
+          includeSteamReplays: true,
+          includeExtraDirs: true,
+        });
+        const normInput = isAbsolute(input) ? resolve(input).toLowerCase() : null;
+        const match = archives.find((a) =>
+          a.id === input
+          || a.name.toLowerCase() === input.toLowerCase()
+          || (normInput && resolve(a.path).toLowerCase() === normInput),
+        );
+        if (!match) {
+          throw new Error(`Archive not found in discovered demo directories: ${basename(input)}`);
+        }
+        const extracted = await extractDemoArchive({
+          archivePath: match.path,
+          workspaceRoot: root,
+        });
+        return {
+          ok: extracted.ok,
+          fileName: extracted.fileName,
+          path: join('demos', extracted.fileName),
+          format: extracted.format,
+          sizeBytes: extracted.size,
+          sizeMB: toMB(extracted.size),
+          alreadyExists: Boolean(extracted.alreadyExists),
         };
       },
     },
     {
       name: 'cs_demo_analyze',
       label: 'CS2 Demo Analyze',
-      description: 'Parse CS2 demo header, map, final score, round timeline, bomb summary, and full scoreboard (K/D/A/HS%/ADR/KAST/MVP). Only accepts demos inside demos/ or discovered Steam replays/.',
-      promptSnippet: 'cs_demo_analyze: Parse map, score, rounds, and scoreboard stats from a .dem replay.',
+      description: 'Parse CS2 demo header, map, final score, round timeline with economy, bomb/near-defuse summary, utility summary, and full scoreboard (K/D/A/HS%/ADR/KAST/MVP/utility). Automatically updates SQLite demo search index.',
+      promptSnippet: 'cs_demo_analyze: Parse map, score, economy, utility, rounds, and scoreboard stats from a .dem replay.',
       parameters: {
         type: 'object',
         properties: {
@@ -481,6 +605,21 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
       execute: ({ demoPath, forceRefresh = false } = {}) => {
         const demoInfo = resolveSafeDemoPath(demoPath, root);
         const parsed = getCachedSummary(demoInfo, Boolean(forceRefresh));
+        try {
+          upsertDemoMeta(
+            {
+              path: demoInfo.realPath,
+              name: parsed.fileName,
+              size: demoInfo.size,
+              mtimeMs: demoInfo.mtimeMs,
+              source: demoInfo.source,
+            },
+            parsed,
+            { workspaceRoot: root },
+          );
+        } catch {
+          // Non-fatal index warmup failure.
+        }
         const players = [...(parsed.players || [])]
           .sort((a, b) => (b.kills - a.kills) || (b.damage - a.damage))
           .map(compactPlayer);
@@ -496,6 +635,8 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
           bombDefused: Boolean(r.bombDefused),
           bombExploded: Boolean(r.bombExploded),
           killsCount: r.killsCount,
+          ...(r.economy ? { economy: r.economy } : {}),
+          ...(r.nearDefuseMiss ? { nearDefuseMiss: r.nearDefuseMiss } : {}),
         }));
         const bombEvents = parsed.bombEvents || [];
         return {
@@ -503,6 +644,7 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
           fileSize: parsed.fileSize,
           sizeMB: toMB(parsed.fileSize),
           source: demoInfo.source,
+          originLabel: demoInfo.originLabel || demoInfo.source,
           header: parsed.header,
           stats: parsed.stats,
           players,
@@ -511,26 +653,33 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
             plants: bombEvents.filter((e) => e.type === 'planted').length,
             defuses: bombEvents.filter((e) => e.type === 'defused').length,
             explosions: bombEvents.filter((e) => e.type === 'exploded').length,
+            nearDefuseMisses: (parsed.nearDefuseMisses || []).length,
           },
+          nearDefuseMisses: parsed.nearDefuseMisses || [],
         };
       },
     },
     {
       name: 'cs_demo_highlights',
       label: 'CS2 Demo Highlights',
-      description: 'Detect and score highlight moments (Ace/4K/3K/2K/Clutch/Knife/Zeus/Noscope/Smoke/Wallbang/Airborne/Blind/Defuse/Entry) with optional filters.',
-      promptSnippet: 'cs_demo_highlights: Detect and score CS2 highlights filtered by player, minKills, maxClips, or types.',
+      description: 'Detect and score highlight moments (Ace/4K/3K/2K/Clutch/ECO_WIN/PISTOL/Knife/Zeus/Noscope/Smoke/Wallbang/Airborne/Blind/Defuse/Entry/FlashAssist) or lowlight fails (mode="lowlights": TEAM_KILL/SUICIDE/WHIFF/TEAM_FLASH/NEAR_DEFUSE/TEAM_DAMAGE/FIRST_DEATH) with map callouts.',
+      promptSnippet: 'cs_demo_highlights: Detect highlights or mode="lowlights" fail reels with callouts and economy weighting.',
       parameters: {
         type: 'object',
         properties: {
           demoPath: { type: 'string', description: 'Demo filename/id from cs_demo_list or relative path inside demos/.' },
+          mode: {
+            type: 'string',
+            enum: ['highlights', 'lowlights'],
+            description: 'Detection mode: "highlights" (default) or "lowlights" (funny fail moments: TK, suicide, whiff, team flash, near defuse).',
+          },
           player: { type: 'string', description: 'Optional SteamID64 exact match or case-insensitive name substring.' },
-          minKills: { type: 'number', description: 'Minimum kills in highlight sequence (1-5, default: 1).' },
+          minKills: { type: 'number', description: 'Minimum kills in highlight sequence (1-5, default: 1; ignored in lowlights mode).' },
           maxClips: { type: 'number', description: 'Maximum clips to return (1-20, default: 8).' },
           types: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Optional tag filters, e.g. ["ACE","4K","3K","CLUTCH","KNIFE","NOSCOPE","SMOKE","WALLBANG","ENTRY"].',
+            description: 'Optional tag filters, e.g. ["ACE","4K","ECO_WIN","CLUTCH","KNIFE","NOSCOPE","SMOKE"] or lowlights ["TEAM_KILL","WHIFF","TEAM_FLASH","NEAR_DEFUSE","SUICIDE"].',
           },
           preRollSec: { type: 'number', description: 'Seconds before first highlight action (default: 4).' },
           postRollSec: { type: 'number', description: 'Seconds after last highlight action (default: 3).' },
@@ -543,6 +692,7 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
       },
       execute: ({
         demoPath,
+        mode = 'highlights',
         player,
         minKills = 1,
         maxClips = 8,
@@ -555,13 +705,15 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
       } = {}) => {
         const demoInfo = resolveSafeDemoPath(demoPath, root);
         const parsed = getCachedSummary(demoInfo, false);
-        const clampedMinKills = clampInt(minKills, 1, 1, 5);
+        const safeMode = String(mode || 'highlights').trim().toLowerCase() === 'lowlights' ? 'lowlights' : 'highlights';
+        const clampedMinKills = safeMode === 'lowlights' ? 0 : clampInt(minKills, 1, 1, 5);
         const typeList = Array.isArray(types) && types.length > 0 ? types.map(String) : undefined;
-        const autoSplit = clampedMinKills >= 4 || (typeList && typeList.some((t) => /^(4K|5K|ACE)$/i.test(t)));
+        const autoSplit = safeMode === 'highlights' && (clampedMinKills >= 4 || (typeList && typeList.some((t) => /^(4K|5K|ACE)$/i.test(t))));
         const effectiveSplitGapSec = splitGapSec !== undefined
           ? Math.max(0, Number(splitGapSec) || 0)
           : autoSplit ? 12 : 0;
         const highlights = detectHighlights(parsed, {
+          mode: safeMode,
           ...(player ? { player: String(player).trim() } : {}),
           minKills: clampedMinKills,
           maxClips: clampInt(maxClips, 8, 1, 20),
@@ -573,6 +725,7 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
           ...(effectiveSplitGapSec > 0 ? { splitGapSec: effectiveSplitGapSec } : {}),
         });
         return {
+          mode: safeMode,
           demo: {
             fileName: parsed.fileName,
             mapName: parsed.header?.mapName || 'unknown',
@@ -582,6 +735,7 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
             tScore: parsed.stats?.tScore || 0,
           },
           filter: {
+            mode: safeMode,
             player: player ? String(player).trim() : null,
             minKills: clampedMinKills,
             maxClips: clampInt(maxClips, 8, 1, 20),
@@ -607,14 +761,26 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
             enum: ['hlae', 'radar', 'auto'],
             description: 'Preview engine: "hlae" (default, real first-person CS2 3D POV via -insecure), "radar" (optional 2D overview), or "auto".',
           },
+          mode: {
+            type: 'string',
+            enum: ['highlights', 'lowlights'],
+            description: 'Reel mode: "highlights" (default) or "lowlights" (funny fail reel).',
+          },
           player: { type: 'string', description: 'Optional player SteamID64 or name substring.' },
           minKills: { type: 'number', description: 'Minimum kills per clip (1-5, default: 1).' },
           maxClips: { type: 'number', description: 'Maximum clips (1-12, default: 6).' },
-          types: { type: 'array', items: { type: 'string' }, description: 'Optional highlight tag filters.' },
+          types: { type: 'array', items: { type: 'string' }, description: 'Optional highlight/lowlight tag filters.' },
           clipIds: { type: 'array', items: { type: 'string' }, description: 'Optional explicit clip IDs from cs_demo_highlights.' },
-          width: { type: 'number', description: 'Output width in pixels (default: 1280).' },
-          height: { type: 'number', description: 'Output height in pixels (default: 720).' },
-          fps: { type: 'number', description: 'Output frame rate (default: 30).' },
+          width: { type: 'number', description: 'Output width in pixels (recommended: 1920 for crisp 1080p).' },
+          height: { type: 'number', description: 'Output height in pixels (recommended: 1080 for crisp 1080p).' },
+          fps: { type: 'number', description: 'Output frame rate (recommended: 60 for smooth FPS motion).' },
+          quality: { type: 'string', enum: ['standard', 'high', 'ultra'], description: 'Encoding quality preset (default: "high", CRF/CQ 16).' },
+          slowMo: { type: ['boolean', 'object'], description: 'Enable kill slow-motion in HLAE (true or { factor, preSec, postSec, lastKillOnly }).' },
+          radarPip: { type: ['boolean', 'object'], description: 'Overlay 2D mini-radar PiP on HLAE 3D clips (true or { position, size, margin }).' },
+          transition: { type: 'string', enum: ['none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'wipeleft', 'circleopen'], description: 'Optional FFmpeg xfade transition between clips.' },
+          titleCard: { type: ['boolean', 'object'], description: 'Optional intro title card overlay (true or { title, subtitle, durationSec }).' },
+          aspect: { type: 'string', enum: ['16:9', '9:16'], description: 'Output aspect ratio (default: "16:9"; use "9:16" for vertical shorts).' },
+          verticalMode: { type: 'string', enum: ['blur', 'crop'], description: '9:16 vertical framing mode (default: "blur").' },
           preRollSec: { type: 'number', description: 'Seconds before first action (default: 4).' },
           postRollSec: { type: 'number', description: 'Seconds after last action (default: 3).' },
           maxClipSec: { type: 'number', description: 'Max seconds per clip.' },
@@ -639,14 +805,22 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
           demoPath: demoInfo.path,
           workspaceRoot: root,
           engine: args.engine || 'hlae',
+          mode: args.mode || 'highlights',
           player: args.player ? String(args.player).trim() : undefined,
           minKills: clampInt(args.minKills, 1, 1, 5),
           maxClips: clampInt(args.maxClips, 6, 1, 12),
           types: Array.isArray(args.types) && args.types.length > 0 ? args.types.map(String) : undefined,
           clipIds: Array.isArray(args.clipIds) && args.clipIds.length > 0 ? args.clipIds.map(String) : undefined,
-          width: args.width,
-          height: args.height,
-          fps: args.fps,
+          width: args.width ?? 1920,
+          height: args.height ?? 1080,
+          fps: args.fps ?? 60,
+          quality: args.quality || 'high',
+          slowMo: args.slowMo,
+          radarPip: args.radarPip,
+          transition: args.transition,
+          titleCard: args.titleCard,
+          aspect: args.aspect,
+          verticalMode: args.verticalMode,
           preRollSec: args.preRollSec,
           postRollSec: args.postRollSec,
           maxClipSec: args.maxClipSec,
@@ -667,6 +841,13 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
         return {
           dryRun: true,
           engine: plan.engine,
+          mode: plan.mode,
+          quality: plan.quality,
+          aspect: plan.aspect,
+          transition: plan.transition,
+          slowMo: plan.slowMo,
+          radarPip: plan.radarPip,
+          titleCard: plan.titleCard,
           demoName: plan.demoName,
           mapName: plan.mapName,
           player: plan.player,
@@ -697,14 +878,26 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
             enum: ['hlae', 'radar', 'auto'],
             description: 'Render engine: "hlae" (default, real first-person CS2 3D POV via -insecure), "radar" (optional 2D overview), or "auto".',
           },
+          mode: {
+            type: 'string',
+            enum: ['highlights', 'lowlights'],
+            description: 'Reel mode: "highlights" (default) or "lowlights" (funny fail reel).',
+          },
           player: { type: 'string', description: 'Optional player SteamID64 or name substring.' },
           minKills: { type: 'number', description: 'Minimum kills per clip (1-5, default: 1).' },
           maxClips: { type: 'number', description: 'Maximum clips (1-12, default: 6).' },
-          types: { type: 'array', items: { type: 'string' }, description: 'Optional highlight tag filters.' },
+          types: { type: 'array', items: { type: 'string' }, description: 'Optional highlight/lowlight tag filters.' },
           clipIds: { type: 'array', items: { type: 'string' }, description: 'Optional explicit clip IDs from cs_demo_highlights.' },
-          width: { type: 'number', description: 'Output width in pixels (default: 1280).' },
-          height: { type: 'number', description: 'Output height in pixels (default: 720).' },
-          fps: { type: 'number', description: 'Output frame rate (default: 30).' },
+          width: { type: 'number', description: 'Output width in pixels (default: 1920 for crisp 1080p).' },
+          height: { type: 'number', description: 'Output height in pixels (default: 1080 for crisp 1080p).' },
+          fps: { type: 'number', description: 'Output frame rate (default: 60 for smooth FPS motion).' },
+          quality: { type: 'string', enum: ['standard', 'high', 'ultra'], description: 'Encoding quality preset (default: "high", CRF/CQ 16).' },
+          slowMo: { type: ['boolean', 'object'], description: 'Enable kill slow-motion in HLAE (true or { factor, preSec, postSec, lastKillOnly }).' },
+          radarPip: { type: ['boolean', 'object'], description: 'Overlay 2D mini-radar PiP on HLAE 3D clips (true or { position, size, margin }).' },
+          transition: { type: 'string', enum: ['none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'wipeleft', 'circleopen'], description: 'Optional FFmpeg xfade transition between clips.' },
+          titleCard: { type: ['boolean', 'object'], description: 'Optional intro title card overlay (true or { title, subtitle, durationSec }).' },
+          aspect: { type: 'string', enum: ['16:9', '9:16'], description: 'Output aspect ratio (default: "16:9"; use "9:16" for vertical shorts).' },
+          verticalMode: { type: 'string', enum: ['blur', 'crop'], description: '9:16 vertical framing mode (default: "blur").' },
           outputName: { type: 'string', description: 'Optional output .mp4 filename (basename only, saved inside renders/).' },
           preRollSec: { type: 'number', description: 'Seconds before first action (default: 4).' },
           postRollSec: { type: 'number', description: 'Seconds after last action (default: 3).' },
@@ -745,14 +938,22 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
             demoPath: demoInfo.path,
             workspaceRoot: root,
             engine: rawEngine,
+            mode: args.mode || 'highlights',
             player: args.player ? String(args.player).trim() : undefined,
             minKills: clampInt(args.minKills, 1, 1, 5),
             maxClips: clampInt(args.maxClips, 6, 1, 12),
             types: Array.isArray(args.types) && args.types.length > 0 ? args.types.map(String) : undefined,
             clipIds: Array.isArray(args.clipIds) && args.clipIds.length > 0 ? args.clipIds.map(String) : undefined,
-            width: args.width,
-            height: args.height,
-            fps: args.fps,
+            width: args.width ?? 1920,
+            height: args.height ?? 1080,
+            fps: args.fps ?? 60,
+            quality: args.quality || 'high',
+            slowMo: args.slowMo,
+            radarPip: args.radarPip,
+            transition: args.transition,
+            titleCard: args.titleCard,
+            aspect: args.aspect,
+            verticalMode: args.verticalMode,
             outputName: safeOutputName,
             preRollSec: args.preRollSec,
             postRollSec: args.postRollSec,

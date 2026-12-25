@@ -707,7 +707,8 @@ export function createCompactingTransform({
   maxMessages = 40,
   keepRecent = 20,
   maxTokens = 0,
-  keepTokens = 0
+  keepTokens = 0,
+  stickyCut = false
 } = {}) {
   const maxLimit = Math.max(1, Number(maxMessages) || 40);
   const keepLimit = Math.max(1, Math.min(Number(keepRecent) || 20, maxLimit));
@@ -715,40 +716,71 @@ export function createCompactingTransform({
   const keepTokenLimit = tokenLimit > 0
     ? Math.min(tokenLimit, Math.max(1, Math.floor(Number(keepTokens) || Math.floor(tokenLimit * 0.5))))
     : 0;
+  /** @type {any | null} */
+  let frozenCutMsg = null;
 
   return (messages, _signal) => {
     if (!Array.isArray(messages) || messages.length === 0) return [];
     const cleaned = sanitizeToolPairs(messages);
-    const exceedsMessages = cleaned.length > maxLimit;
-    const currentTokens = tokenLimit > 0 ? estimateTokens(cleaned) : 0;
-    const exceedsTokens = tokenLimit > 0 && currentTokens > tokenLimit;
+    let cutIndex = -1;
+    let exceedsMessages = cleaned.length > maxLimit;
+    let exceedsTokens = false;
 
-    if (!exceedsMessages && !exceedsTokens) {
-      return cleaned;
-    }
-
-    let cutIndex = exceedsMessages
-      ? Math.max(0, cleaned.length - keepLimit)
-      : Math.max(0, cleaned.length - 1);
-
-    if (exceedsTokens && keepTokenLimit > 0) {
-      // Walk backward accumulating tokens until keepTokenLimit is reached (keep at least 2 recent messages).
-      let acc = 0;
-      let tokenCut = cleaned.length;
-      for (let i = cleaned.length - 1; i >= 0; i -= 1) {
-        const msgTokens = estimateTokens([cleaned[i]]);
-        if (cleaned.length - tokenCut >= 2 && acc + msgTokens > keepTokenLimit) {
-          break;
+    if (stickyCut && frozenCutMsg !== null) {
+      const frozenIdx = cleaned.indexOf(frozenCutMsg);
+      if (frozenIdx > 0 && !isToolResultMessage(cleaned[frozenIdx])) {
+        const keptSlice = cleaned.slice(frozenIdx);
+        const keptWithinMessages = keptSlice.length <= maxLimit;
+        const keptTokens = tokenLimit > 0 ? estimateTokens(keptSlice) : 0;
+        const keptWithinTokens = tokenLimit <= 0 || keptTokens <= tokenLimit;
+        if (keptWithinMessages && keptWithinTokens) {
+          cutIndex = frozenIdx;
+          exceedsMessages = true;
+          exceedsTokens = tokenLimit > 0 && estimateTokens(cleaned) > tokenLimit;
+        } else {
+          frozenCutMsg = null;
         }
-        acc += msgTokens;
-        tokenCut = i;
+      } else {
+        frozenCutMsg = null;
       }
-      cutIndex = exceedsMessages ? Math.max(cutIndex, tokenCut) : tokenCut;
     }
 
-    // 如果切点落在 toolResult 上，向前移动到所属的 assistant.toolCalls 消息。
-    while (cutIndex > 0 && isToolResultMessage(cleaned[cutIndex])) {
-      cutIndex -= 1;
+    if (cutIndex < 0) {
+      exceedsMessages = cleaned.length > maxLimit;
+      const currentTokens = tokenLimit > 0 ? estimateTokens(cleaned) : 0;
+      exceedsTokens = tokenLimit > 0 && currentTokens > tokenLimit;
+
+      if (!exceedsMessages && !exceedsTokens) {
+        return cleaned;
+      }
+
+      cutIndex = exceedsMessages
+        ? Math.max(0, cleaned.length - keepLimit)
+        : Math.max(0, cleaned.length - 1);
+
+      if (exceedsTokens && keepTokenLimit > 0) {
+        // Walk backward accumulating tokens until keepTokenLimit is reached (keep at least 2 recent messages).
+        let acc = 0;
+        let tokenCut = cleaned.length;
+        for (let i = cleaned.length - 1; i >= 0; i -= 1) {
+          const msgTokens = estimateTokens([cleaned[i]]);
+          if (cleaned.length - tokenCut >= 2 && acc + msgTokens > keepTokenLimit) {
+            break;
+          }
+          acc += msgTokens;
+          tokenCut = i;
+        }
+        cutIndex = exceedsMessages ? Math.max(cutIndex, tokenCut) : tokenCut;
+      }
+
+      // 如果切点落在 toolResult 上，向前移动到所属的 assistant.toolCalls 消息。
+      while (cutIndex > 0 && isToolResultMessage(cleaned[cutIndex])) {
+        cutIndex -= 1;
+      }
+
+      if (stickyCut && cutIndex > 0) {
+        frozenCutMsg = cleaned[cutIndex];
+      }
     }
 
     if (cutIndex === 0) {

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -12,6 +13,8 @@ import {
   SUPPORTED_MAPS,
   normalizeMapName,
   getMapMeta,
+  formatPlaceName,
+  resolveCallout,
   worldToRadar,
   resolveRadarImage,
 } from '../src/cs-demo/map-data.js';
@@ -19,16 +22,27 @@ import {
   detectCsDemoEnv,
   pickBestEncoder,
   listAvailableDemos,
+  listDemoArchives,
+  extractDemoArchive,
 } from '../src/cs-demo/deps-manager.js';
+import {
+  openDemoIndex,
+  upsertDemoMeta,
+  enrichAndSearchDemos,
+} from '../src/cs-demo/demo-index.js';
 import {
   parseDemoSummary,
   extractClipTicks,
 } from '../src/cs-demo/parser.js';
 import {
   detectHighlights,
+  detectLowlights,
   buildStoryboard,
 } from '../src/cs-demo/highlights.js';
 import {
+  resolveQualityCrf,
+  buildFfmpegEncoderArgs,
+  buildSandboxVideoConfig,
   buildHlaeLaunchArgs,
   buildHlaeClipConfig,
   buildMirvCmdXml,
@@ -38,6 +52,7 @@ import {
 import {
   buildAssOverlay,
   renderRadarClip,
+  renderMiniRadarClip,
 } from '../src/cs-demo/radar-renderer.js';
 import {
   BUILTIN_BGM_PRESETS,
@@ -48,6 +63,9 @@ import {
   probeVideo,
   extractThumbnail,
   concatClips,
+  buildAtempoChain,
+  computeSlowMoWindows,
+  applySlowMoPostProcess,
   createRenderJobManager,
 } from '../src/cs-demo/video-pipeline.js';
 import {
@@ -1629,6 +1647,7 @@ describe('pack-cs-demo.js', () => {
   const EXPECTED_TOOLS = [
     'cs_demo_env',
     'cs_demo_list',
+    'cs_demo_extract',
     'cs_demo_analyze',
     'cs_demo_highlights',
     'cs_demo_render_plan',
@@ -1638,9 +1657,9 @@ describe('pack-cs-demo.js', () => {
     'cs_demo_probe',
   ];
 
-  it('registers all 9 tools with strict valid JSON schemas', () => {
+  it('registers all 10 tools with strict valid JSON schemas', () => {
     const tools = createCsDemoPack({ workspaceRoot: REPO_ROOT });
-    assert.equal(tools.length, 9);
+    assert.equal(tools.length, 10);
     const names = tools.map((t) => t.name);
     for (const expected of EXPECTED_TOOLS) {
       assert.ok(names.includes(expected), `Missing tool ${expected}`);
@@ -2394,6 +2413,273 @@ describe('http-routes.js', () => {
         router.close();
         await new Promise((resolve) => server.close(resolve));
       }
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. CS2 Demo v2 optimizations (callouts, index, archives, lowlights, clarity, slowMo, PiP, xfade)
+// ---------------------------------------------------------------------------
+
+describe('cs-demo v2 optimizations', () => {
+  it('calibrates callouts across all 9 maps and resolves place names cleanly', () => {
+    assert.equal(SUPPORTED_MAPS.length, 9);
+    for (const mapName of SUPPORTED_MAPS) {
+      const meta = getMapMeta(mapName);
+      assert.ok(Array.isArray(meta.callouts) && meta.callouts.length >= 12, `${mapName} callouts`);
+      for (const c of meta.callouts) {
+        const pt = worldToRadar(c.x, c.y, c.z ?? 0, meta, 1024);
+        assert.ok(pt.px >= 0 && pt.px <= 1024 && pt.py >= 0 && pt.py <= 1024, `${mapName}:${c.name} in bounds`);
+      }
+    }
+    assert.equal(formatPlaceName('BombsiteA'), 'A 点');
+    assert.equal(formatPlaceName('TSideLower'), 'T 下层');
+    const byPlace = resolveCallout('de_ancient', 0, 0, 0, 'BombsiteB');
+    assert.equal(byPlace?.source, 'place_name');
+    assert.equal(byPlace?.label, 'B 点');
+    const byCoord = resolveCallout('de_ancient', -575, -454, 66, '');
+    assert.equal(byCoord?.source, 'callout');
+    assert.equal(byCoord?.label, '中路');
+  });
+
+  it('extracts .dem.gz safely, validates PBDEMS2 header, and indexes/searches via SQLite', async () => {
+    await withTempDir('q-v2-idx-', async (tmp) => {
+      const demosDir = path.join(tmp, 'demos');
+      fs.mkdirSync(demosDir, { recursive: true });
+      const validDemo = Buffer.concat([Buffer.from('PBDEMS2\0', 'ascii'), Buffer.alloc(1024, 0x2a)]);
+      const gzPath = path.join(demosDir, 'my_match.dem.gz');
+      fs.writeFileSync(gzPath, gzipSync(validDemo));
+
+      const archives = listDemoArchives({ workspaceRoot: tmp, includeSteamReplays: false, includeExtraDirs: false });
+      assert.equal(archives.length, 1);
+      assert.equal(archives[0].format, 'gz');
+
+      const extracted = await extractDemoArchive({ archivePath: gzPath, workspaceRoot: tmp });
+      assert.equal(extracted.ok, true);
+      assert.equal(extracted.fileName, 'my_match.dem');
+      assert.equal(fs.existsSync(gzPath), true);
+
+      const badGz = path.join(demosDir, 'fake.dem.gz');
+      fs.writeFileSync(badGz, gzipSync(Buffer.from('NOT_A_DEMO_FILE_12345', 'ascii')));
+      await assert.rejects(() => extractDemoArchive({ archivePath: badGz, workspaceRoot: tmp }), /magic|header|invalid/i);
+
+      const idx = openDemoIndex({ workspaceRoot: tmp, dbPath: ':memory:' });
+      try {
+        const entry = { id: 'e1', name: 'my_match.dem', path: extracted.outputPath, size: extracted.size, mtimeMs: 123456, source: 'workspace' };
+        const fakeSummary = {
+          fileName: 'my_match.dem',
+          header: { mapName: 'de_mirage', tickrate: 64 },
+          stats: { totalRounds: 24, ctScore: 13, tScore: 11, totalKills: 160, totalDurationSec: 2100 },
+          players: [{ steamId: '76561198000000001', name: 'Tester', team: 'CT', kills: 25, deaths: 12, assists: 5, adr: 98 }],
+          rounds: [{ roundNum: 1, startTick: 100, endTick: 5000, freezeEndTick: 200, winnerTeam: 'CT', isWarmup: false, isPistol: true }],
+          kills: [],
+          bombEvents: [],
+        };
+        upsertDemoMeta(entry, fakeSummary, { index: idx });
+        const found = await enrichAndSearchDemos({
+          demos: [entry],
+          map: 'mirage',
+          player: 'Tester',
+          query: '13:11',
+          index: idx,
+        });
+        assert.equal(found.matchedCount, 1);
+        assert.equal(found.demos[0].score, '13:11');
+        assert.equal(found.demos[0].indexed, true);
+      } finally {
+        idx.close();
+      }
+    });
+  });
+
+  it('detects economy highlights and lowlights modes cleanly', () => {
+    const p = [
+      { steamId: '76561198000000001', userId: 1, name: 'AceGuy', team: 'CT', kills: 2, deaths: 1, assists: 0, damage: 200, adr: 100, hsPercent: 50, kdr: 2, kast: 100, mvps: 1 },
+      { steamId: '76561198000000002', userId: 2, name: 'Ally', team: 'CT', kills: 0, deaths: 1, assists: 0, damage: 0, adr: 0, hsPercent: 0, kdr: 0, kast: 0, mvps: 0 },
+      { steamId: '76561198000000003', userId: 3, name: 'Enemy', team: 'T', kills: 1, deaths: 1, assists: 0, damage: 100, adr: 50, hsPercent: 0, kdr: 1, kast: 100, mvps: 0 },
+    ];
+    const demo = {
+      fileName: 'synth.dem',
+      header: { mapName: 'de_ancient', tickrate: 64 },
+      stats: { totalRounds: 1, ctScore: 1, tScore: 0 },
+      players: p,
+      rounds: [{
+        roundNum: 2,
+        startTick: 1000,
+        freezeEndTick: 1500,
+        endTick: 6000,
+        winnerTeam: 'CT',
+        isWarmup: false,
+        isPistol: false,
+        bombPlanted: true,
+        bombDefused: false,
+        bombExploded: true,
+        economy: { ctEquipAvg: 1200, tEquipAvg: 4200, ctRoundType: 'ECO', tRoundType: 'FULL_BUY' },
+        nearDefuseMiss: { tick: 5600, playerSteamId: p[1].steamId, playerName: p[1].name, hasKit: true, secBeforeExplode: 4.5, site: 'A' },
+      }],
+      kills: [
+        {
+          tick: 2200, roundNum: 2, secInRound: 10.9,
+          attackerSteamId: p[0].steamId, attackerName: p[0].name, attackerTeam: 'CT',
+          victimSteamId: p[2].steamId, victimName: p[2].name, victimTeam: 'T',
+          weapon: 'deagle', headshot: true, assistedflash: true, isFirstKill: true,
+          attackerPlace: 'BombsiteA', victimPlace: 'MainHall',
+          victimShotsInDuel: 8, victimDamageInDuel: 0,
+        },
+        {
+          tick: 3000, roundNum: 2, secInRound: 23.4,
+          attackerSteamId: p[0].steamId, attackerName: p[0].name, attackerTeam: 'CT',
+          victimSteamId: p[1].steamId, victimName: p[1].name, victimTeam: 'CT',
+          weapon: 'hegrenade', isTeamKill: true, isSuicide: false,
+        },
+      ],
+      bombEvents: [],
+      teamDamageEvents: [],
+    };
+    const hl = detectHighlights(demo, { maxClips: 5 });
+    assert.equal(hl.mode, 'highlights');
+    assert.ok(hl.clips[0].tags.includes('ECO_WIN'));
+    assert.ok(hl.clips[0].tags.includes('FLASH_ASSIST'));
+    assert.equal(hl.clips[0].callout?.label, 'A 点');
+
+    const ll = detectLowlights(demo, { maxClips: 5 });
+    assert.equal(ll.mode, 'lowlights');
+    assert.ok(ll.clips.some((c) => c.tags.includes('TEAM_KILL')));
+    assert.ok(ll.clips.some((c) => c.tags.includes('WHIFF')));
+    assert.ok(ll.clips.some((c) => c.tags.includes('NEAR_DEFUSE')));
+    const sb = buildStoryboard(demo, ll);
+    assert.equal(sb.mode, 'lowlights');
+  });
+
+  it('supports quality presets, sandbox video config, and slowMo scheduling in HLAE', () => {
+    assert.equal(resolveQualityCrf('standard'), 19);
+    assert.equal(resolveQualityCrf('high'), 16);
+    assert.equal(resolveQualityCrf('ultra'), 13);
+    assert.equal(resolveQualityCrf('high', 22), 22);
+
+    const nvenc = buildFfmpegEncoderArgs('h264_nvenc', { fps: 60, quality: 'high' });
+    assert.match(nvenc.args, /-rc vbr -cq 16/);
+    assert.match(nvenc.args, /-temporal-aq 1/);
+
+    const videoCfg = buildSandboxVideoConfig({ width: 1920, height: 1080, quality: 'high' });
+    assert.match(videoCfg, /"setting\.defaultres"\s+"1920"/);
+    assert.match(videoCfg, /"setting\.defaultresheight"\s+"1080"/);
+    assert.match(videoCfg, /"setting\.r_csgo_fsr_upscaling"\s+"0"/);
+    assert.match(videoCfg, /"setting\.mat_viewportscale"\s+"1\.000000"/);
+
+    const cfg = buildHlaeClipConfig({
+      demoPath: path.join(os.tmpdir(), 'test.dem'),
+      clip: {
+        id: 'slow_test',
+        startTick: 1000,
+        endTick: 2200,
+        playerSteamId: '76561198000000001',
+        focusTicks: [1500, 1900],
+      },
+      outputDir: path.join(os.tmpdir(), 'out'),
+      ffmpegPath: 'ffmpeg.exe',
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      quality: 'high',
+      slowMo: true,
+    });
+    assert.ok(cfg.slowMoWindows.length === 1);
+    assert.match(cfg.commandsXml, /demo_timescale 0\.45/);
+    assert.match(cfg.commandsXml, /demo_timescale 1/);
+  });
+
+  it('renders xfade transitions and mini-radar PiP clip with real FFmpeg when available', async () => {
+    const env = detectCsDemoEnv({ workspaceRoot: REPO_ROOT });
+    if (!env.ffmpeg?.available || !env.ffprobe?.available) return;
+    await withTempDir('q-v2-fx-', async (tmp) => {
+      const c1 = path.join(tmp, 'c1.mp4');
+      const c2 = path.join(tmp, 'c2.mp4');
+      const xfadeOut = path.join(tmp, 'xfade.mp4');
+      for (const [p, color] of [[c1, '0x1e293b'], [c2, '0x0f766e']]) {
+        execFileSync(env.ffmpeg.path, [
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-f', 'lavfi', '-i', `color=c=${color}:s=640x360:r=30:d=1.2`,
+          '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000',
+          '-t', '1.2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', p,
+        ], { windowsHide: true });
+      }
+      const res = await concatClips([c1, c2], xfadeOut, {
+        ffmpegPath: env.ffmpeg.path,
+        ffprobePath: env.ffprobe.path,
+        encoder: 'libx264',
+        quality: 'high',
+        transition: 'fadeblack',
+        fadeSec: 0.3,
+      });
+      assert.equal(res.method, 'xfade');
+      assert.ok(res.durationSec > 1.8 && res.durationSec < 2.3);
+
+      const pipOut = path.join(tmp, 'pip.mp4');
+      const pip = await renderMiniRadarClip({
+        parsedDemo: {
+          header: { mapName: 'de_ancient', tickrate: 64 },
+          players: [{ steamId: '76561198000000001', name: 'P1', team: 'CT' }],
+          kills: [],
+          bombEvents: [],
+          grenades: [],
+        },
+        clip: { id: 'p1', roundNum: 1, startTick: 100, endTick: 164, playerSteamId: '76561198000000001', playerName: 'P1', team: 'CT', kills: [] },
+        ffmpegPath: env.ffmpeg.path,
+        encoder: 'libx264',
+        quality: 'high',
+        outputPath: pipOut,
+        size: 200,
+        fps: 15,
+      });
+      assert.equal(pip.width, 200);
+      assert.equal(pip.height, 200);
+      assert.equal(pip.hasAudio, false);
+    });
+  });
+
+  it('chains atempo safely and extends clip duration with FFmpeg slowMo post-processing', async () => {
+    assert.equal(buildAtempoChain(0.45), 'atempo=0.5,atempo=0.900000');
+    assert.equal(buildAtempoChain(0.25), 'atempo=0.5,atempo=0.500000');
+    assert.equal(buildAtempoChain(0.75), 'atempo=0.750000');
+
+    const windows = computeSlowMoWindows(
+      { startTick: 1000, endTick: 1640, focusTicks: [1300, 1500] },
+      true,
+      10,
+      64,
+    );
+    assert.equal(windows.length, 1);
+    assert.equal(windows[0].factor, 0.45);
+    assert.ok(windows[0].endSec > windows[0].startSec);
+
+    const env = detectCsDemoEnv({ workspaceRoot: REPO_ROOT });
+    if (!env.ffmpeg?.available || !env.ffprobe?.available) return;
+    await withTempDir('q-v2-slowmo-', async (tmp) => {
+      const src = path.join(tmp, 'src.mp4');
+      const out = path.join(tmp, 'slow.mp4');
+      execFileSync(env.ffmpeg.path, [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=640x360:r=60:d=3.0',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3.0',
+        '-t', '3.0', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', src,
+      ], { windowsHide: true });
+      const res = await applySlowMoPostProcess({
+        inputPath: src,
+        outputPath: out,
+        windows: [{ startSec: 1.0, endSec: 2.0, factor: 0.45 }],
+        ffmpegPath: env.ffmpeg.path,
+        ffprobePath: env.ffprobe.path,
+        encoder: 'libx264',
+        fps: 60,
+        quality: 'high',
+      });
+      assert.equal(res.applied, true);
+      // 1s normal + 1s / 0.45 (~2.22s) slow + 1s normal = ~4.22s
+      assert.ok(res.durationSec > 4.0 && res.durationSec < 4.5, `Expected ~4.22s, got ${res.durationSec}`);
+      const probed = await probeVideo(out, env.ffprobe.path);
+      assert.equal(probed.audio?.codec, 'aac');
+      assert.equal(Math.round(probed.video?.fps || 0), 60);
     });
   });
 });
