@@ -3,21 +3,58 @@
 // autocomplete popovers, removable context chips, Steer/Follow-up/Stop controls,
 // queue badge, and status/runtime footer updates.
 
-import { getWorkspaceTree, listCsDemos, searchWorkspace, uploadCsDemo, uploadFile } from './api.js';
+import {
+  getGitDiff,
+  getGitOverview,
+  getRepoMap,
+  getWorkspaceFile,
+  getWorkspaceTree,
+  listCsDemos,
+  searchWorkspace,
+  uploadCsDemo,
+  uploadFile,
+} from './api.js';
 import { getState, showToast, subscribe } from './state.js';
 
 const MAX_TEXTAREA_HEIGHT = 200;
 const MIN_TEXTAREA_HEIGHT = 24;
 const PROMPT_HISTORY_KEY = 'js-agent-prompt-history';
 const MAX_PROMPT_HISTORY = 50;
-const TREE_CACHE_TTL_MS = 15000;
+const TREE_CACHE_TTL_MS = 30000;
 const MENTION_DEBOUNCE_MS = 120;
-const MAX_AUTOCOMPLETE_ITEMS = 14;
+const SYMBOL_DEBOUNCE_MS = 180;
+const MAX_MENTION_ITEMS = 12;
+const MAX_MENTION_ITEM_BYTES = 8 * 1024;
+const MAX_MENTION_TOTAL_BYTES = 24 * 1024;
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_DEMO_ATTACHMENT_BYTES = 1024 * 1024 * 1024;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+const BUILTIN_MENTIONS = Object.freeze([
+  {
+    key: 'git:status',
+    kind: 'git',
+    path: 'git',
+    label: '@git',
+    name: 'git',
+    badge: 'GIT',
+    meta: '当前 Git 状态与差异摘要',
+    title: '当前 Git 状态与差异摘要',
+  },
+  {
+    key: 'repomap:workspace',
+    kind: 'repomap',
+    path: 'repomap',
+    label: '@repomap',
+    name: 'repomap',
+    badge: 'MAP',
+    meta: '紧凑工作区 Repo Map 大纲 (maxTokens: 1200)',
+    title: '紧凑工作区 Repo Map 大纲 (maxTokens: 1200)',
+  },
+]);
 
 export const SLASH_COMMANDS = Object.freeze([
   { name: 'new', label: '/new', title: '新建对话', desc: '开始一个新的会话' },
@@ -173,9 +210,9 @@ function parseSlashTrigger(value, caretPos) {
 
 function parseMentionTrigger(value, caretPos) {
   const beforeCaret = value.slice(0, caretPos);
-  const match = /(^|\s)@([^\s@]*)$/.exec(beforeCaret);
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(beforeCaret);
   if (!match) return null;
-  const query = match[2] || '';
+  const query = match[1] || '';
   const start = caretPos - query.length - 1;
   return {
     type: 'mention',
@@ -183,6 +220,115 @@ function parseMentionTrigger(value, caretPos) {
     start,
     end: caretPos,
   };
+}
+
+function byteLengthUtf8(str) {
+  const text = String(str ?? '');
+  if (textEncoder) return textEncoder.encode(text).byteLength;
+  return text.length;
+}
+
+function truncateToUtf8Bytes(str, maxBytes, suffix = '\n... [truncated]') {
+  const text = String(str ?? '');
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  if (limit === 0) return '';
+  if (byteLengthUtf8(text) <= limit) return text;
+  const suffixBytes = byteLengthUtf8(suffix);
+  const budget = Math.max(0, limit - suffixBytes);
+  if (budget === 0) {
+    return suffix.slice(0, limit);
+  }
+  const codePoints = Array.from(text);
+  let low = 0;
+  let high = codePoints.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const slice = codePoints.slice(0, mid).join('');
+    if (byteLengthUtf8(slice) <= budget) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${codePoints.slice(0, low).join('')}${suffix}`;
+}
+
+function escapeXmlAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isFuzzySubsequence(haystack, needle) {
+  if (!needle) return true;
+  let hi = 0;
+  let ni = 0;
+  while (hi < haystack.length && ni < needle.length) {
+    if (haystack.charCodeAt(hi) === needle.charCodeAt(ni)) ni += 1;
+    hi += 1;
+  }
+  return ni === needle.length;
+}
+
+function makeMentionDescriptor(input) {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    if (trimmed === '@git' || trimmed === 'git') return { ...BUILTIN_MENTIONS[0] };
+    if (trimmed === '@repomap' || trimmed === 'repomap') return { ...BUILTIN_MENTIONS[1] };
+    if (trimmed.toLowerCase().startsWith('@symbol:') || trimmed.toLowerCase().startsWith('symbol:')) {
+      const symPath = normalizeRelPath(trimmed.replace(/^@?symbol:/i, ''));
+      if (!symPath) return null;
+      return {
+        key: `symbol:${symPath}`,
+        kind: 'symbol',
+        path: symPath,
+        label: `@symbol:${getBaseName(symPath)}`,
+        badge: 'SYM',
+        title: `@symbol:${symPath}`,
+      };
+    }
+    const relPath = normalizeRelPath(trimmed);
+    if (!relPath) return null;
+    const isDir = relPath.endsWith('/');
+    return {
+      key: `${isDir ? 'dir' : 'file'}:${relPath}`,
+      kind: isDir ? 'dir' : 'file',
+      path: relPath,
+      label: `@${getBaseName(relPath)}${isDir ? '/' : ''}`,
+      badge: isDir ? 'DIR' : 'FILE',
+      title: relPath,
+    };
+  }
+  if (typeof input === 'object') {
+    if (input.kind === 'git') return { ...BUILTIN_MENTIONS[0] };
+    if (input.kind === 'repomap') return { ...BUILTIN_MENTIONS[1] };
+    const relPath = normalizeRelPath(input.path || '');
+    if (!relPath) return null;
+    if (input.kind === 'symbol') {
+      return {
+        key: `symbol:${relPath}`,
+        kind: 'symbol',
+        path: relPath,
+        label: `@symbol:${getBaseName(relPath)}`,
+        badge: 'SYM',
+        title: input.title || `@symbol:${relPath}`,
+      };
+    }
+    const isDir = input.kind === 'dir' || input.type === 'dir' || relPath.endsWith('/');
+    return {
+      key: `${isDir ? 'dir' : 'file'}:${relPath}`,
+      kind: isDir ? 'dir' : 'file',
+      path: relPath,
+      label: `@${getBaseName(relPath)}${isDir ? '/' : ''}`,
+      badge: isDir ? 'DIR' : 'FILE',
+      title: input.title || relPath,
+    };
+  }
+  return null;
 }
 
 function filterSlashCommands(query) {
@@ -226,15 +372,17 @@ function flattenTreeEntries(entries, out = []) {
 }
 
 function scoreFileCandidate(item, lowerQuery) {
-  if (!lowerQuery) return item.type === 'file' ? 2 : 3;
-  const p = item.path.toLowerCase();
-  const n = item.name.toLowerCase();
+  if (!lowerQuery) return item.kind === 'git' || item.kind === 'repomap' ? 0 : (item.type === 'file' ? 2 : 3);
+  const p = String(item.path || '').toLowerCase();
+  const n = String(item.name || '').toLowerCase();
   if (n === lowerQuery) return 0;
   if (n.startsWith(lowerQuery)) return 1;
   if (p.startsWith(lowerQuery)) return 2;
   if (n.includes(lowerQuery)) return 3;
   if (p.includes(lowerQuery)) return 4;
-  return 5;
+  if (isFuzzySubsequence(n, lowerQuery)) return 5;
+  if (isFuzzySubsequence(p, lowerQuery)) return 6;
+  return 7;
 }
 
 /**
@@ -283,8 +431,9 @@ export function initComposer(options = {}) {
   let queueCounts = getState('queueCounts') || { steering: 0, followUp: 0 };
   let isComposing = false;
 
-  // Attached @file mentions displayed in #context-chips (normalized relative paths).
-  const mentions = new Set();
+  // Attached @context mentions displayed in #context-chips (structured Map keyed by mention key).
+  const mentions = new Map();
+  let isResolvingMentions = false;
 
   // Pending uploaded file/image attachments displayed in #attachment-tray.
   /** @type {Array<{ key: string, name: string, mimeType: string, kind: 'image'|'file', size: number, status: 'uploading'|'ready', previewUrl: string, data: any | null }>} */
@@ -439,47 +588,67 @@ export function initComposer(options = {}) {
     }
   }
 
+  function isChatMode() {
+    return getState('sessionMode') === 'chat';
+  }
+
   function renderContextChips() {
     if (!contextChips) return;
     contextChips.textContent = '';
+    contextChips.classList.add('mention-chips');
     if (!mentions.size) {
       contextChips.hidden = true;
       return;
     }
 
     contextChips.hidden = false;
-    for (const relPath of mentions) {
+    for (const item of mentions.values()) {
       const chip = document.createElement('span');
-      const isDir = relPath.endsWith('/');
-      chip.className = `context-chip${isDir ? ' is-dir' : ' is-file'}`;
-      chip.dataset.kind = isDir ? 'dir' : 'file';
-      chip.title = relPath;
-      chip.dataset.path = relPath;
+      const kind = item.kind || 'file';
+      chip.className = `context-chip mention-chip is-${kind}`;
+      chip.dataset.kind = kind;
+      chip.title = item.title || item.path;
+      chip.dataset.path = item.path;
 
-      const icon = isDir
+      const icon = kind === 'dir'
         ? createSvgIcon(
             ['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
             12
           )
-        : createSvgIcon(
-            ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'],
-            12
-          );
+        : kind === 'git'
+          ? createSvgIcon(
+              ['M6 3v12', 'M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M18 9a9 9 0 0 1-9 9'],
+              12
+            )
+          : kind === 'repomap'
+            ? createSvgIcon(
+                ['M3 6l6-3 6 3 6-3v15l-6 3-6-3-6 3z', 'M9 3v15', 'M15 6v15'],
+                12
+              )
+            : kind === 'symbol'
+              ? createSvgIcon(
+                  ['M8 6l-6 6 6 6', 'M16 6l6 6-6 6'],
+                  12
+                )
+              : createSvgIcon(
+                  ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'],
+                  12
+                );
 
       const label = document.createElement('span');
       label.className = 'context-chip-label';
-      label.textContent = `@${getBaseName(relPath)}`;
+      label.textContent = item.label || `@${getBaseName(item.path)}`;
 
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
-      removeBtn.className = 'context-chip-remove';
-      removeBtn.setAttribute('aria-label', `移除引用 ${relPath}`);
+      removeBtn.className = 'context-chip-remove mention-chip-remove';
+      removeBtn.setAttribute('aria-label', `移除引用 ${item.title || item.label || item.path}`);
       removeBtn.title = '移除';
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        mentions.delete(relPath);
+        mentions.delete(item.key);
         renderContextChips();
       });
 
@@ -495,7 +664,12 @@ export function initComposer(options = {}) {
   }
 
   function getMentions() {
-    return Array.from(mentions);
+    return Array.from(mentions.values()).map((item) => {
+      if (item.kind === 'git') return '@git';
+      if (item.kind === 'repomap') return '@repomap';
+      if (item.kind === 'symbol') return `@symbol:${item.path}`;
+      return item.path;
+    });
   }
 
   function revokePreviewUrl(url) {
@@ -792,13 +966,47 @@ export function initComposer(options = {}) {
     autoResize();
   }
 
-  function insertMention(rawPath, { addChip = true, insertText = true } = {}) {
-    const relPath = normalizeRelPath(rawPath);
-    if (!relPath) return;
+  function addMentionChip(descriptor) {
+    const item = makeMentionDescriptor(descriptor);
+    if (!item) return false;
+    mentions.set(item.key, item);
+    renderContextChips();
+    return true;
+  }
+
+  function removeTriggerToken(trigger) {
+    if (!input || !trigger) return;
+    const value = input.value;
+    const safeStart = Math.max(0, Math.min(trigger.start, value.length));
+    const safeEnd = Math.max(safeStart, Math.min(trigger.end, value.length));
+    let before = value.slice(0, safeStart);
+    let after = value.slice(safeEnd);
+    if (/\s$/.test(before) && /^\s/.test(after)) {
+      after = after.slice(1);
+    } else if (!before && /^\s+/.test(after)) {
+      after = after.replace(/^\s+/, '');
+    }
+    input.value = `${before}${after}`;
+    const nextCaret = before.length;
+    input.focus();
+    try {
+      input.setSelectionRange(nextCaret, nextCaret);
+    } catch {
+      // Ignore selection errors.
+    }
+    autoResize();
+  }
+
+  function insertMention(rawPath, { addChip = true, insertText = false } = {}) {
+    if (isChatMode()) {
+      showToast('聊天模式下不支持引用工作区上下文', 'info');
+      return;
+    }
+    const item = makeMentionDescriptor(rawPath);
+    if (!item) return;
 
     if (addChip) {
-      mentions.add(relPath);
-      renderContextChips();
+      addMentionChip(item);
     }
 
     if (insertText && input) {
@@ -809,7 +1017,14 @@ export function initComposer(options = {}) {
       const after = value.slice(end);
       const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
       const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
-      const token = `${needsLeadingSpace ? ' ' : ''}@${relPath}${needsTrailingSpace ? ' ' : ''}`;
+      const displayToken = item.kind === 'git'
+        ? '@git'
+        : item.kind === 'repomap'
+          ? '@repomap'
+          : item.kind === 'symbol'
+            ? `@symbol:${item.path}`
+            : `@${item.path}`;
+      const token = `${needsLeadingSpace ? ' ' : ''}${displayToken}${needsTrailingSpace ? ' ' : ''}`;
       insertTextAtRange(start, end, token);
     }
   }
@@ -830,6 +1045,7 @@ export function initComposer(options = {}) {
     };
     if (autocompleteMenu) {
       autocompleteMenu.hidden = true;
+      autocompleteMenu.classList.remove('mention-popup');
       autocompleteMenu.removeAttribute('data-mode');
       autocompleteMenu.textContent = '';
     }
@@ -843,44 +1059,61 @@ export function initComposer(options = {}) {
     if (!autocompleteMenu) return;
     if (!acState.open) {
       autocompleteMenu.hidden = true;
+      autocompleteMenu.classList.remove('mention-popup');
       autocompleteMenu.textContent = '';
-      if (input) input.setAttribute('aria-expanded', 'false');
+      if (input) {
+        input.setAttribute('aria-expanded', 'false');
+        input.removeAttribute('aria-activedescendant');
+      }
       return;
     }
 
+    const isMention = acState.mode === 'mention';
+    autocompleteMenu.classList.toggle('mention-popup', isMention);
     autocompleteMenu.textContent = '';
     autocompleteMenu.setAttribute('role', 'listbox');
     autocompleteMenu.setAttribute('data-mode', acState.mode || '');
     autocompleteMenu.setAttribute(
       'aria-label',
-      acState.mode === 'slash' ? '斜杠命令' : '引用工作区文件'
+      isMention ? '引用工作区上下文' : '斜杠命令'
     );
 
     const header = document.createElement('div');
     header.className = 'autocomplete-header';
-    header.textContent =
-      acState.mode === 'slash'
-        ? '命令 · ↑↓ 选择 · Tab 补全 · Enter 执行'
-        : '引用文件 · ↑↓ 选择 · Tab/Enter 插入';
+    header.textContent = isMention
+      ? '引用上下文 · ↑↓ 选择 · Tab/Enter 附加 · @symbol: 搜索符号'
+      : '命令 · ↑↓ 选择 · Tab 补全 · Enter 执行';
     autocompleteMenu.appendChild(header);
 
     if (acState.loading && !acState.items.length) {
       const loadingEl = document.createElement('div');
-      loadingEl.className = 'autocomplete-empty';
-      loadingEl.textContent = '正在搜索工作区文件…';
+      loadingEl.className = isMention ? 'autocomplete-empty mention-empty' : 'autocomplete-empty';
+      loadingEl.textContent = acState.trigger?.query && /^symbol:/i.test(acState.trigger.query)
+        ? '正在检索符号索引…'
+        : '正在搜索工作区文件…';
       autocompleteMenu.appendChild(loadingEl);
       autocompleteMenu.hidden = false;
-      if (input) input.setAttribute('aria-expanded', 'true');
+      if (input) {
+        input.setAttribute('aria-expanded', 'true');
+        input.removeAttribute('aria-activedescendant');
+      }
       return;
     }
 
     if (!acState.items.length) {
       const emptyEl = document.createElement('div');
-      emptyEl.className = 'autocomplete-empty';
-      emptyEl.textContent = acState.mode === 'slash' ? '没有匹配的命令' : '没有匹配的工作区文件';
+      emptyEl.className = isMention ? 'autocomplete-empty mention-empty' : 'autocomplete-empty';
+      emptyEl.textContent = isMention
+        ? (acState.trigger?.query && /^symbol:/i.test(acState.trigger.query)
+          ? '没有匹配的符号'
+          : '没有匹配的工作区文件或上下文')
+        : '没有匹配的命令';
       autocompleteMenu.appendChild(emptyEl);
       autocompleteMenu.hidden = false;
-      if (input) input.setAttribute('aria-expanded', 'true');
+      if (input) {
+        input.setAttribute('aria-expanded', 'true');
+        input.removeAttribute('aria-activedescendant');
+      }
       return;
     }
 
@@ -888,14 +1121,17 @@ export function initComposer(options = {}) {
     list.className = 'autocomplete-list';
 
     acState.items.forEach((item, index) => {
+      const isActive = index === acState.activeIndex;
       const option = document.createElement('button');
       option.type = 'button';
       option.id = `ac-option-${index}`;
       option.role = 'option';
-      option.className = `autocomplete-item${index === acState.activeIndex ? ' is-active' : ''}`;
-      option.setAttribute('aria-selected', index === acState.activeIndex ? 'true' : 'false');
+      option.className = isMention
+        ? `autocomplete-item mention-item${isActive ? ' is-active is-selected' : ''}`
+        : `autocomplete-item${isActive ? ' is-active is-selected' : ''}`;
+      option.setAttribute('aria-selected', isActive ? 'true' : 'false');
 
-      if (acState.mode === 'slash') {
+      if (!isMention) {
         const iconWrap = document.createElement('span');
         iconWrap.className = 'autocomplete-icon is-slash';
         iconWrap.textContent = '/';
@@ -916,20 +1152,25 @@ export function initComposer(options = {}) {
 
         option.append(iconWrap, main, desc);
       } else {
-        const iconWrap = document.createElement('span');
-        iconWrap.className = `autocomplete-icon${item.type === 'dir' ? ' is-dir' : ' is-file'}`;
-        iconWrap.appendChild(
-          item.type === 'dir'
-            ? createSvgIcon(['M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'], 13)
-            : createSvgIcon(['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z', 'M14 2v6h6'], 13)
+        const kind = item.kind || (item.type === 'dir' ? 'dir' : 'file');
+        const badgeText = item.badge || (
+          kind === 'git' ? 'GIT'
+            : kind === 'repomap' ? 'MAP'
+              : kind === 'symbol' ? 'SYM'
+                : kind === 'dir' ? 'DIR'
+                  : 'FILE'
         );
+
+        const kindEl = document.createElement('span');
+        kindEl.className = `autocomplete-icon mention-kind is-${kind}`;
+        kindEl.textContent = badgeText;
 
         const main = document.createElement('span');
         main.className = 'autocomplete-main';
-        const nameEl = document.createElement('span');
-        nameEl.className = 'autocomplete-name';
-        nameEl.textContent = item.name || getBaseName(item.path);
-        main.appendChild(nameEl);
+        const labelEl = document.createElement('span');
+        labelEl.className = 'autocomplete-name mention-label';
+        labelEl.textContent = item.label || item.name || getBaseName(item.path);
+        main.appendChild(labelEl);
 
         if (item.line != null) {
           const lineTag = document.createElement('span');
@@ -938,12 +1179,12 @@ export function initComposer(options = {}) {
           main.appendChild(lineTag);
         }
 
-        const desc = document.createElement('span');
-        desc.className = 'autocomplete-desc';
-        desc.textContent = item.path;
-        desc.title = item.snippet ? `${item.path}:${item.line} — ${item.snippet}` : item.path;
+        const metaEl = document.createElement('span');
+        metaEl.className = 'autocomplete-desc mention-meta';
+        metaEl.textContent = item.meta || item.path;
+        metaEl.title = item.title || (item.snippet ? `${item.path}:${item.line} — ${item.snippet}` : item.path);
 
-        option.append(iconWrap, main, desc);
+        option.append(kindEl, main, metaEl);
       }
 
       // Use mousedown to keep focus in the textarea while selecting an option.
@@ -972,10 +1213,11 @@ export function initComposer(options = {}) {
 
   function updateActiveOptionDom() {
     if (!autocompleteMenu) return;
-    const nodes = autocompleteMenu.querySelectorAll('.autocomplete-item');
+    const nodes = autocompleteMenu.querySelectorAll('.autocomplete-item, .mention-item');
     nodes.forEach((node, idx) => {
       const active = idx === acState.activeIndex;
       node.classList.toggle('is-active', active);
+      node.classList.toggle('is-selected', active);
       node.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     if (input && nodes.length) {
@@ -986,22 +1228,27 @@ export function initComposer(options = {}) {
 
   function scrollActiveOptionIntoView() {
     if (!autocompleteMenu) return;
-    const active = autocompleteMenu.querySelector('.autocomplete-item.is-active');
+    const active = autocompleteMenu.querySelector('.autocomplete-item.is-active, .mention-item.is-active');
     if (active && typeof active.scrollIntoView === 'function') {
       active.scrollIntoView({ block: 'nearest' });
     }
   }
 
   async function ensureTreeCache() {
+    const currentRoot = getState('health')?.workspaceRoot || lastWorkspaceRoot;
+    if (currentRoot !== lastWorkspaceRoot) {
+      lastWorkspaceRoot = currentRoot;
+      cachedTree = { fetchedAt: 0, entries: [] };
+    }
     const now = Date.now();
     if (cachedTree.entries.length && now - cachedTree.fetchedAt < TREE_CACHE_TTL_MS) {
       return cachedTree.entries;
     }
     const rootAtStart = lastWorkspaceRoot;
     try {
-      const data = await getWorkspaceTree('', 3);
+      const data = await getWorkspaceTree('', 4);
       const entries = flattenTreeEntries(data?.entries || []);
-      if (rootAtStart === lastWorkspaceRoot) {
+      if (rootAtStart === (getState('health')?.workspaceRoot || lastWorkspaceRoot)) {
         cachedTree = { fetchedAt: Date.now(), entries };
       }
       return entries;
@@ -1011,12 +1258,57 @@ export function initComposer(options = {}) {
   }
 
   async function fetchMentionCandidates(query) {
+    if (isChatMode()) {
+      closeAutocomplete();
+      return;
+    }
     const seq = ++mentionRequestSeq;
-    const normalizedQuery = normalizeRelPath(query);
+    const rawQuery = String(query || '').trim();
+    const isSymbolMode = /^symbol:/i.test(rawQuery);
+    const normalizedQuery = isSymbolMode ? rawQuery.slice(7).trim() : normalizeRelPath(rawQuery);
     const lowerQuery = normalizedQuery.toLowerCase();
 
     acState.loading = true;
     renderAutocomplete();
+
+    // Dedicated `@symbol:<query>` lookup via Repo Map.
+    if (isSymbolMode) {
+      let repoMap = null;
+      try {
+        repoMap = await getRepoMap({ focusQuery: normalizedQuery, maxTokens: 600, maxFiles: 10 });
+      } catch {
+        repoMap = null;
+      }
+      if (seq !== mentionRequestSeq || !acState.open || acState.mode !== 'mention') return;
+      const files = Array.isArray(repoMap?.files) ? repoMap.files : [];
+      const symbolItems = files
+        .map((file) => {
+          const relPath = normalizeRelPath(file?.path || '');
+          if (!relPath) return null;
+          const syms = Array.isArray(file.symbols) ? file.symbols : [];
+          const symPreview = syms.slice(0, 5).join(', ');
+          const metaParts = [];
+          if (file.language) metaParts.push(file.language);
+          if (symPreview) metaParts.push(symPreview);
+          return {
+            kind: 'symbol',
+            type: 'symbol',
+            path: relPath,
+            name: `@symbol:${relPath}`,
+            label: `@symbol:${relPath}`,
+            badge: 'SYM',
+            meta: metaParts.join(' · ') || '符号上下文',
+            title: `@symbol:${relPath}${syms.length ? ` — ${syms.join(', ')}` : ''}`,
+          };
+        })
+        .filter(Boolean);
+
+      acState.loading = false;
+      acState.items = symbolItems.slice(0, MAX_MENTION_ITEMS);
+      acState.activeIndex = 0;
+      renderAutocomplete();
+      return;
+    }
 
     const isDirQuery = normalizedQuery.endsWith('/');
     const dirPath = isDirQuery ? normalizedQuery.slice(0, -1) : '';
@@ -1030,41 +1322,110 @@ export function initComposer(options = {}) {
       !isDirQuery && normalizedQuery.length >= 1
         ? searchWorkspace(normalizedQuery, 30).catch(() => null)
         : Promise.resolve(null);
+    const symbolHintPromise =
+      !isDirQuery && normalizedQuery.length >= 2
+        ? getRepoMap({ focusQuery: normalizedQuery, maxTokens: 600, maxFiles: 10 }).catch(() => null)
+        : Promise.resolve(null);
 
-    const [treeEntries, searchData] = await Promise.all([treePromise, searchPromise]);
+    const [treeEntries, searchData, symbolData] = await Promise.all([
+      treePromise,
+      searchPromise,
+      symbolHintPromise,
+    ]);
     if (seq !== mentionRequestSeq || !acState.open || acState.mode !== 'mention') return;
 
     const merged = new Map();
 
-    // 1. Add workspace tree path matches.
-    for (const entry of treeEntries) {
-      if (lowerQuery) {
-        const hitPath = entry.path.toLowerCase().includes(lowerQuery);
-        const hitName = entry.name.toLowerCase().includes(lowerQuery);
-        if (!hitPath && !hitName) continue;
-      }
-      if (!merged.has(entry.path)) {
-        merged.set(entry.path, { ...entry });
+    // 0. Built-in context mentions (`@git`, `@repomap`).
+    if (!isDirQuery) {
+      for (const builtin of BUILTIN_MENTIONS) {
+        const hayName = builtin.name.toLowerCase();
+        const hayMeta = builtin.meta.toLowerCase();
+        if (
+          !lowerQuery ||
+          hayName.includes(lowerQuery) ||
+          hayMeta.includes(lowerQuery) ||
+          isFuzzySubsequence(hayName, lowerQuery)
+        ) {
+          merged.set(builtin.key, {
+            ...builtin,
+            type: builtin.kind,
+          });
+        }
       }
     }
 
-    // 2. Supplement with content/path matches from api.searchWorkspace.
+    // 1. Add workspace tree path matches (substring or fuzzy subsequence).
+    for (const entry of treeEntries) {
+      const lowerPath = entry.path.toLowerCase();
+      const lowerName = entry.name.toLowerCase();
+      if (lowerQuery) {
+        const matched =
+          lowerPath.includes(lowerQuery) ||
+          lowerName.includes(lowerQuery) ||
+          isFuzzySubsequence(lowerName, lowerQuery) ||
+          isFuzzySubsequence(lowerPath, lowerQuery);
+        if (!matched) continue;
+      }
+      const key = `${entry.type === 'dir' ? 'dir' : 'file'}:${entry.path}`;
+      if (!merged.has(key)) {
+        merged.set(key, {
+          ...entry,
+          kind: entry.type === 'dir' ? 'dir' : 'file',
+          label: entry.name || getBaseName(entry.path),
+          badge: entry.type === 'dir' ? 'DIR' : 'FILE',
+          meta: entry.path,
+          title: entry.path,
+        });
+      }
+    }
+
+    // 2. Supplement with content/path matches from searchWorkspace.
     const matches = Array.isArray(searchData?.matches) ? searchData.matches : [];
     for (const m of matches) {
       const relPath = normalizeRelPath(m?.path);
       if (!relPath) continue;
-      const existing = merged.get(relPath);
+      const key = `file:${relPath}`;
+      const existing = merged.get(key);
       if (existing) {
         if (existing.line == null && m.line != null) existing.line = m.line;
         if (!existing.snippet && m.text) existing.snippet = String(m.text).trim();
       } else {
-        merged.set(relPath, {
+        merged.set(key, {
           path: relPath,
           name: getBaseName(relPath),
+          label: getBaseName(relPath),
+          kind: 'file',
           type: 'file',
+          badge: 'FILE',
+          meta: relPath,
+          title: m.text ? `${relPath}:${m.line} — ${String(m.text).trim()}` : relPath,
           ext: '',
           line: m.line ?? null,
           snippet: m.text ? String(m.text).trim() : '',
+        });
+      }
+    }
+
+    // 3. Surface matching `@symbol:<path>` hits when query matches extracted symbols.
+    const symbolFiles = Array.isArray(symbolData?.files) ? symbolData.files : [];
+    for (const file of symbolFiles) {
+      const relPath = normalizeRelPath(file?.path || '');
+      if (!relPath) continue;
+      const syms = Array.isArray(file.symbols) ? file.symbols : [];
+      const matchingSyms = syms.filter((sym) => String(sym).toLowerCase().includes(lowerQuery));
+      if (!matchingSyms.length) continue;
+      const symKey = `symbol:${relPath}`;
+      if (!merged.has(symKey)) {
+        merged.set(symKey, {
+          kind: 'symbol',
+          type: 'symbol',
+          path: relPath,
+          name: `@symbol:${relPath}`,
+          label: `@symbol:${relPath}`,
+          badge: 'SYM',
+          meta: matchingSyms.slice(0, 4).join(', '),
+          title: `@symbol:${relPath} — ${matchingSyms.join(', ')}`,
         });
       }
     }
@@ -1073,12 +1434,14 @@ export function initComposer(options = {}) {
     candidates.sort((a, b) => {
       const scoreDiff = scoreFileCandidate(a, lowerQuery) - scoreFileCandidate(b, lowerQuery);
       if (scoreDiff !== 0) return scoreDiff;
-      if (a.type !== b.type) return a.type === 'file' ? -1 : 1;
-      return a.path.localeCompare(b.path);
+      const rank = (it) => (it.kind === 'git' || it.kind === 'repomap' ? 0 : it.kind === 'symbol' ? 1 : it.kind === 'file' ? 2 : 3);
+      const rankDiff = rank(a) - rank(b);
+      if (rankDiff !== 0) return rankDiff;
+      return String(a.path || '').localeCompare(String(b.path || ''));
     });
 
     acState.loading = false;
-    acState.items = candidates.slice(0, MAX_AUTOCOMPLETE_ITEMS);
+    acState.items = candidates.slice(0, MAX_MENTION_ITEMS);
     acState.activeIndex = 0;
     renderAutocomplete();
   }
@@ -1108,6 +1471,12 @@ export function initComposer(options = {}) {
       return;
     }
 
+    // Strictly disable `@` workspace mentions in pure `chat` mode.
+    if (isChatMode()) {
+      if (acState.open) closeAutocomplete();
+      return;
+    }
+
     const mentionTrigger = parseMentionTrigger(value, caretPos);
     if (mentionTrigger) {
       const sameQuery =
@@ -1124,10 +1493,16 @@ export function initComposer(options = {}) {
         acState.loading = true;
         renderAutocomplete();
       }
+      const trimmedQuery = String(mentionTrigger.query || '').trim();
+      const delay = !trimmedQuery
+        ? 0
+        : (/^symbol:/i.test(trimmedQuery) || trimmedQuery.length >= 2
+          ? SYMBOL_DEBOUNCE_MS
+          : MENTION_DEBOUNCE_MS);
       mentionDebounceTimer = setTimeout(() => {
         mentionDebounceTimer = null;
         fetchMentionCandidates(mentionTrigger.query);
-      }, mentionTrigger.query ? MENTION_DEBOUNCE_MS : 0);
+      }, delay);
       return;
     }
 
@@ -1181,12 +1556,18 @@ export function initComposer(options = {}) {
     }
 
     if (acState.mode === 'mention') {
+      if (item.kind === 'git' || item.kind === 'repomap' || item.kind === 'symbol') {
+        closeAutocomplete();
+        removeTriggerToken(trigger);
+        addMentionChip(item);
+        return;
+      }
       const relPath = normalizeRelPath(item.path);
       if (!relPath) {
         closeAutocomplete();
         return;
       }
-      if (item.type === 'dir') {
+      if (item.type === 'dir' || item.kind === 'dir') {
         const dirToken = relPath.endsWith('/') ? relPath : `${relPath}/`;
         insertTextAtRange(trigger.start, trigger.end, `@${dirToken}`);
         // Immediately re-query so the user can drill down into the folder.
@@ -1196,9 +1577,8 @@ export function initComposer(options = {}) {
         return;
       }
       closeAutocomplete();
-      insertTextAtRange(trigger.start, trigger.end, `@${relPath} `);
-      mentions.add(relPath);
-      renderContextChips();
+      removeTriggerToken(trigger);
+      addMentionChip({ kind: 'file', path: relPath });
     }
   }
 
@@ -1211,8 +1591,163 @@ export function initComposer(options = {}) {
     closeAutocomplete();
   }
 
-  function prepareSubmission({ allowSlash = false } = {}) {
-    if (!input) return null;
+  async function resolveMentionItem(item) {
+    if (item.kind === 'git') {
+      const [overview, diffData] = await Promise.all([
+        getGitOverview(),
+        getGitDiff('').catch(() => ({ diff: '', truncated: false })),
+      ]);
+      if (!overview || overview.isRepo === false) {
+        return { label: '@git', kind: 'git', body: 'Not a Git repository.' };
+      }
+      const lines = [];
+      const aheadBehind = [];
+      if (overview.ahead) aheadBehind.push(`ahead ${overview.ahead}`);
+      if (overview.behind) aheadBehind.push(`behind ${overview.behind}`);
+      lines.push(
+        `Branch: ${overview.branch || 'HEAD'}${aheadBehind.length ? ` (${aheadBehind.join(', ')})` : ''}`
+      );
+      const changes = Array.isArray(overview.changes) ? overview.changes : [];
+      if (!changes.length) {
+        lines.push('Status: clean working tree');
+      } else {
+        lines.push(`Changes (${changes.length}):`);
+        for (const ch of changes.slice(0, 40)) {
+          lines.push(`  ${ch.status || ch.indexStatus || '?'} ${ch.path}`);
+        }
+        if (changes.length > 40) {
+          lines.push(`  ... (+${changes.length - 40} more files)`);
+        }
+      }
+      const diffText = String(diffData?.diff || '').trim();
+      if (diffText) {
+        lines.push('');
+        lines.push('Diff summary:');
+        lines.push(diffText);
+      }
+      return { label: '@git', kind: 'git', body: lines.join('\n') };
+    }
+
+    if (item.kind === 'repomap') {
+      const res = await getRepoMap({ maxTokens: 1200 });
+      const md = String(res?.markdown || '').trim();
+      if (md) {
+        return { label: '@repomap', kind: 'repomap', body: md };
+      }
+      const files = Array.isArray(res?.files) ? res.files : [];
+      const fallback = files
+        .map((f) => `- ${f.path}${Array.isArray(f.symbols) && f.symbols.length ? `: ${f.symbols.join(', ')}` : ''}`)
+        .join('\n');
+      return { label: '@repomap', kind: 'repomap', body: fallback || '(empty repo map)' };
+    }
+
+    if (item.kind === 'symbol') {
+      const res = await getRepoMap({ focusQuery: item.path, maxTokens: 600, maxFiles: 10 });
+      const files = Array.isArray(res?.files) ? res.files : [];
+      const exact = files.find((f) => normalizeRelPath(f?.path || '') === item.path);
+      if (exact) {
+        const syms = Array.isArray(exact.symbols) ? exact.symbols : [];
+        const meta = [exact.language, exact.lines ? `${exact.lines}L` : ''].filter(Boolean).join(', ');
+        const body = syms.length
+          ? `${exact.path}${meta ? ` (${meta})` : ''}\nSymbols: ${syms.join(', ')}`
+          : `${exact.path}${meta ? ` (${meta})` : ''}\n(no extracted symbols)`;
+        return { label: `@symbol:${item.path}`, kind: 'symbol', body };
+      }
+      const md = String(res?.markdown || '').trim();
+      return { label: `@symbol:${item.path}`, kind: 'symbol', body: md || `(no symbols found for ${item.path})` };
+    }
+
+    if (item.kind === 'dir') {
+      const data = await getWorkspaceTree(item.path, 2);
+      const entries = flattenTreeEntries(data?.entries || []).slice(0, 120);
+      const listing = entries.map((e) => `${e.type === 'dir' ? '[dir] ' : ''}${e.path}`).join('\n');
+      return { label: item.path, kind: 'dir', body: listing || '(empty directory)' };
+    }
+
+    const fileData = await getWorkspaceFile(item.path);
+    if (fileData?.isBinary) {
+      return {
+        label: item.path,
+        kind: 'file',
+        body: `[binary file: ${item.path} (${formatBytes(fileData.size)})]`,
+      };
+    }
+    const content = String(fileData?.content ?? '');
+    const body = fileData?.truncated ? `${content}\n... [truncated by server]` : content;
+    return { label: fileData?.path || item.path, kind: 'file', body };
+  }
+
+  async function resolveMentionsBlock(mentionList) {
+    if (isChatMode() || !Array.isArray(mentionList) || !mentionList.length) return '';
+    const sections = [];
+    let remainingBytes = MAX_MENTION_TOTAL_BYTES;
+    let totalTruncatedNotified = false;
+
+    for (const item of mentionList) {
+      if (remainingBytes <= 256) {
+        if (!totalTruncatedNotified) {
+          totalTruncatedNotified = true;
+          showToast('引用上下文已达到 24 KB 上限，后续条目已跳过', 'warning');
+        }
+        break;
+      }
+      try {
+        const resolved = await resolveMentionItem(item);
+        const openTag = `<context kind="${escapeXmlAttr(resolved.kind)}" label="${escapeXmlAttr(resolved.label)}">`;
+        const closeTag = '</context>';
+        const overhead = byteLengthUtf8(openTag) + byteLengthUtf8(closeTag) + 4;
+        const itemBudget = Math.max(0, Math.min(MAX_MENTION_ITEM_BYTES, remainingBytes - overhead));
+        if (itemBudget <= 0) break;
+        const body = truncateToUtf8Bytes(resolved.body, itemBudget);
+        const block = `${openTag}\n${body}\n${closeTag}`;
+        sections.push(block);
+        remainingBytes -= byteLengthUtf8(block) + 2;
+      } catch (err) {
+        const label = item.label || item.path || item.kind;
+        showToast(`附加引用 ${label} 失败：${err?.message || '未知错误'}`, 'warning');
+      }
+    }
+
+    if (!sections.length) return '';
+    return `<attached_context>\n${sections.join('\n\n')}\n</attached_context>`;
+  }
+
+  function dispatchOutgoing(mode, text, attachments) {
+    if (mode === 'queue') {
+      if (typeof onQueue === 'function') {
+        onQueue(text, attachments);
+      } else if (typeof onSteer === 'function') {
+        onSteer(text, attachments);
+      } else if (typeof onFollowUp === 'function') {
+        onFollowUp(text, attachments);
+      }
+      return;
+    }
+    if (typeof onSend === 'function') {
+      onSend(text, attachments);
+    }
+  }
+
+  function composeFinalText(text, demoRefs, contextBlock) {
+    const parts = [];
+    if (contextBlock) parts.push(contextBlock);
+    if (demoRefs.length) {
+      parts.push(
+        demoRefs
+          .map((d) => {
+            const src = d.source === 'steam' ? 'Steam replays' : 'demos/';
+            return `[CS2 Demo: ${d.name} | 来源: ${src} | 路径: ${d.path}]`;
+          })
+          .join('\n')
+      );
+    }
+    if (text) parts.push(text);
+    return parts.join('\n\n');
+  }
+
+  async function submitMessage(mode = 'send') {
+    if (!input || isResolvingMentions) return;
+    const allowSlash = mode === 'send';
     const text = input.value.trim();
 
     if (allowSlash && text) {
@@ -1220,53 +1755,59 @@ export function initComposer(options = {}) {
       if (slash && SLASH_COMMAND_SET.has(slash.name) && typeof onSlashCommand === 'function') {
         recordPrompt(text);
         dispatchSlash(slash.name, slash.args, slash.raw);
-        return { handledSlash: true };
+        return;
       }
     }
 
     if (hasUploadingAttachments()) {
       showToast('附件正在上传，请稍候…', 'info');
-      return null;
+      return;
     }
 
     const attachments = getPendingAttachments();
     const demoRefs = getPendingDemoRefs();
-    if (!text && !attachments.length && !demoRefs.length) return null;
+    const mentionList = isChatMode() ? [] : Array.from(mentions.values());
+    if (!text && !attachments.length && !demoRefs.length && !mentionList.length) return;
 
-    let finalText = text;
-    if (demoRefs.length) {
-      const refLines = demoRefs.map((d) => {
-        const src = d.source === 'steam' ? 'Steam replays' : 'demos/';
-        return `[CS2 Demo: ${d.name} | 来源: ${src} | 路径: ${d.path}]`;
-      });
-      finalText = finalText ? `${refLines.join('\n')}\n${finalText}` : refLines.join('\n');
+    if (!mentionList.length) {
+      const finalText = composeFinalText(text, demoRefs, '');
+      if (text) recordPrompt(text);
+      clearComposerInput();
+      clearMentions();
+      clearAttachments();
+      dispatchOutgoing(mode, finalText, attachments);
+      return;
     }
 
-    if (text) recordPrompt(text);
-    clearComposerInput();
-    clearMentions();
-    clearAttachments();
-    return { handledSlash: false, text: finalText, attachments };
+    isResolvingMentions = true;
+    const prevStatus = statusEl?.textContent || '';
+    const loadingMsg = '正在收集引用上下文…';
+    setStatus(loadingMsg);
+    try {
+      const contextBlock = await resolveMentionsBlock(mentionList);
+      const finalText = composeFinalText(text, demoRefs, contextBlock);
+      if (!finalText && !attachments.length) {
+        return;
+      }
+      if (text) recordPrompt(text);
+      clearComposerInput();
+      clearMentions();
+      clearAttachments();
+      dispatchOutgoing(mode, finalText, attachments);
+    } finally {
+      isResolvingMentions = false;
+      if (statusEl && statusEl.textContent === loadingMsg) {
+        setStatus(prevStatus);
+      }
+    }
   }
 
   function submitSend() {
-    const payload = prepareSubmission({ allowSlash: true });
-    if (!payload || payload.handledSlash) return;
-    if (typeof onSend === 'function') {
-      onSend(payload.text, payload.attachments);
-    }
+    void submitMessage('send');
   }
 
   function submitQueue() {
-    const payload = prepareSubmission({ allowSlash: false });
-    if (!payload || payload.handledSlash) return;
-    if (typeof onQueue === 'function') {
-      onQueue(payload.text, payload.attachments);
-    } else if (typeof onSteer === 'function') {
-      onSteer(payload.text, payload.attachments);
-    } else if (typeof onFollowUp === 'function') {
-      onFollowUp(payload.text, payload.attachments);
-    }
+    void submitMessage('queue');
   }
 
   // --- Wire DOM listeners ---
@@ -1548,6 +2089,9 @@ export function initComposer(options = {}) {
     updateRuntimeInfo(health);
   });
   subscribe('sessionMode', (mode) => {
+    if (mode === 'chat' && acState.open && acState.mode === 'mention') {
+      closeAutocomplete();
+    }
     const health = getState('health');
     if (health) updateRuntimeInfo(health, { sessionMode: mode });
   });

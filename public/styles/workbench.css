@@ -3905,3 +3905,343 @@
 .runtime-settings-feedback.is-error {
   color: var(--danger);
 }
+
+/* ══════════════════════════════════════════════════════════════════════
+   11. SUBAGENT STATUS CARDS & COMPOSER @-MENTION POPUP / CHIPS
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* Flat Collapsible Subagent Status Card */
+.subagent-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.subagent-card.is-running {
+  border-color: var(--accent-border);
+}
+
+.subagent-card.is-done {
+  border-color: var(--border);
+}
+
+.subagent-card.is-aborted {
+  border-color: var(--warning-border);
+}
+
+.subagent-card.is-error {
+  border-color: var(--danger-border);
+}
+
+.subagent-card-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  user-select: none;
+  transition: background-color 0.12s ease;
+}
+
+.subagent-card-summary::-webkit-details-marker {
+  display: none;
+}
+
+.subagent-card-summary:hover {
+  background: var(--bg-hover);
+}
+
+.subagent-card-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+
+.subagent-card.is-running .subagent-card-dot {
+  background: var(--accent);
+  animation: pulse-dot 1s ease-in-out infinite;
+}
+
+.subagent-card.is-done .subagent-card-dot {
+  background: var(--ok);
+}
+
+.subagent-card.is-aborted .subagent-card-dot {
+  background: var(--warn, var(--warning));
+}
+
+.subagent-card.is-error .subagent-card-dot {
+  background: var(--danger);
+}
+
+.subagent-card-status {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.subagent-card.is-running .subagent-card-status {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.subagent-card.is-done .subagent-card-status {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--ok);
+}
+
+.subagent-card.is-aborted .subagent-card-status {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warn, var(--warning));
+}
+
+.subagent-card.is-error .subagent-card-status {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.subagent-card-task {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.subagent-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.subagent-card-stage {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.subagent-card-badge {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.subagent-card-duration {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.subagent-card-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.subagent-card[open] .subagent-card-chevron {
+  transform: rotate(90deg);
+}
+
+.subagent-card-body {
+  padding: 8px 11px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagent-card-body-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.subagent-card-summary-text {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 220px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+/* Composer @-Mention Popup & Chips */
+.mention-popup {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.mention-item:hover,
+.mention-item.is-active {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.mention-item.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.mention-kind {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.mention-item.is-active .mention-kind {
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.mention-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.mention-meta {
+  flex-shrink: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mention-empty {
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.mention-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 0 6px;
+}
+
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 6px 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  box-shadow: none;
+}
+
+.mention-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.mention-chip-remove:hover {
+  background: var(--bg-hover);
+  color: var(--danger);
+}

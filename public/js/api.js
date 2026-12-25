@@ -489,6 +489,15 @@ export function getWorkspaceContext() {
   return requestJson('/api/workspace/context');
 }
 
+export function getRepoMap({ subpath, focusQuery, maxTokens, maxFiles } = {}) {
+  return requestJson(`/api/workbench/repo-map${buildQuery({
+    subpath,
+    focusQuery,
+    maxTokens,
+    maxFiles,
+  })}`);
+}
+
 export function getSessionStats(sessionId) {
   return requestJson(`/api/sessions/${encodeId(sessionId)}/stats`);
 }

@@ -15,9 +15,12 @@ export const SECRET_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{8,}\b/g,
   /\btvly-[A-Za-z0-9_-]{8,}\b/gi,
   /\bBSA-[A-Za-z0-9_-]{8,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bxox[abprs]-[0-9A-Za-z-]{10,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{8,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
-  /([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)=([^\s"'&]+)/g
+  /\b([A-Za-z0-9_]*(?:API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|CLIENT[_-]?SECRET|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'`;,&]+)/gi,
+  /([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'`;,&]+)/g
 ];
 
 /**

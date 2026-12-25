@@ -670,6 +670,19 @@ const APPROVAL_DECISION_LABELS = Object.freeze({
   deny: '已拒绝'
 });
 
+const SUBAGENT_STATUS_LABELS = Object.freeze({
+  running: '运行中',
+  done: '已完成',
+  aborted: '已中止',
+  error: '失败'
+});
+
+function formatSubagentDuration(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value < 0) return '';
+  return `${(value / 1000).toFixed(1)}s`;
+}
+
 function parseUnifiedDiffLineClass(line) {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) {
     return 'is-meta';
@@ -2064,6 +2077,206 @@ export function initChat({
     return entry;
   }
 
+  function upsertSubagentCard(assistantMsg, data = {}, cardMap = null) {
+    if (!assistantMsg?.cardsEl || !data) return null;
+    const subagentId = String(data.subagentId || '').trim();
+    if (!subagentId) return null;
+
+    const map = cardMap || assistantMsg.subagentCards;
+    let entry = map.get(subagentId) || assistantMsg.subagentCards.get(subagentId);
+
+    if (!entry) {
+      const cardEl = document.createElement('details');
+      cardEl.className = 'subagent-card is-running';
+      cardEl.dataset.subagentId = subagentId;
+
+      const summaryEl = document.createElement('summary');
+      summaryEl.className = 'subagent-card-summary';
+
+      const dotEl = document.createElement('span');
+      dotEl.className = 'subagent-card-dot';
+      dotEl.setAttribute('aria-hidden', 'true');
+
+      const statusEl = document.createElement('span');
+      statusEl.className = 'subagent-card-status';
+      statusEl.textContent = SUBAGENT_STATUS_LABELS.running;
+
+      const taskEl = document.createElement('span');
+      taskEl.className = 'subagent-card-task';
+
+      const metaEl = document.createElement('span');
+      metaEl.className = 'subagent-card-meta';
+
+      const toolBadgeEl = document.createElement('span');
+      toolBadgeEl.className = 'subagent-card-badge';
+
+      const stageEl = document.createElement('span');
+      stageEl.className = 'subagent-card-stage';
+
+      const durationEl = document.createElement('span');
+      durationEl.className = 'subagent-card-duration tabular-nums';
+
+      const chevronEl = document.createElement('span');
+      chevronEl.className = 'subagent-card-chevron';
+      chevronEl.appendChild(createSvgIcon(['M9 18l6-6-6-6'], 12));
+
+      metaEl.append(stageEl, toolBadgeEl, durationEl, chevronEl);
+      summaryEl.append(dotEl, statusEl, taskEl, metaEl);
+
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'subagent-card-body';
+
+      const bodyMetaEl = document.createElement('div');
+      bodyMetaEl.className = 'subagent-card-body-meta';
+      bodyMetaEl.hidden = true;
+
+      const summaryTextEl = document.createElement('div');
+      summaryTextEl.className = 'subagent-card-summary-text';
+      summaryTextEl.textContent = '等待子任务返回结果…';
+
+      bodyEl.append(bodyMetaEl, summaryTextEl);
+      cardEl.append(summaryEl, bodyEl);
+
+      assistantMsg.cardsEl.appendChild(cardEl);
+      assistantMsg.cardsEl.hidden = false;
+      assistantMsg.cardCount += 1;
+
+      entry = {
+        subagentId,
+        assistantMsg,
+        cardEl,
+        statusEl,
+        taskEl,
+        toolBadgeEl,
+        stageEl,
+        durationEl,
+        bodyMetaEl,
+        summaryTextEl,
+        status: 'running',
+        task: '',
+        role: '',
+        model: '',
+        toolCount: 0,
+        stageText: '',
+        summary: '',
+        startedPerf: performance.now(),
+        durationMs: null
+      };
+      assistantMsg.subagentCards.set(subagentId, entry);
+      if (map !== assistantMsg.subagentCards) {
+        map.set(subagentId, entry);
+      }
+    } else {
+      if (map && !map.has(subagentId)) map.set(subagentId, entry);
+      if (!assistantMsg.subagentCards.has(subagentId)) assistantMsg.subagentCards.set(subagentId, entry);
+    }
+
+    if (typeof data.task === 'string' && data.task.trim()) {
+      entry.task = data.task.trim();
+    } else if (!entry.task) {
+      entry.task = '子任务';
+    }
+    if (typeof data.role === 'string' && data.role.trim()) {
+      entry.role = data.role.trim();
+    }
+    if (typeof data.model === 'string' && data.model.trim()) {
+      entry.model = data.model.trim();
+    }
+
+    if (Number.isFinite(Number(data.toolCount)) && Number(data.toolCount) >= 0) {
+      entry.toolCount = Math.max(0, Math.floor(Number(data.toolCount)));
+    }
+
+    if (data.status === 'running' || data.status === 'done' || data.status === 'aborted' || data.status === 'error') {
+      entry.status = data.status;
+    }
+
+    if (typeof data.statusText === 'string' && data.statusText.trim()) {
+      entry.stageText = data.statusText.trim();
+    } else if (typeof data.toolName === 'string' && data.toolName.trim()) {
+      entry.stageText = data.stage === 'tool_end'
+        ? `${data.toolName} 完成`
+        : data.toolName;
+    } else if (typeof data.stage === 'string' && data.stage.trim()) {
+      entry.stageText = data.stage === 'turn_start' ? '思考中…' : data.stage.trim();
+    }
+
+    if (Number.isFinite(Number(data.durationMs)) && data.durationMs !== null && Number(data.durationMs) >= 0) {
+      entry.durationMs = Number(data.durationMs);
+    } else if (entry.status !== 'running' && entry.durationMs === null && entry.startedPerf != null) {
+      entry.durationMs = Math.max(0, performance.now() - entry.startedPerf);
+    }
+
+    if (typeof data.summary === 'string' && data.summary.trim()) {
+      entry.summary = data.summary.trim();
+    }
+
+    entry.cardEl.className = `subagent-card is-${entry.status}`;
+    entry.statusEl.textContent = SUBAGENT_STATUS_LABELS[entry.status] || entry.status;
+    entry.taskEl.textContent = entry.task;
+    entry.taskEl.title = entry.task;
+    entry.toolBadgeEl.textContent = `工具 ${entry.toolCount} 次`;
+
+    const visibleStage = entry.status === 'running' ? entry.stageText : '';
+    entry.stageEl.textContent = visibleStage;
+    entry.stageEl.title = visibleStage;
+    entry.stageEl.hidden = !visibleStage;
+
+    const durText = formatSubagentDuration(entry.durationMs);
+    entry.durationEl.textContent = durText;
+    entry.durationEl.hidden = !durText;
+
+    const metaBits = [];
+    if (entry.role) metaBits.push(`角色: ${entry.role}`);
+    if (entry.model) metaBits.push(`模型: ${entry.model}`);
+    if (entry.subagentId) metaBits.push(`ID: ${entry.subagentId}`);
+    if (metaBits.length > 0) {
+      entry.bodyMetaEl.textContent = metaBits.join(' · ');
+      entry.bodyMetaEl.hidden = false;
+    } else {
+      entry.bodyMetaEl.hidden = true;
+    }
+
+    if (entry.summary) {
+      entry.summaryTextEl.textContent = entry.summary;
+    } else if (entry.status === 'running') {
+      entry.summaryTextEl.textContent = entry.stageText || '子任务执行中…';
+    } else if (entry.status === 'aborted') {
+      entry.summaryTextEl.textContent = '子任务已中止。';
+    } else if (entry.status === 'error') {
+      entry.summaryTextEl.textContent = '子任务执行失败。';
+    } else {
+      entry.summaryTextEl.textContent = '暂无摘要内容。';
+    }
+
+    scrollToBottom(false);
+    return entry;
+  }
+
+  function markRunningSubagentCardsStopped(cardMap, nextStatus = 'aborted') {
+    if (!cardMap || typeof cardMap.values !== 'function') return;
+    const status = nextStatus === 'error' ? 'error' : (nextStatus === 'done' ? 'done' : 'aborted');
+    for (const entry of cardMap.values()) {
+      if (!entry || entry.status !== 'running') continue;
+      entry.status = status;
+      if (entry.durationMs === null && entry.startedPerf != null) {
+        entry.durationMs = Math.max(0, performance.now() - entry.startedPerf);
+      }
+      entry.cardEl.className = `subagent-card is-${status}`;
+      entry.statusEl.textContent = SUBAGENT_STATUS_LABELS[status] || status;
+      entry.stageEl.textContent = '';
+      entry.stageEl.hidden = true;
+      const durText = formatSubagentDuration(entry.durationMs);
+      entry.durationEl.textContent = durText;
+      entry.durationEl.hidden = !durText;
+      if (!entry.summary) {
+        entry.summaryTextEl.textContent = status === 'aborted'
+          ? '子任务已中止。'
+          : (status === 'error' ? '子任务执行失败。' : '子任务已完成。');
+      }
+    }
+  }
+
   function addAssistantMessage(initialText = '正在思考…', { entryId = null } = {}) {
     if (!messagesEl) return null;
     removeWelcomeScreen();
@@ -2146,6 +2359,7 @@ export function initChat({
       chips: new Map(),
       diffCards: new Map(),
       revertedHunks: new Map(),
+      subagentCards: new Map(),
       cardCount: 0,
       getRawMarkdown: () => rawMarkdown,
       setRawMarkdown(text) {
@@ -2321,6 +2535,27 @@ export function initChat({
               isError: Boolean(tc.isError),
               durationMs: tc.durationMs ?? null
             });
+            if (toolName === 'spawn_subagent' && tc.details && typeof tc.details === 'object' && tc.details.subagentId) {
+              const det = tc.details;
+              const rawStatus = String(det.status || (tc.isError ? 'error' : 'done')).toLowerCase();
+              const status = rawStatus === 'aborted'
+                ? 'aborted'
+                : (rawStatus === 'error' || tc.isError ? 'error' : 'done');
+              const taskText = typeof tc.args?.task === 'string' && tc.args.task.trim()
+                ? tc.args.task.trim()
+                : (typeof det.task === 'string' && det.task.trim() ? det.task.trim() : '子任务');
+              upsertSubagentCard(msg, {
+                subagentId: det.subagentId,
+                task: taskText,
+                role: det.role,
+                model: det.model,
+                status,
+                toolCount: det.toolCount ?? det.toolCalls ?? 0,
+                durationMs: det.durationMs ?? tc.durationMs ?? null,
+                summary: det.summary ?? (typeof tc.result === 'string' ? tc.result : ''),
+                isError: status !== 'done'
+              });
+            }
           }
         } else if (Array.isArray(item.toolNames) && item.toolNames.length) {
           for (let i = 0; i < item.toolNames.length; i += 1) {
@@ -2397,6 +2632,7 @@ export function initChat({
       runCacheHit: false,
       currentAssistantRenderedMetrics: false,
       lastToolRounds: 0,
+      subagentCards: new Map(),
       ensureFreshAssistant() {
         if (this.renderer.hasContent()) {
           this.assistantMsg.thinking.finalize();
@@ -2434,6 +2670,9 @@ export function initChat({
         data.type === 'message_start' ||
         data.type === 'message_update' ||
         data.type === 'tool_execution_start' ||
+        data.type === 'subagent_start' ||
+        data.type === 'subagent_progress' ||
+        data.type === 'subagent_end' ||
         data.type === 'approval_required' ||
         data.type === 'file_diff' ||
         data.type === 'checkpoint_created' ||
@@ -2578,6 +2817,54 @@ export function initChat({
           durationMs: data.durationMs ?? null
         });
         break;
+      case 'subagent_start':
+        upsertSubagentCard(
+          s.assistantMsg,
+          {
+            subagentId: data.subagentId,
+            task: data.task,
+            role: data.role,
+            model: data.model,
+            status: 'running',
+            toolCount: 0,
+            statusText: '启动中…'
+          },
+          s.subagentCards
+        );
+        break;
+      case 'subagent_progress':
+        upsertSubagentCard(
+          s.assistantMsg,
+          {
+            subagentId: data.subagentId,
+            stage: data.stage,
+            toolName: data.toolName,
+            toolCount: data.toolCount,
+            statusText: data.statusText,
+            status: 'running'
+          },
+          s.subagentCards
+        );
+        break;
+      case 'subagent_end': {
+        const rawStatus = String(data.status || (data.isError ? 'error' : 'done')).toLowerCase();
+        const status = rawStatus === 'aborted'
+          ? 'aborted'
+          : (rawStatus === 'error' || data.isError ? 'error' : 'done');
+        upsertSubagentCard(
+          s.assistantMsg,
+          {
+            subagentId: data.subagentId,
+            status,
+            durationMs: data.durationMs,
+            toolCount: data.toolCount,
+            summary: data.summary,
+            isError: Boolean(data.isError)
+          },
+          s.subagentCards
+        );
+        break;
+      }
       case 'done': {
         const finishedAt = performance.now();
         const id = data.entryId || data.leafId;
@@ -2593,6 +2880,7 @@ export function initChat({
         }
 
         markRunningChipsStopped(s.assistantMsg, false);
+        markRunningSubagentCardsStopped(s.subagentCards, data.aborted ? 'aborted' : 'done');
         if (s.assistantMsg.thinking.isLive) {
           s.assistantMsg.thinking.finalize(data.metrics?.thinkingMs ?? null);
         }
@@ -2783,6 +3071,7 @@ export function initChat({
     assistantMsg.thinking.finalize();
     assistantMsg.content.classList.remove('is-thinking');
     markRunningChipsStopped(assistantMsg, true);
+    markRunningSubagentCardsStopped(activeStream.subagentCards, 'error');
 
     if (!renderer.hasContent()) {
       assistantMsg.content.classList.add('is-error');
@@ -2814,6 +3103,7 @@ export function initChat({
     assistantMsg.content.classList.remove('is-thinking');
     assistantMsg.thinking.finalize();
     markRunningChipsStopped(assistantMsg, isAborted);
+    markRunningSubagentCardsStopped(s.subagentCards, isAborted ? 'aborted' : 'done');
     expirePendingApprovalCards(isAborted ? '已中断' : '已过期');
     syncLimitContinueButtons(false);
 

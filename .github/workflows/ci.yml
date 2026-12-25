@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # Matches the target Windows/Electron release platform and win32 PowerShell tests.
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+
+      - name: Install root runtime dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci --no-audit --no-fund
+
+      # test/e2e-ui.test.js auto-skips if Chrome is missing, or runs if pre-installed on the runner.
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Run smoke check
+        run: npm run smoke
+
+      - name: Check desktop CommonJS syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path 'desktop/*.cjs' -ErrorAction Stop
+          foreach ($file in $files) {
+            Write-Host "Checking $($file.Name)"
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -651,7 +651,7 @@ export function createAutomationManager({ dbHandle, onTriggerTask } = {}) {
     }
   };
 
-  const listHooks = () => readHooks().map((hook) => ({ ...hook }));
+  const listHooks = () => readHooks().map((hook) => ({ ...hook, command: redactSecrets(hook.command) }));
 
   const saveHook = (hook) => {
     if (!hook || typeof hook !== 'object') {

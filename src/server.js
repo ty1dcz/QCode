@@ -16,6 +16,7 @@ import {
   computeSessionStats,
 } from './runtime/workbench-api.js';
 import { saveUpload, readUpload } from './runtime/uploads.js';
+import { redactSecrets } from './runtime/redaction-trace.js';
 import { createCsDemoRouter } from './cs-demo/http-routes.js';
 
 const DEFAULT_PUBLIC_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
@@ -1862,8 +1863,8 @@ export function createAppServer({
           ...(error.code ? { code: error.code } : {}),
         });
       }
-      console.error('[server] Request error:', error);
-      return sendJson(response, 500, { error: error?.message || 'Internal server error' });
+      console.error('[server] Request error:', redactSecrets(error?.stack || error?.message || String(error)));
+      return sendJson(response, 500, { error: redactSecrets(error?.message || 'Internal server error') });
     }
   });
 

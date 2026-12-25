@@ -420,6 +420,7 @@ export class AgentRuntime {
         getTools: () => this._hookedTools,
         getWorkspaceRoot: () => this.workspaceRoot,
         getThinkingLevel: () => this.thinkingLevel,
+        getEmit: (ctx) => this._activeSessionEmit.get(ctx?.sessionId ?? this._lastActiveSessionId) || null,
         getPermissionCheck: () => async (toolName, args, ctx) => {
           const sid = ctx?.sessionId ?? this._lastActiveSessionId;
           const emitFn = this._activeSessionEmit.get(sid) || undefined;

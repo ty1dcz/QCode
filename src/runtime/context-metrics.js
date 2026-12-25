@@ -278,6 +278,16 @@ export function formatSessionHistoryEntries(tree) {
           if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
             toolItem.durationMs = Math.round(durationMs);
           }
+          if (matched?.details?.subagentId) {
+            toolItem.details = {
+              subagentId: String(matched.details.subagentId),
+              ...(matched.details.status ? { status: String(matched.details.status) } : {}),
+              ...(typeof matched.details.toolCount === 'number' ? { toolCount: matched.details.toolCount } : {}),
+              ...(typeof matched.details.durationMs === 'number' ? { durationMs: Math.round(matched.details.durationMs) } : {}),
+              ...(typeof matched.details.summary === 'string' ? { summary: matched.details.summary } : {}),
+              ...(typeof matched.details.role === 'string' ? { role: matched.details.role } : {})
+            };
+          }
           return toolItem;
         });
         /** @type {any} */

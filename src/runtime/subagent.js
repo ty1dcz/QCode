@@ -1,10 +1,34 @@
 // Isolated child Agent runner and `spawn_subagent` tool definition.
+import { randomUUID } from 'node:crypto';
 import { Agent } from '../core/agent.js';
 import { defaultConvertToLlm } from '../core/context.js';
 
 const DEFAULT_MAX_ROUNDS = 12;
 const MAX_ALLOWED_ROUNDS = 25;
 const SUBAGENT_TOOL_NAME = 'spawn_subagent';
+const MAX_TASK_EVENT_LENGTH = 240;
+const MAX_SUMMARY_EVENT_LENGTH = 500;
+
+/**
+ * Truncate text cleanly for telemetry payloads and compact history details.
+ * @param {any} value
+ * @param {number} maxLength
+ * @returns {string}
+ */
+function truncateText(value, maxLength) {
+  const text = String(value ?? '').trim();
+  if (!text || text.length <= maxLength) return text;
+  if (maxLength <= 1) return text.slice(0, maxLength);
+  return `${text.slice(0, maxLength - 1)}…`;
+}
+
+/**
+ * Generate a compact unique identifier for a subagent execution.
+ * @returns {string}
+ */
+function generateSubagentId() {
+  return `sub_${randomUUID().slice(0, 12)}`;
+}
 
 /**
  * Strict allowlist of read-only tools exposed to `'research'` subagents.
@@ -236,11 +260,12 @@ function isAbortError(error) {
  * Create the `spawn_subagent` tool for delegating isolated subtasks to a child `Agent`.
  *
  * @param {Object} options
- * @param {() => { stream: (opts: any) => AsyncIterable<any> } | null | undefined} options.getModel
+ * @param {() => { stream: (opts: any) => AsyncIterable<any>, model?: string, name?: string } | null | undefined} options.getModel
  * @param {() => Array<import('../ai/types.js').ToolDefinition>} options.getTools
  * @param {() => string} [options.getWorkspaceRoot]
  * @param {() => string | undefined} [options.getThinkingLevel]
  * @param {() => (((toolName: string, args: any, ctx: any) => any) | null | undefined)} [options.getPermissionCheck]
+ * @param {(ctx: any) => (((event: Record<string, any>) => void) | null | undefined)} [options.getEmit]
  * @param {number} [options.maxDepth=1]
  * @returns {import('../ai/types.js').ToolDefinition}
  */
@@ -250,6 +275,7 @@ export function createSubagentTool({
   getWorkspaceRoot,
   getThinkingLevel,
   getPermissionCheck,
+  getEmit,
   maxDepth = 1
 } = {}) {
   const effectiveMaxDepth = Number.isFinite(Number(maxDepth))
@@ -285,6 +311,19 @@ export function createSubagentTool({
     },
     execute: async (args = {}, ctx = {}) => {
       const startedAt = performance.now();
+      const startedEpochMs = Date.now();
+      const emit = (payload) => {
+        if (typeof getEmit !== 'function') return;
+        try {
+          const emitFn = getEmit(ctx);
+          if (typeof emitFn === 'function') {
+            emitFn(payload);
+          }
+        } catch {
+          // Telemetry errors must never disrupt subagent execution.
+        }
+      };
+
       const rawRole = args?.role === undefined || args?.role === null || args?.role === ''
         ? 'research'
         : String(args.role).trim().toLowerCase();
@@ -326,14 +365,40 @@ export function createSubagentTool({
         };
       }
 
+      const subagentId = generateSubagentId();
+      const truncatedTask = truncateText(task, MAX_TASK_EVENT_LENGTH);
+
       if (ctx?.signal?.aborted) {
+        const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+        const content = '子 Agent 任务在启动前已中止。';
+        const summary = truncateText(content, MAX_SUMMARY_EVENT_LENGTH);
+        emit({
+          type: 'subagent_start',
+          subagentId,
+          task: truncatedTask,
+          role,
+          startedAt: startedEpochMs
+        });
+        emit({
+          type: 'subagent_end',
+          subagentId,
+          status: 'aborted',
+          durationMs,
+          toolCount: 0,
+          summary,
+          isError: true
+        });
         return {
-          content: '子 Agent 任务在启动前已中止。',
+          content,
           details: {
+            subagentId,
+            status: 'aborted',
             role,
             rounds: 0,
             toolCalls: 0,
-            durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+            toolCount: 0,
+            durationMs,
+            summary,
             stopReason: 'aborted'
           },
           isError: true
@@ -354,6 +419,10 @@ export function createSubagentTool({
           isError: true
         };
       }
+
+      const modelName = typeof baseModel?.model === 'string' && baseModel.model.trim()
+        ? baseModel.model.trim()
+        : (typeof baseModel?.name === 'string' && baseModel.name.trim() ? baseModel.name.trim() : undefined);
 
       const maxRounds = clampMaxRounds(args?.maxRounds);
       const cwd = ctx?.cwd || (typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : '') || process.cwd();
@@ -395,11 +464,48 @@ export function createSubagentTool({
       let lastAssistantText = '';
       let lastStopReason = 'stop';
 
+      emit({
+        type: 'subagent_start',
+        subagentId,
+        task: truncatedTask,
+        role,
+        ...(modelName ? { model: modelName } : {}),
+        startedAt: startedEpochMs
+      });
+
       const unsubscribe = childAgent.subscribe((event) => {
         if (event.type === 'turn_start') {
           rounds = Math.max(rounds + 1, Number(event.round) || 0);
+          emit({
+            type: 'subagent_progress',
+            subagentId,
+            stage: 'turn_start',
+            toolCount: toolCalls,
+            statusText: `第 ${rounds} 轮思考…`
+          });
         } else if (event.type === 'tool_execution_start') {
           toolCalls += 1;
+          const toolName = typeof event.toolName === 'string' ? event.toolName : undefined;
+          emit({
+            type: 'subagent_progress',
+            subagentId,
+            stage: 'tool_start',
+            ...(toolName ? { toolName } : {}),
+            toolCount: toolCalls,
+            statusText: toolName ? `正在调用 ${toolName}` : '正在调用工具…'
+          });
+        } else if (event.type === 'tool_execution_end') {
+          const toolName = typeof event.toolName === 'string' ? event.toolName : undefined;
+          emit({
+            type: 'subagent_progress',
+            subagentId,
+            stage: 'tool_end',
+            ...(toolName ? { toolName } : {}),
+            toolCount: toolCalls,
+            statusText: toolName
+              ? (event.isError ? `${toolName} 失败` : `${toolName} 完成`)
+              : (event.isError ? '工具执行失败' : '工具执行完成')
+          });
         } else if (event.type === 'message_end' && event.role === 'assistant' && event.message) {
           const text = contentToText(event.message.content).trim();
           if (text) lastAssistantText = text;
@@ -416,20 +522,38 @@ export function createSubagentTool({
           ? 'aborted'
           : (result?.lastAssistantMessage?.stopReason || lastStopReason || 'stop');
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
-        const isError = stopReason === 'aborted' || stopReason === 'error';
+        const status = stopReason === 'aborted'
+          ? 'aborted'
+          : (stopReason === 'error' ? 'error' : 'done');
+        const isError = status !== 'done';
 
         const content = finalText
           || (stopReason === 'aborted'
             ? '子 Agent 任务已中止。'
             : '(子 Agent 未返回文本结论)');
+        const summary = truncateText(content, MAX_SUMMARY_EVENT_LENGTH);
+
+        emit({
+          type: 'subagent_end',
+          subagentId,
+          status,
+          durationMs,
+          toolCount: toolCalls,
+          summary,
+          isError
+        });
 
         return {
           content,
           details: {
+            subagentId,
+            status,
             role,
             rounds,
             toolCalls,
+            toolCount: toolCalls,
             durationMs,
+            summary,
             stopReason
           },
           isError
@@ -440,6 +564,7 @@ export function createSubagentTool({
         const aborted = isAbortError(error) || Boolean(ctx?.signal?.aborted);
         const exceededLimit = /tool-call limit/i.test(message);
         const stopReason = aborted ? 'aborted' : (exceededLimit ? 'max_rounds' : 'error');
+        const status = aborted ? 'aborted' : 'error';
 
         const content = aborted
           ? (lastAssistantText ? `${lastAssistantText}\n\n[子 Agent 已中止]` : '子 Agent 任务已中止。')
@@ -448,14 +573,29 @@ export function createSubagentTool({
               ? `${lastAssistantText}\n\n[子 Agent 已达到最大工具调用轮数 (${maxRounds})]`
               : `子 Agent 已达到最大工具调用轮数 (${maxRounds})。`)
             : `子 Agent 执行失败: ${message}`;
+        const summary = truncateText(content, MAX_SUMMARY_EVENT_LENGTH);
+
+        emit({
+          type: 'subagent_end',
+          subagentId,
+          status,
+          durationMs,
+          toolCount: toolCalls,
+          summary,
+          isError: true
+        });
 
         return {
           content,
           details: {
+            subagentId,
+            status,
             role,
             rounds,
             toolCalls,
+            toolCount: toolCalls,
             durationMs,
+            summary,
             stopReason
           },
           isError: true

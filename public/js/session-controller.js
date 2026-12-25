@@ -614,6 +614,19 @@ export function initSessionController({
         composer?.setStatus(msg);
         break;
       }
+      case 'subagent_start':
+        composer?.setStatus(`子任务启动：${event.role || 'subagent'}…`);
+        break;
+      case 'subagent_progress':
+        if (event.statusText) {
+          composer?.setStatus(`子任务：${event.statusText}`);
+        } else if (event.toolName) {
+          composer?.setStatus(`子任务调用 ${event.toolName}…`);
+        }
+        break;
+      case 'subagent_end':
+        composer?.setStatus(event.status === 'done' ? '子任务完成，正在汇总…' : event.status === 'aborted' ? '子任务已中止' : '子任务执行失败');
+        break;
       case 'tools_activated': {
         const list = Array.isArray(event.tools) ? event.tools.filter(Boolean).map(String) : [];
         if (list.length > 0) {

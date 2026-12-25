@@ -99,6 +99,7 @@ let isQuitting = false;
 let quitCleanupPromise = null;
 let smokeTempDir = null;
 let cachedMasterKey = null;
+let cachedMasterKeyDir = null;
 let autoCheckTimer = null;
 let didScheduleAutoCheck = false;
 const windows = new Set();
@@ -231,48 +232,77 @@ function sameDirPath(a, b) {
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
-function resolveOrCreateMasterKey() {
-  if (isSmokeTest) return null;
-  if (cachedMasterKey) return cachedMasterKey;
-  if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function' || !safeStorage.isEncryptionAvailable()) {
+function writeFileAtomic(targetPath, data, mode) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, data, mode ? { mode } : undefined);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
+  }
+}
+
+function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
+  if (typeof process.env.Q_MASTER_KEY === 'string' && process.env.Q_MASTER_KEY.trim()) {
+    return process.env.Q_MASTER_KEY;
+  }
+  if (
+    !safeStorageRef ||
+    typeof safeStorageRef.isEncryptionAvailable !== 'function' ||
+    !safeStorageRef.isEncryptionAvailable()
+  ) {
     return null;
   }
 
-  const dataDir = path.join(DEFAULT_DATA_ROOT, '.agent-data');
-  const keyFile = path.join(dataDir, 'master-key.dpapi');
-  let tmpFile = null;
-  try {
-    if (fs.existsSync(keyFile)) {
+  const resolvedDir = path.resolve(String(userDataDir || ''));
+  if (cachedMasterKey && cachedMasterKeyDir === resolvedDir) {
+    return cachedMasterKey;
+  }
+
+  const keyFile = path.join(resolvedDir, 'master-key.dpapi');
+  if (fs.existsSync(keyFile)) {
+    try {
       const encrypted = fs.readFileSync(keyFile);
-      const decrypted = safeStorage.decryptString(encrypted);
-      if (!decrypted || typeof decrypted !== 'string') {
+      const decrypted = safeStorageRef.decryptString(encrypted);
+      const trimmed = typeof decrypted === 'string' ? decrypted.trim() : '';
+      if (!trimmed) {
         throw new Error('Decrypted master key is empty.');
       }
-      cachedMasterKey = decrypted;
+      cachedMasterKey = trimmed;
+      cachedMasterKeyDir = resolvedDir;
       return cachedMasterKey;
+    } catch (err) {
+      // Do NOT overwrite an existing key file on decrypt failure so encrypted DB data isn't orphaned.
+      appendLog(
+        'system',
+        `Warning: failed to decrypt DPAPI master key; leaving Q_MASTER_KEY unset without overwriting existing key (${err?.message || 'unknown error'}).`
+      );
+      return null;
     }
+  }
 
-    const generated = crypto.randomBytes(32).toString('base64');
-    const encrypted = safeStorage.encryptString(generated);
-    fs.mkdirSync(dataDir, { recursive: true });
-    tmpFile = path.join(
-      dataDir,
-      `.master-key.dpapi.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    );
-    fs.writeFileSync(tmpFile, encrypted, { mode: 0o600 });
-    fs.renameSync(tmpFile, keyFile);
-    tmpFile = null;
+  try {
+    const generated = crypto.randomBytes(32).toString('hex');
+    const encrypted = safeStorageRef.encryptString(generated);
+    writeFileAtomic(keyFile, encrypted, 0o600);
     cachedMasterKey = generated;
+    cachedMasterKeyDir = resolvedDir;
     return cachedMasterKey;
   } catch (err) {
-    if (tmpFile) {
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        // Ignore temp cleanup failures.
-      }
-    }
-    appendLog('system', `Warning: failed to resolve DPAPI master key: ${err.message}`);
+    appendLog(
+      'system',
+      `Warning: failed to create DPAPI master key (${err?.message || 'unknown error'}).`
+    );
     return null;
   }
 }
@@ -310,8 +340,8 @@ function buildChildEnv(port, workspaceDir) {
     env.SESSION_STORE = 'jsonl';
   }
 
-  if (!process.env.Q_MASTER_KEY) {
-    const masterKey = resolveOrCreateMasterKey();
+  if (!isSmokeTest && !(typeof env.Q_MASTER_KEY === 'string' && env.Q_MASTER_KEY.trim())) {
+    const masterKey = loadOrCreateMasterKey(path.join(DEFAULT_DATA_ROOT, '.agent-data'), safeStorage);
     if (masterKey) {
       env.Q_MASTER_KEY = masterKey;
     }
