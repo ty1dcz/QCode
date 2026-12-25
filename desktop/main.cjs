@@ -100,8 +100,14 @@ let quitCleanupPromise = null;
 let smokeTempDir = null;
 let cachedMasterKey = null;
 let cachedMasterKeyDir = null;
+const AUTO_CHECK_INITIAL_DELAY_MS = 4000;
+const AUTO_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const AUTO_CHECK_FOCUS_MIN_AGE_MS = 60 * 60 * 1000;
+
 let autoCheckTimer = null;
+let autoCheckInterval = null;
 let didScheduleAutoCheck = false;
+let lastAutoCheckAt = 0;
 const windows = new Set();
 
 const updater = createUpdaterService({
@@ -1089,6 +1095,7 @@ function buildMenu() {
 
 async function checkUpdatesFromMenu() {
   const win = BrowserWindow.getFocusedWindow() || getPrimaryWindow();
+  lastAutoCheckAt = Date.now();
   const snap = await updater.checkForUpdates({ silent: false });
   if (snap.status === 'available') {
     const res = await dialog.showMessageBox(win || undefined, {
@@ -1261,6 +1268,7 @@ function registerIpcHandlers() {
   ipcMain.handle('desktop:updater-check', async (event) => {
     try {
       assertTrustedIpcSender(event);
+      lastAutoCheckAt = Date.now();
       const state = await updater.checkForUpdates({ silent: false });
       return { ok: true, state };
     } catch (err) {
@@ -1358,10 +1366,26 @@ async function runSmokeTest() {
 
 // --- App lifecycle ---
 
+function runSilentUpdateCheck(reason) {
+  if (isQuitting || isSmokeTest || !updater.shouldAutoCheckOnStartup()) return;
+  const snap = updater.getSnapshot();
+  if (snap.status === 'checking' || snap.status === 'downloading' || snap.status === 'downloaded') {
+    return;
+  }
+  lastAutoCheckAt = Date.now();
+  updater.checkForUpdates({ silent: true }).catch((err) => {
+    appendLog('system', `[updater:${reason}] ${err.message}`);
+  });
+}
+
 async function performQuitCleanup() {
   if (autoCheckTimer) {
     clearTimeout(autoCheckTimer);
     autoCheckTimer = null;
+  }
+  if (autoCheckInterval) {
+    clearInterval(autoCheckInterval);
+    autoCheckInterval = null;
   }
   if (!quitCleanupPromise) {
     quitCleanupPromise = stopBackend().catch((err) => {
@@ -1390,6 +1414,13 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   if (!isSmokeTest && windows.size === 0) {
     createWindow();
+  }
+});
+
+app.on('browser-window-focus', () => {
+  if (isSmokeTest || isQuitting || !didScheduleAutoCheck) return;
+  if (Date.now() - lastAutoCheckAt >= AUTO_CHECK_FOCUS_MIN_AGE_MS) {
+    runSilentUpdateCheck('focus-check');
   }
 });
 
@@ -1422,16 +1453,18 @@ app.whenReady().then(async () => {
   buildMenu();
   createWindow();
   startBackend({ navigateOnReady: true }).then((result) => {
-    if (result?.ok && !didScheduleAutoCheck && updater.shouldAutoCheckOnStartup()) {
+    if (result?.ok && !didScheduleAutoCheck) {
       didScheduleAutoCheck = true;
+      // Defer focus-triggered checks until after the initial startup check runs.
+      lastAutoCheckAt = Date.now();
       autoCheckTimer = setTimeout(() => {
         autoCheckTimer = null;
-        if (!isQuitting) {
-          updater.checkForUpdates({ silent: true }).catch((err) => {
-            appendLog('system', `[updater:auto-check] ${err.message}`);
-          });
-        }
-      }, 4000);
+        runSilentUpdateCheck('auto-check');
+      }, AUTO_CHECK_INITIAL_DELAY_MS);
+      autoCheckInterval = setInterval(() => {
+        runSilentUpdateCheck('periodic-check');
+      }, AUTO_CHECK_INTERVAL_MS);
+      autoCheckInterval.unref?.();
     }
   }).catch((err) => {
     appendLog('system', `Unhandled startup error: ${err.message}`);
