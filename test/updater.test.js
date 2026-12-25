@@ -72,6 +72,40 @@ function createMockSafeStorage(available = true) {
   };
 }
 
+function createMockAsyncSafeStorage({ available = true, shouldReEncrypt = false, prefix = 'aenc' } = {}) {
+  const stats = {
+    syncCalls: 0,
+    isAsyncAvailableCalls: 0,
+    encryptAsyncCalls: 0,
+    decryptAsyncCalls: 0,
+  };
+  const failSync = (name) => () => {
+    stats.syncCalls += 1;
+    throw new Error(`Deprecated sync safeStorage.${name} should not be called`);
+  };
+  const storage = {
+    isEncryptionAvailable: failSync('isEncryptionAvailable'),
+    encryptString: failSync('encryptString'),
+    decryptString: failSync('decryptString'),
+    isAsyncEncryptionAvailable: async () => {
+      stats.isAsyncAvailableCalls += 1;
+      return available;
+    },
+    encryptStringAsync: async (plain) => {
+      stats.encryptAsyncCalls += 1;
+      return Buffer.from(`${prefix}:${stats.encryptAsyncCalls}:${plain}`, 'utf8');
+    },
+    decryptStringAsync: async (buf) => {
+      stats.decryptAsyncCalls += 1;
+      const text = Buffer.from(buf).toString('utf8');
+      const match = text.match(/^aenc\d*:\d+:(.*)$/s);
+      if (!match) throw new Error('bad async cipher');
+      return { result: match[1], shouldReEncrypt };
+    },
+  };
+  return { storage, stats };
+}
+
 describe('desktop/updater', () => {
   it('validates GitHub owner/repo and generic URLs strictly', () => {
     assert.deepEqual(validateOwnerRepo('ty1dcz', 'QCode.git'), { owner: 'ty1dcz', repo: 'QCode' });
@@ -359,5 +393,142 @@ describe('desktop/updater', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('prefers async safeStorage APIs end-to-end, re-encrypts when requested, and never calls deprecated sync methods', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'q-updater-async-'));
+    try {
+      const mockStorage1 = createMockAsyncSafeStorage({ available: true, shouldReEncrypt: false, prefix: 'aenc1' });
+      const updater1 = createUpdaterService({
+        appVersion: '1.0.0',
+        isPackaged: true,
+        dataRoot: dir,
+        autoUpdater: new MockAutoUpdater(),
+        safeStorage: mockStorage1.storage,
+        env: {},
+      });
+
+      const saved = await updater1.saveConfig({
+        sourceType: 'github',
+        repoSlug: 'ty1dcz/QCode',
+        token: 'github_pat_ASYNC_TOKEN_123',
+      });
+      assert.equal(saved.config.hasToken, true);
+      assert.equal(saved.config.tokenSource, 'dpapi');
+      assert.equal(saved.config.encryptionAvailable, true);
+      assert.equal(JSON.stringify(saved).includes('ASYNC_TOKEN_123'), false);
+      assert.equal(mockStorage1.stats.syncCalls, 0);
+      assert.equal(mockStorage1.stats.encryptAsyncCalls, 1);
+
+      const tokenPath = path.join(dir, '.agent-data', 'updater-token.dpapi');
+      const firstDisk = await readFile(tokenPath, 'utf8');
+      assert.equal(firstDisk, 'aenc1:1:github_pat_ASYNC_TOKEN_123');
+
+      // Reload in a fresh service instance with shouldReEncrypt: true and confirm token rotation + zero sync calls.
+      const mockUpdater2 = new MockAutoUpdater();
+      const mockStorage2 = createMockAsyncSafeStorage({ available: true, shouldReEncrypt: true, prefix: 'aenc2' });
+      const updater2 = createUpdaterService({
+        appVersion: '1.0.0',
+        isPackaged: true,
+        dataRoot: dir,
+        autoUpdater: mockUpdater2,
+        safeStorage: mockStorage2.storage,
+        env: {},
+      });
+
+      // Synchronous snapshot must not call deprecated sync methods either.
+      const preSnap = updater2.getSnapshot();
+      assert.equal(preSnap.config.owner, 'ty1dcz');
+      assert.equal(mockStorage2.stats.syncCalls, 0);
+
+      const checked = await updater2.checkForUpdates();
+      assert.equal(checked.status, 'not-available');
+      assert.equal(checked.config.hasToken, true);
+      assert.equal(checked.config.tokenSource, 'dpapi');
+      assert.equal(checked.config.encryptionAvailable, true);
+      assert.equal(mockUpdater2.lastFeed.token, 'github_pat_ASYNC_TOKEN_123');
+      assert.equal(mockStorage2.stats.syncCalls, 0);
+      assert.equal(mockStorage2.stats.isAsyncAvailableCalls, 1);
+      assert.equal(mockStorage2.stats.decryptAsyncCalls, 1);
+      assert.equal(mockStorage2.stats.encryptAsyncCalls, 1);
+
+      const rotatedDisk = await readFile(tokenPath, 'utf8');
+      assert.equal(rotatedDisk, 'aenc2:1:github_pat_ASYNC_TOKEN_123');
+      assert.notEqual(rotatedDisk, firstDisk);
+
+      // Confirm unavailable async safeStorage rejects plaintext save without calling sync APIs.
+      const mockUnavailable = createMockAsyncSafeStorage({ available: false });
+      const updater3 = createUpdaterService({
+        appVersion: '1.0.0',
+        isPackaged: true,
+        dataRoot: dir,
+        autoUpdater: new MockAutoUpdater(),
+        safeStorage: mockUnavailable.storage,
+        env: {},
+      });
+      await assert.rejects(
+        () => updater3.saveConfig({ token: 'github_pat_SHOULD_FAIL' }),
+        /DPAPI|safeStorage/
+      );
+      assert.equal(mockUnavailable.stats.syncCalls, 0);
+      assert.equal(mockUnavailable.stats.encryptAsyncCalls, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches HTTP status codes accurately without misclassifying unrelated digits', () => {
+    const ghNoTok = { sourceType: 'github', owner: 'ty1dcz', repo: 'QCode' };
+    const ghWithTok = { sourceType: 'github', owner: 'ty1dcz', repo: 'QCode' };
+
+    // Unrelated numbers (port 4040, byte count 4012, duration 4030ms) must NOT map to HTTP 404/401/403.
+    const refused4040 = formatFriendlyUpdateError(new Error('ECONNREFUSED 127.0.0.1:4040'), ghNoTok, false);
+    assert.match(refused4040, /网络请求失败/);
+    assert.doesNotMatch(refused4040, /404|私有仓库/);
+
+    const bytes4012 = formatFriendlyUpdateError(new Error('downloaded 4012 bytes'), ghWithTok, true);
+    assert.equal(bytes4012, 'downloaded 4012 bytes');
+    assert.doesNotMatch(bytes4012, /鉴权失败|401\b/);
+
+    const duration4030 = formatFriendlyUpdateError(new Error('timed out after 4030ms'), ghWithTok, true);
+    assert.equal(duration4030, 'timed out after 4030ms');
+    assert.doesNotMatch(duration4030, /拒绝访问|403\b/);
+
+    const port404 = formatFriendlyUpdateError(new Error('ECONNREFUSED 127.0.0.1:404'), ghNoTok, false);
+    assert.match(port404, /网络请求失败/);
+    assert.doesNotMatch(port404, /私有仓库/);
+
+    // Structured statusCode / status properties take priority.
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('Request failed'), { statusCode: 401 }), ghWithTok, true),
+      /401/
+    );
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('Request failed'), { status: 403 }), ghWithTok, true),
+      /403/
+    );
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('Request failed'), { statusCode: 404 }), ghNoTok, false),
+      /私有仓库/
+    );
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('Request failed'), { statusCode: 404 }), ghWithTok, true),
+      /未找到可用 Release（404）/
+    );
+
+    // Explicit HTTP error strings still map cleanly.
+    assert.match(formatFriendlyUpdateError(new Error('HttpError: 404'), ghNoTok, false), /私有仓库/);
+    assert.match(formatFriendlyUpdateError(new Error('HttpError: 404\n{"message":"Not Found"}'), ghWithTok, true), /未找到可用 Release（404）/);
+    assert.match(formatFriendlyUpdateError(new Error('HTTP 401'), ghWithTok, true), /401/);
+    assert.match(formatFriendlyUpdateError(new Error('status code: 403'), ghWithTok, true), /403/);
+    assert.match(formatFriendlyUpdateError(new Error('status=404'), ghWithTok, true), /404/);
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('404 Not Found in cache'), { statusCode: 500 }), ghWithTok, true),
+      /404 Not Found in cache/
+    );
+    assert.match(
+      formatFriendlyUpdateError(Object.assign(new Error('Cannot find latest.yml'), { statusCode: 404 }), ghWithTok, true),
+      /latest\.yml/
+    );
   });
 });

@@ -122,19 +122,44 @@ function writeFileAtomic(targetPath, data, mode) {
   }
 }
 
+function extractHttpStatusCode(err, raw) {
+  for (const candidate of [err?.statusCode, err?.status]) {
+    const numeric = Number(candidate);
+    if (Number.isInteger(numeric) && numeric >= 100 && numeric <= 599) {
+      return numeric;
+    }
+  }
+  const text = String(raw || '');
+  const explicitMatch = text.match(
+    /\b(?:HttpError\s*:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]?\s*)(\d{3})\b/i
+  );
+  if (explicitMatch) {
+    const parsed = Number(explicitMatch[1]);
+    if (parsed >= 100 && parsed <= 599) return parsed;
+  }
+  const phraseMatch = text.match(
+    /(?:^|[\s(\[:])(401\s+Unauthorized|403\s+Forbidden|404\s+Not\s+Found)\b/i
+  );
+  if (phraseMatch) {
+    return Number(phraseMatch[1].slice(0, 3));
+  }
+  return null;
+}
+
 function formatFriendlyUpdateError(err, config, hasToken) {
   const raw = String(err?.message || err || '未知错误');
   const lower = raw.toLowerCase();
   const code = String(err?.code || '');
+  const httpStatus = extractHttpStatusCode(err, raw);
 
   if (
-    lower.includes('401') ||
+    httpStatus === 401 ||
     lower.includes('bad credentials') ||
     lower.includes('unauthorized')
   ) {
     return 'GitHub 鉴权失败（401）：请检查只读 Token 是否有效或已过期。';
   }
-  if (lower.includes('403') || lower.includes('rate limit') || lower.includes('forbidden')) {
+  if (httpStatus === 403 || lower.includes('rate limit') || lower.includes('forbidden')) {
     return 'GitHub 拒绝访问（403）：请确认 Token 已授予该私有仓库 Contents: Read 权限，或稍后重试。';
   }
   if (
@@ -148,7 +173,7 @@ function formatFriendlyUpdateError(err, config, hasToken) {
     code === 'ERR_UPDATER_NO_PUBLISHED_VERSIONS' ||
     lower.includes('unable to find latest version') ||
     lower.includes('no published versions') ||
-    lower.includes('404')
+    httpStatus === 404
   ) {
     if (config.sourceType === 'github' && !hasToken) {
       return `无法访问 ${config.owner}/${config.repo} 的 Release：若为私有仓库，请点击右上角「配置更新源」填写只读 GitHub Token（Contents: Read）并确认已发布正式 Release。`;
@@ -226,12 +251,23 @@ function createUpdaterService({
   const tokenFile = path.join(dataDir, TOKEN_FILENAME);
   const defaults = readDefaultPublishFromPackage(packageJsonPath);
 
+  const useAsyncSafeStorage = Boolean(
+    safeStorage &&
+    typeof safeStorage.isAsyncEncryptionAvailable === 'function' &&
+    typeof safeStorage.encryptStringAsync === 'function' &&
+    typeof safeStorage.decryptStringAsync === 'function'
+  );
+
   let config = { ...defaults };
   let storedToken = null;
   let storageWarning = '';
   let installing = false;
   let updaterBound = false;
-  let initialized = false;
+  let configLoaded = false;
+  let tokenLoaded = false;
+  let tokenLoadPromise = null;
+  let asyncEncryptionChecked = false;
+  let asyncEncryptionAvailable = false;
   let activeCheckPromise = null;
   let activeDownloadPromise = null;
   let feedGeneration = 0;
@@ -259,7 +295,7 @@ function createUpdaterService({
     canInstall: false
   };
 
-  function isEncryptionAvailable() {
+  function isSyncEncryptionAvailable() {
     return Boolean(
       safeStorage &&
       typeof safeStorage.isEncryptionAvailable === 'function' &&
@@ -267,9 +303,25 @@ function createUpdaterService({
     );
   }
 
-  function loadPersistedState() {
-    if (initialized) return;
-    initialized = true;
+  function isEncryptionAvailable() {
+    return useAsyncSafeStorage ? asyncEncryptionAvailable : isSyncEncryptionAvailable();
+  }
+
+  async function checkEncryptionAvailableAsync() {
+    if (!useAsyncSafeStorage) return isSyncEncryptionAvailable();
+    try {
+      asyncEncryptionAvailable = Boolean(await safeStorage.isAsyncEncryptionAvailable());
+    } catch (err) {
+      asyncEncryptionAvailable = false;
+      onLog('system', `Warning: failed to check async safeStorage availability: ${err?.message || err}`);
+    }
+    asyncEncryptionChecked = true;
+    return asyncEncryptionAvailable;
+  }
+
+  function loadConfigSync() {
+    if (configLoaded) return;
+    configLoaded = true;
     if (isSmokeTest) return;
 
     try {
@@ -277,7 +329,7 @@ function createUpdaterService({
         const raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
         if (raw && typeof raw === 'object') {
           const sourceType = raw.sourceType === 'generic' ? 'generic' : 'github';
-          const next = {
+          config = {
             sourceType,
             owner: typeof raw.owner === 'string' && raw.owner.trim() ? raw.owner.trim() : defaults.owner,
             repo: typeof raw.repo === 'string' && raw.repo.trim() ? raw.repo.trim() : defaults.repo,
@@ -285,16 +337,22 @@ function createUpdaterService({
             autoCheck: raw.autoCheck !== false,
             allowPrerelease: Boolean(raw.allowPrerelease)
           };
-          config = next;
         }
       }
     } catch (err) {
       onLog('system', `Warning: failed to read updater config: ${err.message}`);
     }
+  }
+
+  function loadPersistedState() {
+    loadConfigSync();
+    if (tokenLoaded || useAsyncSafeStorage) return;
+    tokenLoaded = true;
+    if (isSmokeTest) return;
 
     try {
       if (fs.existsSync(tokenFile)) {
-        if (!isEncryptionAvailable()) {
+        if (!isSyncEncryptionAvailable()) {
           storageWarning = '当前系统不支持安全凭据解密（safeStorage 不可用），已忽略已保存的 Token。';
         } else {
           const encrypted = fs.readFileSync(tokenFile);
@@ -308,6 +366,65 @@ function createUpdaterService({
       storageWarning = `读取已保存 Token 失败：${err.message}`;
       onLog('system', `Warning: failed to decrypt updater token: ${err.message}`);
     }
+  }
+
+  async function loadPersistedStateAsync() {
+    loadConfigSync();
+    if (!useAsyncSafeStorage) {
+      loadPersistedState();
+      return;
+    }
+    if (tokenLoaded && asyncEncryptionChecked) return;
+    if (tokenLoadPromise) return tokenLoadPromise;
+
+    tokenLoadPromise = (async () => {
+      if (isSmokeTest) {
+        tokenLoaded = true;
+        asyncEncryptionChecked = true;
+        asyncEncryptionAvailable = false;
+        return;
+      }
+      const available = await checkEncryptionAvailableAsync();
+      if (!tokenLoaded) {
+        tokenLoaded = true;
+        try {
+          if (fs.existsSync(tokenFile)) {
+            if (!available) {
+              storageWarning = '当前系统不支持安全凭据解密（safeStorage 不可用），已忽略已保存的 Token。';
+            } else {
+              const encrypted = fs.readFileSync(tokenFile);
+              const res = await safeStorage.decryptStringAsync(encrypted);
+              const decrypted = res && typeof res === 'object' ? res.result : res;
+              const shouldReEncrypt = Boolean(res && typeof res === 'object' && res.shouldReEncrypt === true);
+              const trimmed = typeof decrypted === 'string' ? decrypted.trim() : '';
+              if (trimmed) {
+                storedToken = trimmed;
+                if (shouldReEncrypt) {
+                  try {
+                    const reEncrypted = await safeStorage.encryptStringAsync(trimmed);
+                    if (Buffer.isBuffer(reEncrypted) && reEncrypted.length > 0) {
+                      writeFileAtomic(tokenFile, reEncrypted, 0o600);
+                    }
+                  } catch (reErr) {
+                    onLog(
+                      'system',
+                      `Warning: failed to re-encrypt updater token after rotation: ${reErr?.message || reErr}`
+                    );
+                  }
+                }
+              }
+            }
+          }
+        } catch (err) {
+          storageWarning = `读取已保存 Token 失败：${err.message}`;
+          onLog('system', `Warning: failed to decrypt updater token: ${err.message}`);
+        }
+      }
+    })().finally(() => {
+      tokenLoadPromise = null;
+    });
+
+    return tokenLoadPromise;
   }
 
   function getEnvToken() {
@@ -504,8 +621,7 @@ function createUpdaterService({
     return { sourceType: 'github', hasToken: Boolean(tokenInfo.token), owner, repo };
   }
 
-  function saveConfig(patch = {}) {
-    loadPersistedState();
+  function prepareSaveConfig(patch = {}) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw new Error('更新配置参数无效。');
     }
@@ -568,46 +684,42 @@ function createUpdaterService({
       throw new Error('正在下载更新，请等待完成后再修改更新源。');
     }
 
-    if (!isSmokeTest) {
-      if (nextTokenRaw && !isEncryptionAvailable()) {
-        throw new Error('当前系统无法启用 DPAPI/safeStorage 加密存储，拒绝以明文保存 GitHub Token。可改为设置环境变量 GH_TOKEN。');
+    return { nextConfig, nextTokenRaw, clearToken, feedChanged };
+  }
+
+  function persistConfigAndToken(nextConfig, { clearToken, nextTokenRaw, encryptedToken }) {
+    const hadConfigFile = fs.existsSync(configFile);
+    const prevConfigContent = hadConfigFile ? fs.readFileSync(configFile) : null;
+    writeFileAtomic(configFile, JSON.stringify(nextConfig, null, 2), 0o600);
+
+    try {
+      if (clearToken) {
+        if (fs.existsSync(tokenFile)) {
+          fs.unlinkSync(tokenFile);
+        }
+        storedToken = null;
+        storageWarning = '';
+      } else if (nextTokenRaw) {
+        writeFileAtomic(tokenFile, encryptedToken, 0o600);
+        storedToken = nextTokenRaw;
+        storageWarning = '';
       }
-
-      const hadConfigFile = fs.existsSync(configFile);
-      const prevConfigContent = hadConfigFile ? fs.readFileSync(configFile) : null;
-      writeFileAtomic(configFile, JSON.stringify(nextConfig, null, 2), 0o600);
-
+    } catch (err) {
+      // Restore previous config file if token mutation failed so disk state stays consistent.
       try {
-        if (clearToken) {
-          if (fs.existsSync(tokenFile)) {
-            fs.unlinkSync(tokenFile);
-          }
-          storedToken = null;
-          storageWarning = '';
-        } else if (nextTokenRaw) {
-          const encrypted = safeStorage.encryptString(nextTokenRaw);
-          writeFileAtomic(tokenFile, encrypted, 0o600);
-          storedToken = nextTokenRaw;
-          storageWarning = '';
+        if (hadConfigFile && prevConfigContent !== null) {
+          writeFileAtomic(configFile, prevConfigContent, 0o600);
+        } else if (fs.existsSync(configFile)) {
+          fs.unlinkSync(configFile);
         }
-      } catch (err) {
-        // Restore previous config file if token mutation failed so disk state stays consistent.
-        try {
-          if (hadConfigFile && prevConfigContent !== null) {
-            writeFileAtomic(configFile, prevConfigContent, 0o600);
-          } else if (fs.existsSync(configFile)) {
-            fs.unlinkSync(configFile);
-          }
-        } catch {
-          // Ignore rollback error.
-        }
-        throw err;
+      } catch {
+        // Ignore rollback error.
       }
-    } else {
-      if (clearToken) storedToken = null;
-      else if (nextTokenRaw) storedToken = nextTokenRaw;
+      throw err;
     }
+  }
 
+  function finalizeSaveConfig(nextConfig, feedChanged) {
     config = nextConfig;
     if (feedChanged) {
       feedGeneration += 1;
@@ -635,8 +747,60 @@ function createUpdaterService({
     });
   }
 
-  async function checkForUpdates({ silent = false } = {}) {
+  function saveConfigSync(patch = {}) {
     loadPersistedState();
+    const { nextConfig, nextTokenRaw, clearToken, feedChanged } = prepareSaveConfig(patch);
+
+    if (!isSmokeTest) {
+      let encryptedToken = null;
+      if (nextTokenRaw) {
+        if (!isSyncEncryptionAvailable()) {
+          throw new Error('当前系统无法启用 DPAPI/safeStorage 加密存储，拒绝以明文保存 GitHub Token。可改为设置环境变量 GH_TOKEN。');
+        }
+        encryptedToken = safeStorage.encryptString(nextTokenRaw);
+      }
+      persistConfigAndToken(nextConfig, { clearToken, nextTokenRaw, encryptedToken });
+    } else {
+      if (clearToken) storedToken = null;
+      else if (nextTokenRaw) storedToken = nextTokenRaw;
+    }
+
+    return finalizeSaveConfig(nextConfig, feedChanged);
+  }
+
+  async function saveConfigAsync(patch = {}) {
+    await loadPersistedStateAsync();
+    const { nextConfig, nextTokenRaw, clearToken, feedChanged } = prepareSaveConfig(patch);
+
+    if (!isSmokeTest) {
+      let encryptedToken = null;
+      if (nextTokenRaw) {
+        if (!(await checkEncryptionAvailableAsync())) {
+          throw new Error('当前系统无法启用 DPAPI/safeStorage 加密存储，拒绝以明文保存 GitHub Token。可改为设置环境变量 GH_TOKEN。');
+        }
+        encryptedToken = await safeStorage.encryptStringAsync(nextTokenRaw);
+        if (!Buffer.isBuffer(encryptedToken) || encryptedToken.length === 0) {
+          throw new Error('safeStorage 加密返回了无效结果。');
+        }
+      }
+      persistConfigAndToken(nextConfig, { clearToken, nextTokenRaw, encryptedToken });
+    } else {
+      if (clearToken) storedToken = null;
+      else if (nextTokenRaw) storedToken = nextTokenRaw;
+    }
+
+    return finalizeSaveConfig(nextConfig, feedChanged);
+  }
+
+  function saveConfig(patch = {}) {
+    if (useAsyncSafeStorage) {
+      return saveConfigAsync(patch);
+    }
+    return saveConfigSync(patch);
+  }
+
+  async function checkForUpdates({ silent = false } = {}) {
+    await loadPersistedStateAsync();
     if (!state.supported) {
       if (silent) return getSnapshot();
       return emitState({
@@ -704,7 +868,7 @@ function createUpdaterService({
   }
 
   async function downloadUpdate() {
-    loadPersistedState();
+    await loadPersistedStateAsync();
     if (!state.supported) {
       return emitState({
         status: 'disabled',
@@ -763,7 +927,7 @@ function createUpdaterService({
   }
 
   async function installUpdate() {
-    loadPersistedState();
+    await loadPersistedStateAsync();
     if (!state.supported) {
       throw new Error('仅安装后的桌面客户端支持重启安装更新。');
     }

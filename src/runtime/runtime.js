@@ -161,6 +161,7 @@ export class AgentRuntime {
     this._envApiKey = this.config.openAiApiKey;
 
     this._apiProtocol = options.config?.apiProtocol === 'responses' ? 'responses' : 'chat_completions';
+    this._execPolicyRules = [];
 
     this.model = options.model ?? new ModelClient({
       apiKey: this.config.openAiApiKey,
@@ -2161,6 +2162,36 @@ export class AgentRuntime {
     return this.worktreeManager.discardWorktree(id);
   }
 
+  async activateWorktree(id) {
+    await this._ensureInitialized();
+    const targetId = String(id || '').trim();
+    const worktrees = await this.worktreeManager.listWorktrees();
+    const wt = worktrees.find((item) => item.id === targetId);
+    if (!wt) {
+      const err = new Error('Worktree 不存在');
+      err.statusCode = 404;
+      err.code = 'WORKTREE_NOT_FOUND';
+      throw err;
+    }
+    if (wt.exists === false) {
+      const err = new Error('Worktree 目录已不存在，请刷新或丢弃该记录');
+      err.statusCode = 404;
+      err.code = 'WORKTREE_MISSING';
+      throw err;
+    }
+    const label = wt.label ? `WT: ${wt.label}` : `WT: ${wt.branch}`;
+    const wsResult = await this.openWorkspace({
+      path: wt.path,
+      name: label,
+      activate: true,
+    });
+    return {
+      ok: true,
+      worktree: wt,
+      ...wsResult,
+    };
+  }
+
   async getLspStatus() {
     await this._ensureInitialized();
     return this.lspManager.getStatus();
@@ -3037,6 +3068,13 @@ export class AgentRuntime {
       this._apiProtocol = saved.apiProtocol;
       this._applyModelConnection({ apiProtocol: this._apiProtocol });
     }
+    if (Array.isArray(saved.execPolicyRules)) {
+      try {
+        this._execPolicyRules = this.permissionManager.setExecPolicyRules(saved.execPolicyRules);
+      } catch {
+        this._execPolicyRules = [];
+      }
+    }
   }
 
   _persistRuntimeSettings() {
@@ -3044,6 +3082,7 @@ export class AgentRuntime {
       maxToolRounds: this.config.maxToolRounds,
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
       apiProtocol: this._apiProtocol,
+      execPolicyRules: this._execPolicyRules,
       updatedAt: new Date().toISOString()
     });
   }
@@ -3053,7 +3092,8 @@ export class AgentRuntime {
     return {
       maxToolRounds: this.config.maxToolRounds,
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
-      apiProtocol: this._apiProtocol
+      apiProtocol: this._apiProtocol,
+      execPolicyRules: this.permissionManager.getExecPolicyRules()
     };
   }
 
@@ -3064,12 +3104,15 @@ export class AgentRuntime {
       deferredToolsEnabled: nextDeferred,
       deferredChanged,
       apiProtocol: nextApiProtocol,
-      apiProtocolChanged
+      apiProtocolChanged,
+      execPolicyRules: nextExecPolicyRules,
+      execPolicyRulesChanged
     } = applyRuntimeSettingsPatch(
       {
         maxToolRounds: this.config.maxToolRounds,
         deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
-        apiProtocol: this._apiProtocol
+        apiProtocol: this._apiProtocol,
+        execPolicyRules: this.permissionManager.getExecPolicyRules()
       },
       patch
     );
@@ -3079,6 +3122,11 @@ export class AgentRuntime {
     this._apiProtocol = nextApiProtocol;
     if (apiProtocolChanged) {
       this._applyModelConnection({ apiProtocol: nextApiProtocol });
+    }
+    if (execPolicyRulesChanged) {
+      this._execPolicyRules = this.permissionManager.setExecPolicyRules(nextExecPolicyRules);
+    } else {
+      this._execPolicyRules = nextExecPolicyRules;
     }
     this._persistRuntimeSettings();
 
@@ -3090,7 +3138,8 @@ export class AgentRuntime {
       ok: true,
       maxToolRounds: this.config.maxToolRounds,
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
-      apiProtocol: this._apiProtocol
+      apiProtocol: this._apiProtocol,
+      execPolicyRules: this.permissionManager.getExecPolicyRules()
     };
   }
 

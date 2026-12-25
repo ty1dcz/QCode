@@ -1434,3 +1434,354 @@ describe('v1.0.2 UI E2E', () => {
     assertCleanPage(ctx);
   });
 });
+
+describe('v1.0.4 & P1 UI E2E', () => {
+  let ctx = null;
+
+  afterEach(async () => {
+    if (ctx) {
+      await ctx.cleanup();
+      ctx = null;
+    }
+  });
+
+  it('persists apiProtocol (responses) and custom ExecPolicy rules across reload and deletion', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await openSettingsModal(ctx.page);
+
+    const protocolSelect = ctx.page.locator('#runtime-api-protocol-select');
+    await protocolSelect.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await protocolSelect.inputValue(), 'chat_completions');
+
+    // Switch API protocol to responses
+    await protocolSelect.selectOption('responses');
+    await ctx.page.waitForFunction(
+      () => {
+        const sel = document.getElementById('runtime-api-protocol-select');
+        const fb = document.querySelector('#settings-body .runtime-settings-card .runtime-settings-feedback');
+        return Boolean(
+          sel &&
+          !sel.disabled &&
+          sel.value === 'responses' &&
+          fb &&
+          !fb.classList.contains('is-error') &&
+          fb.textContent?.includes('Responses API')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Add a custom ExecPolicy rule via .exec-policy-form
+    const policyForm = ctx.page.locator('#settings-body .exec-policy-form');
+    await policyForm.waitFor({ state: 'visible', timeout: 5_000 });
+    await policyForm.locator('.exec-policy-select').selectOption('allow');
+    await policyForm.locator('.exec-policy-prefix-input').fill('mvn test');
+    await policyForm.locator('.exec-policy-reason-input').fill('Allow maven tests');
+    await policyForm.locator('.exec-policy-add-btn').click();
+
+    const ruleItem = ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item');
+    await ruleItem.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await ruleItem.locator('.exec-policy-pill').innerText()).trim(), 'allow');
+    assert.equal((await ruleItem.locator('.exec-policy-prefix').innerText()).trim(), 'mvn test');
+    assert.equal((await ruleItem.locator('.exec-policy-reason').innerText()).trim(), 'Allow maven tests');
+    await ctx.page.waitForFunction(
+      () => {
+        const fb = document.querySelector('#settings-body .exec-policy-feedback');
+        return Boolean(fb && !fb.classList.contains('is-error') && fb.textContent?.includes('已添加规则'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Reload page and confirm both apiProtocol and ExecPolicy rule persisted
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    await openSettingsModal(ctx.page);
+
+    await ctx.page.waitForFunction(
+      () => {
+        const sel = document.getElementById('runtime-api-protocol-select');
+        const items = document.querySelectorAll('#settings-body .exec-policy-list .exec-policy-item');
+        return Boolean(
+          sel &&
+          sel.value === 'responses' &&
+          items.length === 1 &&
+          items[0].textContent?.includes('mvn test') &&
+          items[0].textContent?.includes('Allow maven tests')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    const persistedItem = ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item');
+    assert.equal(await ctx.page.locator('#runtime-api-protocol-select').inputValue(), 'responses');
+    assert.equal((await persistedItem.locator('.exec-policy-pill').innerText()).trim(), 'allow');
+    assert.equal((await persistedItem.locator('.exec-policy-prefix').innerText()).trim(), 'mvn test');
+    assert.equal((await persistedItem.locator('.exec-policy-reason').innerText()).trim(), 'Allow maven tests');
+
+    // Delete the rule and verify empty list persists after reload
+    await persistedItem.locator('.exec-policy-delete-btn').click();
+    await ctx.page.locator('#settings-body .exec-policy-empty').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item').count(), 0);
+
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    await openSettingsModal(ctx.page);
+
+    await ctx.page.locator('#settings-body .exec-policy-empty').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item').count(), 0);
+    assert.equal(await ctx.page.locator('#runtime-api-protocol-select').inputValue(), 'responses');
+    assert.ok(
+      (await ctx.page.locator('#settings-body .exec-policy-count').innerText()).trim().startsWith('0 /'),
+      'Expected ExecPolicy count badge to reset to 0'
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('renders trace usageKeys hint in Stats tab when cached_tokens is omitted', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const baseModel = createMockModel([
+      {
+        chunks: ['Usage ', 'keys check'],
+        delayMs: 10,
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 20,
+          total_tokens: 120,
+        },
+      },
+    ]);
+
+    const tracedModel = {
+      ...baseModel,
+      async *stream(opts) {
+        opts?.onMeta?.({ httpStatus: 200, model: 'mock-e2e-model' });
+        yield* baseModel.stream(opts);
+      },
+    };
+
+    ctx = await createIsolatedE2E({ model: tracedModel });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await ctx.page.locator('#input').fill('Inspect usageKeys trace');
+    await ctx.page.locator('#input').press('Enter');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Usage keys check'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    const dockOpen = await ctx.page.locator('#inspector-dock').evaluate((el) => !el.hidden);
+    if (!dockOpen) {
+      await ctx.page.click('#toggle-inspector');
+    }
+    await ctx.page.click('.inspector-tab[data-tab="stats"]');
+
+    const traceItem = ctx.page.locator('#pane-stats .trace-card .trace-item').first();
+    await traceItem.waitFor({ state: 'visible', timeout: 5_000 });
+
+    const itemText = await traceItem.innerText();
+    assert.ok(itemText.includes('缓存 未返回'), `Expected "缓存 未返回" in trace item, got:\n${itemText}`);
+
+    const keysEl = traceItem.locator('.trace-usage-keys');
+    await keysEl.waitFor({ state: 'visible', timeout: 5_000 });
+    const keysText = (await keysEl.innerText()).trim();
+    assert.ok(keysText.startsWith('usage 字段:'), `Expected .trace-usage-keys to start with "usage 字段:", got: ${keysText}`);
+    assert.ok(keysText.includes('prompt_tokens'), `Expected prompt_tokens in usageKeys hint, got: ${keysText}`);
+    assert.ok(keysText.includes('completion_tokens'), `Expected completion_tokens in usageKeys hint, got: ${keysText}`);
+    assert.ok(keysText.includes('total_tokens'), `Expected total_tokens in usageKeys hint, got: ${keysText}`);
+
+    assertCleanPage(ctx);
+  });
+
+  it('isolates @ mention picker to project mode and manages removable @repomap chips', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Ensure chat mode and verify typing "@" does NOT open .mention-popup
+    await ctx.page.click('.session-create-btn.is-chat');
+    const modeBadge = ctx.page.locator('#topbar-mode-badge');
+    await modeBadge.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await modeBadge.innerText()).trim(), '聊天');
+
+    const composerInput = ctx.page.locator('#input');
+    await composerInput.click();
+    await composerInput.pressSequentially('@');
+    await ctx.page.waitForTimeout(300);
+    assert.equal(await ctx.page.locator('.mention-popup').count(), 0, 'Mention popup must not open in chat mode');
+    assert.equal(await ctx.page.locator('#autocomplete-menu').isHidden(), true, 'Autocomplete menu must stay hidden for @ in chat mode');
+
+    // Switch to project mode and trigger @ mention popup
+    await composerInput.fill('');
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await composerInput.click();
+    await composerInput.pressSequentially('@');
+
+    const mentionPopup = ctx.page.locator('.mention-popup');
+    await mentionPopup.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => {
+        const popup = document.querySelector('.mention-popup');
+        return Boolean(
+          popup &&
+          popup.textContent?.includes('@git') &&
+          popup.textContent?.includes('@repomap')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    const popupText = await mentionPopup.innerText();
+    assert.ok(popupText.includes('@git'), `Expected @git in mention popup, got:\n${popupText}`);
+    assert.ok(popupText.includes('@repomap'), `Expected @repomap in mention popup, got:\n${popupText}`);
+
+    // Select @repomap and verify removable .mention-chip appears and can be cleared
+    await mentionPopup.locator('.mention-item', { hasText: '@repomap' }).click();
+    await mentionPopup.waitFor({ state: 'hidden', timeout: 5_000 });
+
+    const repomapChip = ctx.page.locator('.mention-chip');
+    await repomapChip.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.ok((await repomapChip.innerText()).includes('@repomap'), `Expected @repomap chip label, got: ${await repomapChip.innerText()}`);
+
+    await repomapChip.locator('.mention-chip-remove').click();
+    await ctx.page.waitForFunction(
+      () => document.querySelectorAll('.mention-chip').length === 0,
+      null,
+      { timeout: 5_000 }
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('renders collapsible subagent card for spawn_subagent and toggles Git Worktree modal via Ctrl+K', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const subagentTask = 'Inspect E2E workspace status';
+    const subagentSummary = 'Subagent research finished cleanly.';
+    const model = createMockModel([
+      {
+        toolCalls: [
+          {
+            id: 'call_sub_e2e_1',
+            name: 'spawn_subagent',
+            arguments: {
+              role: 'research',
+              task: subagentTask,
+            },
+          },
+        ],
+      },
+      { content: subagentSummary },
+      { content: 'Parent finished after subagent.' },
+    ]);
+
+    ctx = await createIsolatedE2E({
+      model,
+      enabledToolPacks: ['files', 'data'],
+      permissionMode: 'auto',
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Switch to project mode so spawn_subagent is available
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.locator('#input').fill('Delegate workspace inspection to subagent');
+    await ctx.page.click('#send-button');
+
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Parent finished after subagent.'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    // Verify collapsible .subagent-card appears with status pill (已完成) and task text
+    const subagentCard = ctx.page.locator('#messages details.subagent-card.is-done');
+    await subagentCard.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await subagentCard.locator('.subagent-card-status').innerText()).trim(), '已完成');
+    assert.ok(
+      (await subagentCard.locator('.subagent-card-task').innerText()).includes(subagentTask),
+      `Expected subagent card task text to include "${subagentTask}"`
+    );
+
+    // Verify card toggles open on summary click and displays child summary
+    assert.equal(await subagentCard.getAttribute('open'), null, 'Expected subagent card to start collapsed');
+    await subagentCard.locator('.subagent-card-summary').click();
+    await ctx.page.waitForFunction(
+      () => Boolean(document.querySelector('#messages details.subagent-card.is-done')?.hasAttribute('open')),
+      null,
+      { timeout: 5_000 }
+    );
+    assert.ok(
+      (await subagentCard.locator('.subagent-card-summary-text').innerText()).includes(subagentSummary),
+      `Expected subagent summary text "${subagentSummary}"`
+    );
+    assert.equal(model.getCallCount(), 3, 'Expected parent call + child subagent call + parent wrap-up call');
+
+    // Open Ctrl+K palette, filter for Worktree, and launch Git Worktree 隔离管理 modal
+    await ctx.page.keyboard.press('Control+k');
+    const paletteOverlay = ctx.page.locator('#palette-overlay');
+    await paletteOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.locator('#palette-input').fill('Worktree');
+    const worktreePaletteItem = ctx.page.locator('#palette-list .palette-item', { hasText: 'Git Worktree 隔离管理' });
+    await worktreePaletteItem.waitFor({ state: 'visible', timeout: 5_000 });
+    await worktreePaletteItem.click();
+
+    const worktreeOverlay = ctx.page.locator('#worktree-modal-overlay');
+    await worktreeOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+    const createForm = worktreeOverlay.locator('form.agent-form-card');
+    await createForm.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(
+      (await createForm.locator('button[type="submit"]').innerText()).trim(),
+      '创建隔离 Worktree'
+    );
+
+    // Wait for Worktree list load to settle (matching checkModal helper convention)
+    // and ensure Escape closes the modal cleanly even immediately after launching from Ctrl+K.
+    await ctx.page.waitForFunction(
+      () => {
+        const el = document.querySelector('#worktree-modal-overlay .agent-modal-meta');
+        return Boolean(el && !el.textContent?.includes('正在加载') && !el.textContent?.includes('正在读取'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Close Worktree modal cleanly on Escape
+    await ctx.page.keyboard.press('Escape');
+    await worktreeOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+
+    assertCleanPage(ctx);
+  });
+});

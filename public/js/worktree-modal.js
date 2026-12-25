@@ -55,11 +55,17 @@ function extractErrorInfo(err, fallback = '操作失败') {
     message.includes('脏') ||
     Array.isArray(data?.dirtyFiles) ||
     Array.isArray(data?.uncommittedFiles);
+  const isStreamingLock =
+    status === 409 &&
+    (code.toUpperCase() === 'WORKSPACE_SWITCH_BUSY' ||
+      lower.includes('stream') ||
+      message.includes('流式'));
 
   let badge = '操作失败';
   if (status === 409) {
     if (isConflict) badge = '合并冲突 (409)';
     else if (isDirty) badge = '工作区有未提交改动 (409)';
+    else if (isStreamingLock) badge = '正在流式输出 (409)';
     else badge = '状态冲突 (409)';
   } else if (status > 0) {
     badge = `请求失败 (${status})`;
@@ -73,6 +79,7 @@ function extractErrorInfo(err, fallback = '操作失败') {
     files,
     isConflict,
     isDirty,
+    isStreamingLock,
   };
 }
 
@@ -182,6 +189,7 @@ function normalizeWorktreeItem(wt) {
     changedFiles: Math.max(0, changedCount || 0),
     ahead,
     createdAt,
+    exists: item.exists !== false,
     status: String(item.status || '').trim(),
   };
 }
@@ -362,7 +370,7 @@ function createDiffViewerElement(diffInfo) {
   return wrap;
 }
 
-export function initWorktreeModal({ openAgentModal } = {}) {
+export function initWorktreeModal({ openAgentModal, onActivateWorktree } = {}) {
   function openWorktreeModal({ repoRoot: initialRepoRoot } = {}) {
     if (typeof openAgentModal !== 'function') {
       return null;
@@ -376,6 +384,7 @@ export function initWorktreeModal({ openAgentModal } = {}) {
     let bannerError = null;
     let expandedDiffId = null;
     let diffLoadingId = null;
+    let activatingId = null;
     const diffCache = new Map();
     const cardErrors = new Map();
     const deleteAfterMap = new Map();
@@ -403,6 +412,20 @@ export function initWorktreeModal({ openAgentModal } = {}) {
         confirmDiscardIds.clear();
       },
     });
+
+    const closeModal = () => {
+      if (!modal.isOpen()) return;
+      if (typeof modal.close === 'function') {
+        modal.close();
+        return;
+      }
+      const closeBtn = modal.overlay?.querySelector?.('.modal-header .icon-btn');
+      if (closeBtn && typeof closeBtn.click === 'function') {
+        closeBtn.click();
+        return;
+      }
+      modal.overlay?.click?.();
+    };
 
     // Toolbar
     const toolbar = document.createElement('div');
@@ -614,6 +637,17 @@ export function initWorktreeModal({ openAgentModal } = {}) {
         actions.className = 'agent-modal-card-actions';
         actions.style.flexWrap = 'wrap';
 
+        if (wt.exists !== false) {
+          const activateBtn = document.createElement('button');
+          activateBtn.type = 'button';
+          activateBtn.className = 'inline-card-btn';
+          activateBtn.disabled = isBusy;
+          activateBtn.textContent =
+            activatingId === wtId ? '切换中…' : '在此 Worktree 中工作';
+          activateBtn.addEventListener('click', () => void handleActivate(wt));
+          actions.appendChild(activateBtn);
+        }
+
         const diffBtn = document.createElement('button');
         diffBtn.type = 'button';
         diffBtn.className = 'inline-card-btn';
@@ -795,6 +829,43 @@ export function initWorktreeModal({ openAgentModal } = {}) {
         showToast(info.message, 'error', 3200);
       } finally {
         if (diffLoadingId === wtId) diffLoadingId = null;
+        if (modal.isOpen()) renderList();
+      }
+    };
+
+    const handleActivate = async (wt) => {
+      const wtId = wt.id;
+      if (busyIds.has(wtId)) return;
+
+      busyIds.add(wtId);
+      activatingId = wtId;
+      cardErrors.delete(wtId);
+      bannerError = null;
+      renderBanner();
+      renderList();
+
+      try {
+        const res = await api.activateWorktree(wtId);
+        const displayName =
+          res?.activeWorkspaceName || wt.branch || wt.label || wt.path || wtId;
+        onActivateWorktree?.(res);
+        closeModal();
+        showToast(`已切换至隔离 Worktree：${displayName}`, 'success', 2600);
+      } catch (err) {
+        if (!modal.isOpen()) return;
+        const rawInfo = extractErrorInfo(err, '切换至隔离 Worktree 失败');
+        const info = rawInfo.isStreamingLock
+          ? {
+              ...rawInfo,
+              badge: '正在流式输出 (409)',
+              message: '当前正在流式输出，无法切换工作区',
+            }
+          : rawInfo;
+        cardErrors.set(wtId, info);
+        showToast(info.message, 'error', 3600);
+      } finally {
+        if (activatingId === wtId) activatingId = null;
+        busyIds.delete(wtId);
         if (modal.isOpen()) renderList();
       }
     };

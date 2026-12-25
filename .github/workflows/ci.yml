@@ -42,7 +42,102 @@ jobs:
 
       # test/e2e-ui.test.js auto-skips if Chrome is missing, or runs if pre-installed on the runner.
       - name: Run unit and integration tests
-        run: npm test
+        shell: pwsh
+        run: |
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8
+          $OutputEncoding = $utf8
+          $logPath = "$env:RUNNER_TEMP\npm-test.log"
+
+          $prevErrorActionPreference = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $global:LASTEXITCODE = $null
+          try {
+            npm test 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\npm-test.log"
+            $exitCode = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevErrorActionPreference
+          }
+          if ($null -eq $exitCode) { $exitCode = 1 }
+
+          $rawLines = if (Test-Path -LiteralPath $logPath) {
+            @(Get-Content -LiteralPath $logPath -Encoding UTF8)
+          } else {
+            @()
+          }
+          $cleanLines = @($rawLines | ForEach-Object { $_ -replace '\x1b\[[0-9;]*[A-Za-z]', '' })
+          $cross = [char]0x2716 # heavy multiplication x (failing tests marker)
+          $info = [char]0x2139  # information source (node --test summary marker)
+
+          if ($exitCode -ne 0) {
+            $matchIndex = -1
+            for ($i = $cleanLines.Count - 1; $i -ge 0; $i--) {
+              if ($cleanLines[$i] -match "^\s*$cross failing tests:") {
+                $matchIndex = $i
+                break
+              }
+            }
+
+            if ($matchIndex -ge 0) {
+              $selected = $cleanLines[$matchIndex..($cleanLines.Count - 1)]
+              $sourceLabel = "$cross failing tests: to EOF"
+            } elseif ($cleanLines.Count -gt 120) {
+              $selected = $cleanLines[($cleanLines.Count - 120)..($cleanLines.Count - 1)]
+              $sourceLabel = 'last 120 lines'
+            } elseif ($cleanLines.Count -gt 0) {
+              $selected = $cleanLines
+              $sourceLabel = 'full log'
+            } else {
+              $selected = @('(no test output captured)')
+              $sourceLabel = 'empty log'
+            }
+
+            $snippet = ($selected -join "`n").TrimEnd()
+            if ([string]::IsNullOrWhiteSpace($snippet)) {
+              $snippet = '(no test output captured)'
+            }
+
+            $maxBytes = 60000
+            if ($utf8.GetByteCount($snippet) -gt $maxBytes) {
+              $suffix = "`n... (truncated to stay under 64 KB)"
+              $budget = $maxBytes - $utf8.GetByteCount($suffix)
+              $bytes = $utf8.GetBytes($snippet)
+              $cut = $budget
+              while ($cut -gt 0 -and ($bytes[$cut] -band 0xC0) -eq 0x80) {
+                $cut--
+              }
+              $snippet = $utf8.GetString($bytes, 0, $cut) + $suffix
+            }
+
+            $fence = '```'
+            while ($snippet.Contains($fence)) {
+              $fence += '`'
+            }
+
+            $markdown = "### Unit and integration tests failed (exit code $exitCode, $sourceLabel)`n`n${fence}text`n$snippet`n${fence}`n"
+            if ($env:GITHUB_STEP_SUMMARY) {
+              [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $markdown, $utf8)
+            }
+            exit $exitCode
+          }
+
+          $summaryMap = [ordered]@{}
+          foreach ($key in 'tests', 'pass', 'fail', 'skipped') {
+            for ($i = $cleanLines.Count - 1; $i -ge 0; $i--) {
+              if ($cleanLines[$i] -match "^\s*$info\s+$key\b") {
+                $summaryMap[$key] = $cleanLines[$i].Trim()
+                break
+              }
+            }
+          }
+          $summaryLine = if ($summaryMap.Count -gt 0) {
+            "Unit and integration tests passed: $($summaryMap.Values -join ' | ')"
+          } else {
+            'Unit and integration tests passed (exit code 0).'
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "$summaryLine`n", $utf8)
+          }
 
       - name: Run smoke check
         run: npm run smoke

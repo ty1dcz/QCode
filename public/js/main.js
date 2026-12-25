@@ -832,7 +832,14 @@ function boot() {
       toggleWorkMode: () => agentModals.toggleWorkMode(),
       openProcesses: () => agentModals.openProcessesModal(),
       openCheckpoints: () => agentModals.openCheckpointsModal(),
-      openWorktrees: () => initWorktreeModal({ openAgentModal: agentModals.openAgentModal }).openWorktreeModal(),
+      openWorktrees: () => initWorktreeModal({
+        openAgentModal: agentModals.openAgentModal,
+        onActivateWorktree: (res) => {
+          if (res?.workspaces || res?.activeWorkspaceId) {
+            workspacePopover.applyState(res, { refreshSideViews: true });
+          }
+        },
+      }).openWorktreeModal(),
       openMcpServers: () => agentModals.openMcpModal(),
       openCdp: () => settingsModals.openCdpModal(),
       openUsage: () => settingsModals.openUsageModal(),

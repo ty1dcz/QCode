@@ -349,7 +349,24 @@ export function createPermissionManager({
     ? approvalTimeoutMs
     : 120_000;
   const defaultAllowReadOnlyShell = Boolean(allowReadOnlyShell);
-  const defaultExecPolicyRules = Array.isArray(execPolicyRules) ? execPolicyRules : [];
+
+  /**
+   * Clone custom execpolicy prefix rules defensively so external mutations
+   * cannot silently change live permission checks.
+   * @param {any} rules
+   * @returns {Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>}
+   */
+  function cloneExecPolicyRules(rules) {
+    if (!Array.isArray(rules)) return [];
+    return rules
+      .filter((rule) => rule && typeof rule === 'object' && !Array.isArray(rule) && Array.isArray(rule.prefix))
+      .map((rule) => ({
+        ...rule,
+        prefix: [...rule.prefix]
+      }));
+  }
+
+  let currentExecPolicyRules = cloneExecPolicyRules(execPolicyRules);
 
   /** @type {Map<string, Set<string>>} */
   const sessionApprovals = new Map();
@@ -383,6 +400,29 @@ export function createPermissionManager({
    */
   function getCodexPolicy() {
     return mapPermissionToCodexPolicy(mode);
+  }
+
+  /**
+   * Return a defensive copy of the live custom execpolicy prefix rules.
+   * @returns {Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>}
+   */
+  function getExecPolicyRules() {
+    return cloneExecPolicyRules(currentExecPolicyRules);
+  }
+
+  /**
+   * Hot-update the live custom execpolicy prefix rules without rebuilding the manager.
+   * Throws `TypeError` if `nextRules` is not an array.
+   *
+   * @param {Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>} nextRules
+   * @returns {Array<{ id?: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>}
+   */
+  function setExecPolicyRules(nextRules) {
+    if (!Array.isArray(nextRules)) {
+      throw new TypeError('ExecPolicy rules must be an array.');
+    }
+    currentExecPolicyRules = cloneExecPolicyRules(nextRules);
+    return getExecPolicyRules();
   }
 
   /**
@@ -524,7 +564,7 @@ export function createPermissionManager({
       : defaultAllowReadOnlyShell;
     const effectiveCustomRules = Array.isArray(customRules)
       ? customRules
-      : defaultExecPolicyRules;
+      : currentExecPolicyRules;
     const isShellCommandTool = SHELL_COMMAND_TOOLS.has(name);
     const shellCommand = isShellCommandTool && typeof args?.command === 'string' ? args.command : '';
 
@@ -757,6 +797,8 @@ export function createPermissionManager({
     getMode,
     setMode,
     getCodexPolicy,
+    getExecPolicyRules,
+    setExecPolicyRules,
     clearSessionApprovals,
     listPendingApprovals,
     resolveApproval,

@@ -14,6 +14,11 @@ export const META_CDP_CONFIG_KEY = 'cdp_config';
 export const META_RUNTIME_SETTINGS_KEY = 'runtime_settings';
 export const MIN_MAX_TOOL_ROUNDS = 10;
 export const MAX_MAX_TOOL_ROUNDS = 200;
+export const MAX_EXEC_POLICY_RULES = 50;
+const MAX_EXEC_POLICY_PREFIX_ITEMS = 12;
+const MAX_EXEC_POLICY_REASON_LEN = 200;
+const MAX_EXEC_POLICY_ID_LEN = 64;
+const VALID_EXEC_POLICY_DECISIONS = new Set(['allow', 'prompt', 'forbidden']);
 export const SEARCH_PROVIDER_SET = new Set(SEARCH_PROVIDERS);
 
 export function normalizeBaseUrl(raw) {
@@ -336,6 +341,103 @@ export function applySearchConfigPatch(currentConfig, patch = {}) {
   return next;
 }
 
+function invalidExecPolicyRulesError(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  err.code = 'INVALID_EXEC_POLICY_RULES';
+  return err;
+}
+
+/**
+ * Validate and normalize custom Codex-style execpolicy prefix rules.
+ *
+ * @param {unknown} rawRules
+ * @returns {Array<{ id: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }>}
+ */
+export function validateExecPolicyRules(rawRules) {
+  if (!Array.isArray(rawRules)) {
+    throw invalidExecPolicyRulesError('execPolicyRules must be an array.');
+  }
+  if (rawRules.length > MAX_EXEC_POLICY_RULES) {
+    throw invalidExecPolicyRulesError(`execPolicyRules must contain at most ${MAX_EXEC_POLICY_RULES} rules.`);
+  }
+
+  const usedIds = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < rawRules.length; i += 1) {
+    const rule = rawRules[i];
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      throw invalidExecPolicyRulesError(`execPolicyRules[${i}] must be an object.`);
+    }
+
+    const decision = typeof rule.decision === 'string' ? rule.decision.trim().toLowerCase() : '';
+    if (!VALID_EXEC_POLICY_DECISIONS.has(decision)) {
+      throw invalidExecPolicyRulesError(`execPolicyRules[${i}].decision must be "allow", "prompt", or "forbidden".`);
+    }
+
+    if (
+      !Array.isArray(rule.prefix) ||
+      rule.prefix.length === 0 ||
+      rule.prefix.length > MAX_EXEC_POLICY_PREFIX_ITEMS
+    ) {
+      throw invalidExecPolicyRulesError(
+        `execPolicyRules[${i}].prefix must be an array with 1 to ${MAX_EXEC_POLICY_PREFIX_ITEMS} items.`
+      );
+    }
+
+    const prefix = [];
+    for (let j = 0; j < rule.prefix.length; j += 1) {
+      const rawToken = rule.prefix[j];
+      if (typeof rawToken !== 'string') {
+        throw invalidExecPolicyRulesError(`execPolicyRules[${i}].prefix[${j}] must be a non-empty string.`);
+      }
+      if (/[\0\r\n]/.test(rawToken)) {
+        throw invalidExecPolicyRulesError(`execPolicyRules[${i}].prefix[${j}] must be a single-line string without NUL/CR/LF.`);
+      }
+      const token = rawToken.trim();
+      if (!token) {
+        throw invalidExecPolicyRulesError(`execPolicyRules[${i}].prefix[${j}] must be a non-empty string.`);
+      }
+      prefix.push(token);
+    }
+
+    if (rule.reason !== undefined && rule.reason !== null && typeof rule.reason !== 'string') {
+      throw invalidExecPolicyRulesError(`execPolicyRules[${i}].reason must be a string.`);
+    }
+    const reason = typeof rule.reason === 'string'
+      ? rule.reason.replace(/[\0\r\n]+/g, ' ').trim().slice(0, MAX_EXEC_POLICY_REASON_LEN)
+      : '';
+
+    const rawId = typeof rule.id === 'string' ? rule.id.trim() : '';
+    const sanitizedBase = rawId
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, MAX_EXEC_POLICY_ID_LEN) || `rule-${i + 1}`;
+    let id = sanitizedBase;
+    let suffix = 2;
+    while (usedIds.has(id)) {
+      const tag = `-${suffix}`;
+      id = `${sanitizedBase.slice(0, MAX_EXEC_POLICY_ID_LEN - tag.length)}${tag}`;
+      suffix += 1;
+    }
+    usedIds.add(id);
+
+    /** @type {{ id: string, decision: 'allow' | 'prompt' | 'forbidden', prefix: string[], reason?: string }} */
+    const entry = {
+      id,
+      decision: /** @type {'allow' | 'prompt' | 'forbidden'} */ (decision),
+      prefix
+    };
+    if (reason) {
+      entry.reason = reason;
+    }
+    normalized.push(entry);
+  }
+
+  return normalized;
+}
+
 export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     const err = new Error('Runtime settings patch must be an object.');
@@ -389,12 +491,24 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     nextApiProtocol = patch.apiProtocol;
   }
 
+  const currentExecPolicyRules = Array.isArray(currentSettings.execPolicyRules)
+    ? currentSettings.execPolicyRules
+    : [];
+  let nextExecPolicyRules = currentExecPolicyRules;
+  let execPolicyRulesChanged = false;
+  if (patch.execPolicyRules !== undefined) {
+    nextExecPolicyRules = validateExecPolicyRules(patch.execPolicyRules);
+    execPolicyRulesChanged = JSON.stringify(nextExecPolicyRules) !== JSON.stringify(currentExecPolicyRules);
+  }
+
   return {
     maxToolRounds: nextMaxToolRounds,
     deferredToolsEnabled: nextDeferred,
     deferredChanged: nextDeferred !== Boolean(currentSettings.deferredToolsEnabled),
     apiProtocol: nextApiProtocol,
-    apiProtocolChanged: nextApiProtocol !== (currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions')
+    apiProtocolChanged: nextApiProtocol !== (currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions'),
+    execPolicyRules: nextExecPolicyRules,
+    execPolicyRulesChanged
   };
 }
 

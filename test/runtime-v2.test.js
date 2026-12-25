@@ -159,7 +159,8 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
       ok: true,
       maxToolRounds: 88,
       deferredToolsEnabled: false,
-      apiProtocol: 'chat_completions'
+      apiProtocol: 'chat_completions',
+      execPolicyRules: []
     });
 
     const healthUpdated = await fetchJson(`${baseUrl1}/api/health`);

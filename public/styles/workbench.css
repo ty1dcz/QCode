@@ -3947,6 +3947,225 @@
   color: var(--danger);
 }
 
+/* Custom ExecPolicy Command Rules (.runtime-settings-card) */
+.exec-policy-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  box-shadow: none;
+}
+
+.exec-policy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.exec-policy-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.exec-policy-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.exec-policy-count.is-limit {
+  color: var(--danger);
+}
+
+.exec-policy-empty {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  box-shadow: none;
+}
+
+.exec-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.exec-policy-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+.exec-policy-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-transform: lowercase;
+  box-shadow: none;
+}
+
+.exec-policy-pill.is-allow {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--ok);
+}
+
+.exec-policy-pill.is-prompt {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.exec-policy-pill.is-forbidden {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.exec-policy-rule-main {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.exec-policy-prefix {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.exec-policy-reason {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.exec-policy-delete-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.exec-policy-delete-btn:hover:not(:disabled) {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.exec-policy-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.exec-policy-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.exec-policy-select {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.exec-policy-select option {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.exec-policy-input {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: none;
+}
+
+.exec-policy-input::placeholder {
+  color: var(--text-dim);
+}
+
+.exec-policy-prefix-input {
+  flex: 1 1 140px;
+  font-family: var(--font-mono);
+}
+
+.exec-policy-reason-input {
+  flex: 1 1 130px;
+}
+
+.exec-policy-select:focus,
+.exec-policy-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.exec-policy-select:disabled,
+.exec-policy-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.exec-policy-add-btn {
+  flex-shrink: 0;
+  height: 28px;
+  box-shadow: none;
+}
+
+.exec-policy-feedback {
+  font-size: 11.5px;
+  color: var(--ok);
+}
+
+.exec-policy-feedback.is-error {
+  color: var(--danger);
+}
+
 /* ══════════════════════════════════════════════════════════════════════
    11. SUBAGENT STATUS CARDS & COMPOSER @-MENTION POPUP / CHIPS
    ══════════════════════════════════════════════════════════════════════ */

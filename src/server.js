@@ -1722,6 +1722,16 @@ export function createAppServer({
         return sendJson(response, 200, { ok: true, ...result });
       }
 
+      const worktreeActivateMatch = /^\/api\/worktrees\/([^/]+)\/activate$/.exec(pathname);
+      if (worktreeActivateMatch && method === 'POST') {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(worktreeActivateMatch[1], 'worktree id');
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.activateWorktree(id));
+      }
+
       const worktreeIdMatch = /^\/api\/worktrees\/([^/]+)$/.exec(pathname);
       if (worktreeIdMatch && method === 'DELETE') {
         if (hasTraversalPattern(rawPath)) {

@@ -852,6 +852,9 @@ export function saveRuntimeSettings(patch = {}) {
     if (patch.apiProtocol !== undefined) {
       body.apiProtocol = String(patch.apiProtocol);
     }
+    if (patch.execPolicyRules !== undefined) {
+      body.execPolicyRules = patch.execPolicyRules;
+    }
   }
   return requestJson('/api/runtime/settings', {
     method: 'POST',
@@ -898,6 +901,12 @@ export function mergeWorktree(id, { message, deleteAfter } = {}) {
   return requestJson(`/api/worktrees/${encodeId(id)}/merge`, {
     method: 'POST',
     body,
+  });
+}
+
+export function activateWorktree(id) {
+  return requestJson(`/api/worktrees/${encodeId(id)}/activate`, {
+    method: 'POST',
   });
 }
 

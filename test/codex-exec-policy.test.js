@@ -14,6 +14,11 @@ import {
   mapPermissionToCodexPolicy as reexportedMapPolicy,
   evaluateCommandPolicy as reexportedEvaluate
 } from '../src/runtime/permissions.js';
+import {
+  MAX_EXEC_POLICY_RULES,
+  validateExecPolicyRules,
+  applyRuntimeSettingsPatch
+} from '../src/runtime/runtime-settings.js';
 
 describe('Codex ExecPolicy constants and mode mapping', () => {
   it('exports frozen SANDBOX_MODES and APPROVAL_POLICIES and re-exports from permissions.js', () => {
@@ -390,5 +395,224 @@ describe('permissionManager execpolicy integration', () => {
     assert.equal(blockedSafety.allowed, false);
     assert.match(blockedSafety.reason, /safety-guard/i);
     assert.match(blockedSafety.reason, /blocked by execpolicy:/i);
+  });
+
+  it('hot-updates live execpolicy rules via getExecPolicyRules()/setExecPolicyRules() in ask mode', async () => {
+    const events = [];
+    const pm = createPermissionManager({ initialMode: 'ask' });
+    assert.deepEqual(pm.getExecPolicyRules(), []);
+
+    // Rejects non-array inputs cleanly
+    assert.throws(() => pm.setExecPolicyRules(null), TypeError);
+
+    // Initially, `npm test` prompts in ask mode
+    const initialPrompt = pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'npm test' },
+      emitEvent: (ev) => events.push(ev)
+    });
+    const pendingBefore = pm.listPendingApprovals('s-live');
+    assert.equal(pendingBefore.length, 1);
+    pm.resolveApproval(pendingBefore[0].requestId, 'deny');
+    const deniedBefore = await initialPrompt;
+    assert.equal(deniedBefore.allowed, false);
+
+    // Hot-update with allow + forbidden + prompt rules
+    const inputRules = [
+      { id: 'allow-npm-test', decision: 'allow', prefix: ['npm', 'test'], reason: 'Allow tests' },
+      { id: 'deny-git-push', decision: 'forbidden', prefix: ['git', 'push'], reason: 'No push' },
+      { id: 'prompt-echo', decision: 'prompt', prefix: ['echo'], reason: 'Confirm echo' }
+    ];
+    const stored = pm.setExecPolicyRules(inputRules);
+    assert.deepEqual(stored, inputRules);
+
+    // Defensive cloning: mutating caller array or returned copy must not alter live rules
+    inputRules[0].prefix.push('--evil');
+    stored[0].prefix.push('--other');
+    assert.deepEqual(pm.getExecPolicyRules()[0].prefix, ['npm', 'test']);
+
+    events.length = 0;
+    const allowedNow = await pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'npm test -- --run' },
+      emitEvent: (ev) => events.push(ev)
+    });
+    assert.equal(allowedNow.allowed, true);
+    assert.equal(allowedNow.decision, 'allow');
+    assert.equal(events.length, 0);
+
+    const forbiddenNow = await pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'git push origin main' },
+      emitEvent: (ev) => events.push(ev)
+    });
+    assert.equal(forbiddenNow.allowed, false);
+    assert.equal(forbiddenNow.decision, 'deny');
+    assert.match(forbiddenNow.reason, /blocked by execpolicy: No push/i);
+    assert.equal(events.length, 0);
+
+    // Custom prompt rule overrides built-in allow immediately
+    const echoPrompt = pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'echo hello' },
+      emitEvent: (ev) => events.push(ev)
+    });
+    const pendingEcho = pm.listPendingApprovals('s-live');
+    assert.equal(pendingEcho.length, 1);
+    pm.resolveApproval(pendingEcho[0].requestId, 'allow_session');
+    const resolvedEcho = await echoPrompt;
+    assert.equal(resolvedEcho.allowed, true);
+    assert.equal(resolvedEcho.decision, 'allow_session');
+
+    // Forbidden rule still blocks even after allow_session on run_command
+    const stillForbidden = await pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'git push --force' }
+    });
+    assert.equal(stillForbidden.allowed, false);
+    assert.match(stillForbidden.reason, /blocked by execpolicy: No push/i);
+
+    // Clearing rules reverts `echo` to built-in allow immediately
+    pm.setExecPolicyRules([]);
+    assert.deepEqual(pm.getExecPolicyRules(), []);
+    events.length = 0;
+    const echoAfterClear = await pm.checkAndAwaitApproval({
+      sessionId: 's-live',
+      toolName: 'run_command',
+      args: { command: 'echo hello' },
+      emitEvent: (ev) => events.push(ev)
+    });
+    assert.equal(echoAfterClear.allowed, true);
+    assert.equal(echoAfterClear.decision, 'allow');
+    assert.equal(events.length, 0);
+  });
+});
+
+describe('validateExecPolicyRules and applyRuntimeSettingsPatch', () => {
+  it('validates, sanitizes ids, trims prefix tokens, and caps reason at 200 chars', () => {
+    assert.equal(MAX_EXEC_POLICY_RULES, 50);
+
+    const longReason = 'r'.repeat(260);
+    const rules = validateExecPolicyRules([
+      {
+        decision: 'allow',
+        prefix: ['  npm  ', ' test '],
+        reason: `  ${longReason}  `
+      },
+      {
+        id: '  my unsafe! rule/id  ',
+        decision: 'forbidden',
+        prefix: ['git', 'push']
+      },
+      {
+        id: 'my-unsafe-rule-id',
+        decision: 'prompt',
+        prefix: ['echo']
+      }
+    ]);
+
+    assert.equal(rules.length, 3);
+    assert.deepEqual(rules[0], {
+      id: 'rule-1',
+      decision: 'allow',
+      prefix: ['npm', 'test'],
+      reason: 'r'.repeat(200)
+    });
+    assert.deepEqual(rules[1], {
+      id: 'my-unsafe-rule-id',
+      decision: 'forbidden',
+      prefix: ['git', 'push']
+    });
+    assert.deepEqual(rules[2], {
+      id: 'my-unsafe-rule-id-2',
+      decision: 'prompt',
+      prefix: ['echo']
+    });
+  });
+
+  it('rejects invalid shapes, decisions, empty/oversized prefixes, CRLF/NUL tokens, and >50 rules with 400 INVALID_EXEC_POLICY_RULES', () => {
+    const assertInvalid = (input, label) => {
+      assert.throws(
+        () => validateExecPolicyRules(input),
+        (err) => err?.statusCode === 400 && err?.code === 'INVALID_EXEC_POLICY_RULES',
+        `Expected 400 INVALID_EXEC_POLICY_RULES for ${label}`
+      );
+    };
+
+    assertInvalid(null, 'null');
+    assertInvalid({}, 'object');
+    assertInvalid('not-array', 'string');
+    assertInvalid([null], 'null entry');
+    assertInvalid([[]], 'array entry');
+    assertInvalid([{ decision: 'deny', prefix: ['git'] }], 'invalid decision');
+    assertInvalid([{ decision: 'allow', prefix: [] }], 'empty prefix');
+    assertInvalid([{ decision: 'allow', prefix: Array.from({ length: 13 }, (_, i) => `t${i}`) }], 'prefix > 12');
+    assertInvalid([{ decision: 'allow', prefix: ['   '] }], 'whitespace-only token');
+    assertInvalid([{ decision: 'allow', prefix: [123] }], 'non-string token');
+    assertInvalid([{ decision: 'allow', prefix: ['git\r\nstatus'] }], 'CRLF in prefix token');
+    assertInvalid([{ decision: 'allow', prefix: ['git\n'] }], 'trailing LF in prefix token');
+    assertInvalid([{ decision: 'allow', prefix: ['git\0status'] }], 'NUL in prefix token');
+    assertInvalid([{ decision: 'allow', prefix: ['git'], reason: 42 }], 'non-string reason');
+    assertInvalid(
+      Array.from({ length: MAX_EXEC_POLICY_RULES + 1 }, (_, i) => ({
+        id: `r-${i}`,
+        decision: 'prompt',
+        prefix: ['echo']
+      })),
+      '> 50 rules'
+    );
+
+    // Exactly 50 rules is accepted
+    const fifty = validateExecPolicyRules(
+      Array.from({ length: MAX_EXEC_POLICY_RULES }, () => ({
+        decision: 'prompt',
+        prefix: ['echo']
+      }))
+    );
+    assert.equal(fifty.length, MAX_EXEC_POLICY_RULES);
+    assert.equal(fifty[0].id, 'rule-1');
+    assert.equal(fifty[49].id, 'rule-50');
+  });
+
+  it('supports execPolicyRules and execPolicyRulesChanged in applyRuntimeSettingsPatch', () => {
+    const baseSettings = {
+      maxToolRounds: 60,
+      deferredToolsEnabled: true,
+      apiProtocol: 'chat_completions',
+      execPolicyRules: []
+    };
+
+    // Omitted patch leaves rules unchanged
+    const omitted = applyRuntimeSettingsPatch(baseSettings, { maxToolRounds: 40 });
+    assert.equal(omitted.maxToolRounds, 40);
+    assert.deepEqual(omitted.execPolicyRules, []);
+    assert.equal(omitted.execPolicyRulesChanged, false);
+
+    // Adding valid rules sets execPolicyRulesChanged: true
+    const updated = applyRuntimeSettingsPatch(baseSettings, {
+      execPolicyRules: [{ decision: 'allow', prefix: ['npm', 'test'], reason: 'Run tests' }]
+    });
+    assert.equal(updated.execPolicyRulesChanged, true);
+    assert.deepEqual(updated.execPolicyRules, [
+      { id: 'rule-1', decision: 'allow', prefix: ['npm', 'test'], reason: 'Run tests' }
+    ]);
+
+    // Applying identical rules reports execPolicyRulesChanged: false
+    const unchanged = applyRuntimeSettingsPatch(
+      { ...baseSettings, execPolicyRules: updated.execPolicyRules },
+      { execPolicyRules: [{ id: 'rule-1', decision: 'allow', prefix: ['npm', 'test'], reason: 'Run tests' }] }
+    );
+    assert.equal(unchanged.execPolicyRulesChanged, false);
+
+    // Invalid rules propagate 400 INVALID_EXEC_POLICY_RULES
+    assert.throws(
+      () => applyRuntimeSettingsPatch(baseSettings, { execPolicyRules: [{ decision: 'bad', prefix: ['git'] }] }),
+      (err) => err?.statusCode === 400 && err?.code === 'INVALID_EXEC_POLICY_RULES'
+    );
   });
 });

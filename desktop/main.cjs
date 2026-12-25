@@ -1249,10 +1249,10 @@ function registerIpcHandlers() {
     return updater.getSnapshot();
   });
 
-  ipcMain.handle('desktop:updater-save-config', (event, patch) => {
+  ipcMain.handle('desktop:updater-save-config', async (event, patch) => {
     try {
       assertTrustedIpcSender(event);
-      return { ok: true, state: updater.saveConfig(patch) };
+      return { ok: true, state: await updater.saveConfig(patch) };
     } catch (err) {
       return { ok: false, error: err?.message || '保存更新配置失败。' };
     }

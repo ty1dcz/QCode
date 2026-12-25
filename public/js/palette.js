@@ -314,24 +314,71 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     { value: 'responses', label: 'OpenAI Responses API（/v1/responses）' },
   ];
 
+  const EXEC_POLICY_MAX_RULES = 50;
+  const EXEC_POLICY_DECISION_OPTIONS = [
+    { value: 'allow', label: 'allow 放行' },
+    { value: 'prompt', label: 'prompt 询问' },
+    { value: 'forbidden', label: 'forbidden 禁止' },
+  ];
+  const EXEC_POLICY_DECISION_SET = new Set(['allow', 'prompt', 'forbidden']);
+
   function normalizeApiProtocol(value) {
     return value === 'responses' ? 'responses' : 'chat_completions';
+  }
+
+  function normalizeExecPolicyDecision(value) {
+    return EXEC_POLICY_DECISION_SET.has(value) ? value : 'prompt';
+  }
+
+  function normalizeExecPolicyRules(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const rule of raw) {
+      if (!rule || typeof rule !== 'object') continue;
+      const prefix = Array.isArray(rule.prefix)
+        ? rule.prefix.map((p) => String(p ?? '').trim()).filter(Boolean)
+        : typeof rule.prefix === 'string'
+          ? rule.prefix.trim().split(/\s+/).filter(Boolean)
+          : [];
+      if (prefix.length === 0) continue;
+      const item = {
+        decision: normalizeExecPolicyDecision(rule.decision),
+        prefix,
+      };
+      if (typeof rule.id === 'string' && rule.id.trim()) {
+        item.id = rule.id.trim();
+      }
+      if (typeof rule.reason === 'string' && rule.reason.trim()) {
+        item.reason = rule.reason.trim();
+      }
+      out.push(item);
+      if (out.length >= EXEC_POLICY_MAX_RULES) break;
+    }
+    return out;
   }
 
   let runtimeSettings = {
     maxToolRounds: 60,
     deferredToolsEnabled: true,
     apiProtocol: 'chat_completions',
+    execPolicyRules: [],
   };
   let runtimeDraft = {
     maxToolRounds: '60',
     deferredToolsEnabled: true,
     apiProtocol: 'chat_completions',
   };
+  let execPolicyDraft = {
+    decision: 'allow',
+    prefix: '',
+    reason: '',
+  };
   let runtimeDraftDirty = false;
   let runtimeBusy = false;
   let runtimeMessage = '';
   let runtimeMessageIsError = false;
+  let execPolicyMessage = '';
+  let execPolicyMessageIsError = false;
 
   function syncRuntimeDraft(data) {
     if (!data || typeof data !== 'object') return;
@@ -341,16 +388,50 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     const apiProtocol = data.apiProtocol !== undefined
       ? normalizeApiProtocol(data.apiProtocol)
       : runtimeSettings.apiProtocol;
+    const execPolicyRules = data.execPolicyRules !== undefined
+      ? normalizeExecPolicyRules(data.execPolicyRules)
+      : runtimeSettings.execPolicyRules;
     runtimeSettings = {
       maxToolRounds: normalizedRounds,
       deferredToolsEnabled: deferred,
       apiProtocol,
+      execPolicyRules,
     };
     if (!runtimeDraftDirty) {
       runtimeDraft.maxToolRounds = String(normalizedRounds);
     }
     runtimeDraft.deferredToolsEnabled = deferred;
     runtimeDraft.apiProtocol = apiProtocol;
+  }
+
+  async function persistExecPolicyRules(nextRules, successText, { clearDraft = false } = {}) {
+    runtimeBusy = true;
+    execPolicyMessage = '';
+    execPolicyMessageIsError = false;
+    renderSettings();
+    try {
+      const res = await saveRuntimeSettings({ execPolicyRules: nextRules });
+      syncRuntimeDraft(res || {
+        maxToolRounds: runtimeSettings.maxToolRounds,
+        deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
+        apiProtocol: runtimeSettings.apiProtocol,
+        execPolicyRules: nextRules,
+      });
+      if (clearDraft) {
+        execPolicyDraft.prefix = '';
+        execPolicyDraft.reason = '';
+      }
+      execPolicyMessage = successText;
+      execPolicyMessageIsError = false;
+      showToast(successText, 'success', 1800);
+    } catch (err) {
+      execPolicyMessage = `保存规则失败：${err?.message || '未知错误'}`;
+      execPolicyMessageIsError = true;
+      showToast(execPolicyMessage, 'error');
+    } finally {
+      runtimeBusy = false;
+      if (getState('settingsOpen')) renderSettings();
+    }
   }
 
   const hasDesktopUpdater =
@@ -1455,6 +1536,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           maxToolRounds: parsed,
           deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
           apiProtocol: runtimeSettings.apiProtocol,
+          execPolicyRules: runtimeSettings.execPolicyRules,
         });
         runtimeMessage = `已保存：单轮最大工具轮数 ${runtimeSettings.maxToolRounds}`;
         runtimeMessageIsError = false;
@@ -1490,6 +1572,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           maxToolRounds: runtimeSettings.maxToolRounds,
           deferredToolsEnabled: nextVal,
           apiProtocol: runtimeSettings.apiProtocol,
+          execPolicyRules: runtimeSettings.execPolicyRules,
         });
         runtimeMessage = runtimeSettings.deferredToolsEnabled
           ? '已开启按需延迟加载低频工具包。'
@@ -1534,6 +1617,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           maxToolRounds: runtimeSettings.maxToolRounds,
           deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
           apiProtocol: nextVal,
+          execPolicyRules: runtimeSettings.execPolicyRules,
         });
         runtimeMessage = runtimeSettings.apiProtocol === 'responses'
           ? '已切换接口协议：OpenAI Responses API（/v1/responses）。'
@@ -1560,6 +1644,135 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         createEl('div', `runtime-settings-feedback${runtimeMessageIsError ? ' is-error' : ''}`, runtimeMessage)
       );
     }
+
+    // Custom ExecPolicy command rules
+    const execPolicySection = createEl('div', 'exec-policy-section');
+    const currentRules = Array.isArray(runtimeSettings.execPolicyRules)
+      ? runtimeSettings.execPolicyRules
+      : [];
+
+    const policyHead = createEl('div', 'exec-policy-head');
+    policyHead.appendChild(createEl('span', 'exec-policy-title', '自定义 ExecPolicy 命令规则'));
+    const countBadge = createEl(
+      'span',
+      `exec-policy-count${currentRules.length >= EXEC_POLICY_MAX_RULES ? ' is-limit' : ''}`,
+      `${currentRules.length} / ${EXEC_POLICY_MAX_RULES}`
+    );
+    policyHead.appendChild(countBadge);
+    execPolicySection.appendChild(policyHead);
+
+    if (currentRules.length === 0) {
+      execPolicySection.appendChild(
+        createEl('div', 'exec-policy-empty', '暂无自定义规则，在下方添加命令前缀策略。')
+      );
+    } else {
+      const rulesList = createEl('div', 'exec-policy-list');
+      rulesList.setAttribute('role', 'list');
+      currentRules.forEach((rule, index) => {
+        const decision = normalizeExecPolicyDecision(rule.decision);
+        const prefixText = Array.isArray(rule.prefix) ? rule.prefix.join(' ') : String(rule.prefix || '');
+        const item = createEl('div', 'exec-policy-item');
+        item.setAttribute('role', 'listitem');
+
+        const pill = createEl('span', `exec-policy-pill is-${decision}`, decision);
+        const ruleMain = createEl('div', 'exec-policy-rule-main');
+        ruleMain.appendChild(createEl('code', 'exec-policy-prefix', prefixText));
+        if (rule.reason) {
+          ruleMain.appendChild(createEl('span', 'exec-policy-reason', rule.reason));
+        }
+
+        const delBtn = createEl('button', 'exec-policy-delete-btn', '删除');
+        delBtn.type = 'button';
+        delBtn.disabled = runtimeBusy;
+        delBtn.setAttribute('aria-label', `删除规则 ${decision} ${prefixText}`);
+        delBtn.addEventListener('click', () => {
+          const nextRules = currentRules.filter((_, idx) => idx !== index);
+          persistExecPolicyRules(nextRules, `已删除规则：${decision} ${prefixText}`);
+        });
+
+        item.append(pill, ruleMain, delBtn);
+        rulesList.appendChild(item);
+      });
+      execPolicySection.appendChild(rulesList);
+    }
+
+    const policyForm = createEl('form', 'exec-policy-form');
+    policyForm.noValidate = true;
+
+    const decisionSelect = createEl('select', 'exec-policy-select');
+    decisionSelect.disabled = runtimeBusy;
+    decisionSelect.setAttribute('aria-label', '命令规则策略');
+    for (const opt of EXEC_POLICY_DECISION_OPTIONS) {
+      const optionEl = document.createElement('option');
+      optionEl.value = opt.value;
+      optionEl.textContent = opt.label;
+      decisionSelect.appendChild(optionEl);
+    }
+    decisionSelect.value = normalizeExecPolicyDecision(execPolicyDraft.decision);
+    decisionSelect.addEventListener('change', () => {
+      execPolicyDraft.decision = normalizeExecPolicyDecision(decisionSelect.value);
+    });
+
+    const prefixInput = createEl('input', 'exec-policy-input exec-policy-prefix-input');
+    prefixInput.type = 'text';
+    prefixInput.disabled = runtimeBusy;
+    prefixInput.placeholder = '命令前缀，如 mvn test';
+    prefixInput.value = execPolicyDraft.prefix;
+    prefixInput.setAttribute('aria-label', '命令前缀');
+    prefixInput.addEventListener('input', () => {
+      execPolicyDraft.prefix = prefixInput.value;
+    });
+
+    const reasonInput = createEl('input', 'exec-policy-input exec-policy-reason-input');
+    reasonInput.type = 'text';
+    reasonInput.disabled = runtimeBusy;
+    reasonInput.placeholder = '原因（可选）';
+    reasonInput.value = execPolicyDraft.reason;
+    reasonInput.setAttribute('aria-label', '规则原因（可选）');
+    reasonInput.addEventListener('input', () => {
+      execPolicyDraft.reason = reasonInput.value;
+    });
+
+    const addRuleBtn = createEl('button', 'ghost-button small-button exec-policy-add-btn', '添加规则');
+    addRuleBtn.type = 'submit';
+    addRuleBtn.disabled = runtimeBusy;
+
+    policyForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (runtimeBusy) return;
+      if (currentRules.length >= EXEC_POLICY_MAX_RULES) {
+        execPolicyMessage = `最多支持 ${EXEC_POLICY_MAX_RULES} 条自定义命令规则。`;
+        execPolicyMessageIsError = true;
+        renderSettings();
+        return;
+      }
+      const prefix = execPolicyDraft.prefix.trim().split(/\s+/).filter(Boolean);
+      if (prefix.length === 0) {
+        execPolicyMessage = '请输入命令前缀（如 mvn test）。';
+        execPolicyMessageIsError = true;
+        renderSettings();
+        return;
+      }
+      const decision = normalizeExecPolicyDecision(execPolicyDraft.decision);
+      const reason = execPolicyDraft.reason.trim();
+      const newRule = reason ? { decision, prefix, reason } : { decision, prefix };
+      const nextRules = [...currentRules, newRule];
+      persistExecPolicyRules(
+        nextRules,
+        `已添加规则：${decision} ${prefix.join(' ')}`,
+        { clearDraft: true }
+      );
+    });
+
+    policyForm.append(decisionSelect, prefixInput, reasonInput, addRuleBtn);
+    execPolicySection.appendChild(policyForm);
+
+    if (execPolicyMessage) {
+      execPolicySection.appendChild(
+        createEl(`div`, `exec-policy-feedback${execPolicyMessageIsError ? ' is-error' : ''}`, execPolicyMessage)
+      );
+    }
+    runtimeCard.appendChild(execPolicySection);
     agentSection.appendChild(runtimeCard);
 
     settingsBody.appendChild(agentSection);
