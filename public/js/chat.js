@@ -2240,6 +2240,10 @@ export function initChat({
   function syncLimitContinueButtons(disabled) {
     if (!messagesEl) return;
     for (const btn of messagesEl.querySelectorAll('.limit-continue-btn')) {
+      if (btn.dataset.consumed === '1') {
+        btn.disabled = true;
+        continue;
+      }
       btn.disabled = Boolean(disabled);
     }
   }
@@ -2265,8 +2269,10 @@ export function initChat({
     btn.disabled = Boolean(activeStream);
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (btn.disabled || activeStream) return;
+      if (btn.disabled || btn.dataset.consumed === '1' || activeStream) return;
+      btn.dataset.consumed = '1';
       btn.disabled = true;
+      btn.textContent = '已继续';
       onContinueTurn?.();
     });
 

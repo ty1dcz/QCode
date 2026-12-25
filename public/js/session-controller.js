@@ -25,6 +25,8 @@ export function initSessionController({
 }) {
   let activeController = null;
   let loadSessionSeq = 0;
+  /** @type {'loop_detected' | 'max_rounds' | null} */
+  let lastDoneLimitReason = null;
 
   function persistSessionId(nextId) {
     writeStorage(storageKeys.sessionId, nextId);
@@ -629,12 +631,14 @@ export function initSessionController({
       case 'done':
         if (event.leafId) setState({ leafId: event.leafId });
         if (event.limitReached === true) {
+          lastDoneLimitReason = event.limitReason === 'loop_detected' ? 'loop_detected' : 'max_rounds';
           composer?.setStatus(
-            event.limitReason === 'loop_detected'
+            lastDoneLimitReason === 'loop_detected'
               ? '检测到重复工具调用打转，已暂停总结'
               : '已达到单轮工具调用上限，已整理当前进度'
           );
         } else {
+          lastDoneLimitReason = null;
           composer?.setStatus('就绪');
         }
         break;
@@ -809,6 +813,7 @@ export function initSessionController({
     chat?.startStreamTurn(text, safeAttachments);
 
     let aborted = false;
+    lastDoneLimitReason = null;
     try {
       const currentMode = getState('sessionMode') === 'chat' ? 'chat' : 'project';
       await api.streamChat({
@@ -821,7 +826,9 @@ export function initSessionController({
       });
       if (sessionId === getState('sessionId')) {
         chat?.finishStream({ aborted: false });
-        composer?.setStatus('就绪');
+        if (!lastDoneLimitReason) {
+          composer?.setStatus('就绪');
+        }
       }
     } catch (err) {
       if (err?.name === 'AbortError') {

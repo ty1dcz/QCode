@@ -1400,12 +1400,16 @@ describe('v1.0.2 UI E2E', () => {
       { timeout: 10_000 }
     );
 
-    // Persistent loop-pause banner text and ready status before clicking continue
+    // Persistent loop-pause banner text and preserved loop-paused status before clicking continue
     assert.equal(
       (await continueBar.locator('.limit-continue-text').innerText()).trim(),
       '检测到重复工具调用打转，已暂停总结'
     );
-    await waitForReadyStatus(ctx.page);
+    await ctx.page.waitForFunction(
+      () => document.getElementById('status')?.textContent?.trim() === '检测到重复工具调用打转，已暂停总结',
+      null,
+      { timeout: 10_000 }
+    );
 
     // Clicking 「继续执行」 sends "继续" and completes cleanly
     await continueBtn.click();
@@ -1418,6 +1422,10 @@ describe('v1.0.2 UI E2E', () => {
       null,
       { timeout: 10_000 }
     );
+
+    // Already-clicked continue button stays disabled after the resumed turn finishes
+    assert.equal(await continueBtn.isDisabled(), true, 'Expected consumed continue button to remain disabled');
+    assert.equal((await continueBtn.innerText()).trim(), '已继续');
 
     // Verify "继续" user message was sent and the mock model ran the resumed turn (5 reads + 1 wrap-up + 1 continue)
     const userMessages = await ctx.page.locator('#messages .message.user').allInnerTexts();
