@@ -21,7 +21,9 @@ const TRANSIENT_ERROR_PATTERNS = [
 const MAX_RETRY_AFTER_MS = 15_000;
 const MAX_BACKOFF_DELAY_MS = 8_000;
 const MAX_TURN_STATE_LENGTH = 512;
+const MAX_PROMPT_CACHE_KEY_LENGTH = 128;
 const MAX_RATE_LIMIT_TEXT_LENGTH = 64;
+const VALID_API_PROTOCOLS = new Set(['chat_completions', 'responses']);
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 800;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
@@ -166,6 +168,34 @@ function sanitizeTurnState(value) {
   if (!trimmed || trimmed.length > MAX_TURN_STATE_LENGTH) return null;
   if (!/^[\x20-\x7e]+$/.test(trimmed)) return null;
   return trimmed;
+}
+
+/**
+ * Validate and sanitize `prompt_cache_key`.
+ * Rejects control characters (including CR/LF), non-ASCII bytes, and values longer than 128 chars.
+ * @param {any} value
+ * @returns {string | null}
+ */
+function sanitizePromptCacheKey(value) {
+  if (typeof value !== 'string') return null;
+  if (/[\x00-\x1f\x7f]/.test(value)) return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_PROMPT_CACHE_KEY_LENGTH) return null;
+  if (!/^[\x20-\x7e]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Normalize API wire protocol selection.
+ * @param {any} value
+ * @returns {'chat_completions' | 'responses'}
+ */
+function normalizeApiProtocol(value) {
+  const normalized = String(value ?? 'chat_completions').trim().toLowerCase();
+  if (VALID_API_PROTOCOLS.has(normalized)) {
+    return /** @type {'chat_completions' | 'responses'} */ (normalized);
+  }
+  return 'chat_completions';
 }
 
 function parseNonNegativeIntHeader(value) {
@@ -812,6 +842,8 @@ export class ModelClient {
    * @param {string} [opts.model]
    * @param {number} [opts.temperature]
    * @param {'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'} [opts.reasoningEffort]
+   * @param {'chat_completions' | 'responses'} [opts.apiProtocol]
+   * @param {string} [opts.promptCacheKey]
    * @param {typeof fetch} [opts.fetchImpl]
    * @param {number} [opts.maxRetries]
    * @param {number} [opts.retryBaseDelayMs]
@@ -823,6 +855,8 @@ export class ModelClient {
     model = 'gpt-4o-mini',
     temperature = 0.2,
     reasoningEffort = 'off',
+    apiProtocol = 'chat_completions',
+    promptCacheKey,
     fetchImpl = globalThis.fetch,
     maxRetries = DEFAULT_MAX_RETRIES,
     retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
@@ -833,6 +867,8 @@ export class ModelClient {
     this.model = model;
     this.temperature = temperature;
     this.reasoningEffort = normalizeReasoningEffort(reasoningEffort);
+    this.apiProtocol = normalizeApiProtocol(apiProtocol);
+    this.promptCacheKey = sanitizePromptCacheKey(promptCacheKey);
     this.fetchImpl = fetchImpl;
     this.maxRetries = Number.isFinite(maxRetries) ? Math.max(0, Math.floor(maxRetries)) : DEFAULT_MAX_RETRIES;
     this.retryBaseDelayMs = Number.isFinite(retryBaseDelayMs) ? Math.max(0, retryBaseDelayMs) : DEFAULT_RETRY_BASE_DELAY_MS;
@@ -891,12 +927,14 @@ export class ModelClient {
   }
 
   /**
-   * 流式调用模型，产出 thinking_delta / text_delta / toolcall_delta / done 事件。
+   * 流式调用模型，产出 thinking_delta / text_delta / toolcall_delta / toolcall_done / done 事件。
    * @param {Object} opts
    * @param {Array<Record<string, any>>} [opts.messages] OpenAI wire format messages
    * @param {Array<import('./types.js').ToolDefinition | Record<string, any>>} [opts.tools]
    * @param {string} [opts.systemPrompt]
    * @param {'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'} [opts.reasoningEffort]
+   * @param {'chat_completions' | 'responses'} [opts.apiProtocol]
+   * @param {string} [opts.promptCacheKey]
    * @param {boolean} [opts.parallelToolCalls]
    * @param {string} [opts.turnState] Optional single-line non-CRLF `x-codex-turn-state` routing token
    * @param {AbortSignal} [opts.signal]
@@ -908,14 +946,23 @@ export class ModelClient {
     tools = [],
     systemPrompt,
     reasoningEffort,
+    apiProtocol,
+    promptCacheKey,
     parallelToolCalls,
     turnState,
     signal,
     onMeta
   } = {}) {
     const safeOnMeta = typeof onMeta === 'function' ? onMeta : null;
-    const openAiTools = toOpenAiTools(tools);
-    const toolCount = openAiTools ? openAiTools.length : 0;
+    const effectiveProtocol = apiProtocol !== undefined
+      ? normalizeApiProtocol(apiProtocol)
+      : this.apiProtocol;
+    const isResponses = effectiveProtocol === 'responses';
+    const openAiTools = isResponses ? undefined : toOpenAiTools(tools);
+    const responsesTools = isResponses ? toResponsesTools(tools) : undefined;
+    const toolCount = isResponses
+      ? (responsesTools ? responsesTools.length : 0)
+      : (openAiTools ? openAiTools.length : 0);
     let lastHttpStatus = null;
     /** @type {string | null} */
     let lastTurnState = null;
@@ -963,33 +1010,52 @@ export class ModelClient {
       return;
     }
 
-    const wireMessages = Array.isArray(messages) ? [...messages] : [];
-    if (systemPrompt && wireMessages[0]?.role !== 'system') {
-      wireMessages.unshift({ role: 'system', content: systemPrompt });
-    }
-
     const effectiveEffort = reasoningEffort !== undefined
       ? normalizeReasoningEffort(reasoningEffort)
       : this.reasoningEffort;
+    const effectivePromptCacheKey = promptCacheKey !== undefined
+      ? sanitizePromptCacheKey(promptCacheKey)
+      : this.promptCacheKey;
 
     /** @type {Record<string, any>} */
-    const requestBody = {
-      model: this.model,
-      messages: wireMessages,
-      tools: openAiTools,
-      temperature: this.temperature,
-      stream: true,
-      // OpenAI 兼容接口会在最后一个 SSE chunk 返回 usage；不支持时下面会自动重试。
-      stream_options: { include_usage: true }
-    };
-    if (effectiveEffort && effectiveEffort !== 'off') {
-      requestBody.reasoning_effort = effectiveEffort;
+    let requestBody;
+    if (isResponses) {
+      requestBody = toResponsesApiRequest({
+        model: this.model,
+        systemPrompt,
+        messages: Array.isArray(messages) ? [...messages] : [],
+        tools,
+        parallelToolCalls,
+        thinkingLevel: effectiveEffort
+      });
+    } else {
+      const wireMessages = Array.isArray(messages) ? [...messages] : [];
+      if (systemPrompt && wireMessages[0]?.role !== 'system') {
+        wireMessages.unshift({ role: 'system', content: systemPrompt });
+      }
+      requestBody = {
+        model: this.model,
+        messages: wireMessages,
+        tools: openAiTools,
+        temperature: this.temperature,
+        stream: true,
+        // OpenAI 兼容接口会在最后一个 SSE chunk 返回 usage；不支持时下面会自动重试。
+        stream_options: { include_usage: true }
+      };
+      if (effectiveEffort && effectiveEffort !== 'off') {
+        requestBody.reasoning_effort = effectiveEffort;
+      }
+      if (typeof parallelToolCalls === 'boolean') {
+        requestBody.parallel_tool_calls = parallelToolCalls;
+      }
     }
-    if (typeof parallelToolCalls === 'boolean') {
-      requestBody.parallel_tool_calls = parallelToolCalls;
+    if (effectivePromptCacheKey) {
+      requestBody.prompt_cache_key = effectivePromptCacheKey;
     }
 
-    const url = `${this.baseUrl}/chat/completions`;
+    const url = isResponses
+      ? `${this.baseUrl}/responses`
+      : `${this.baseUrl}/chat/completions`;
     const validatedTurnState = sanitizeTurnState(turnState);
     /** @type {Record<string, string>} */
     const headers = {
@@ -1000,6 +1066,14 @@ export class ModelClient {
 
     let serializedBody = JSON.stringify(requestBody);
     requestChars = serializedBody.length;
+
+    const redactSecretText = (value, maxLength = 400) => {
+      let text = String(value ?? '');
+      if (this.apiKey && this.apiKey.length >= 6) {
+        text = text.replaceAll(this.apiKey, '[redacted]');
+      }
+      return sanitizeErrorFragment(text, maxLength);
+    };
 
     try {
       while (true) {
@@ -1013,7 +1087,7 @@ export class ModelClient {
 
         try {
           let response;
-          for (let stripAttempt = 0; stripAttempt < 3; stripAttempt += 1) {
+          for (let stripAttempt = 0; stripAttempt < 5; stripAttempt += 1) {
             serializedBody = JSON.stringify(requestBody);
             requestChars = serializedBody.length;
             try {
@@ -1052,20 +1126,34 @@ export class ModelClient {
             if (response.status === 400) {
               let stripped = false;
               const mentionsStreamOptions = /stream_options|include_usage/i.test(errorText);
-              const mentionsReasoning = /reasoning_effort|reasoning|invalid.*effort|enum/i.test(errorText);
+              const mentionsReasoning = isResponses
+                ? /\breasoning\b|reasoning\.(?:effort|summary)|invalid.*effort|enum/i.test(errorText)
+                : /reasoning_effort|reasoning|invalid.*effort|enum/i.test(errorText);
               const mentionsParallelToolCalls = /parallel_tool_calls|parallel tool/i.test(errorText);
+              const mentionsPromptCacheKey = /prompt_cache_key|prompt cache key/i.test(errorText);
               const mentionsGenericUnsupported = /unknown field|unsupported/i.test(errorText);
-              const mentionsSpecificField = mentionsStreamOptions || mentionsReasoning || mentionsParallelToolCalls;
-              if (requestBody.stream_options && (mentionsStreamOptions || (!mentionsSpecificField && mentionsGenericUnsupported))) {
+              const mentionsSpecificField = mentionsStreamOptions
+                || mentionsReasoning
+                || mentionsParallelToolCalls
+                || mentionsPromptCacheKey;
+              if (!isResponses && requestBody.stream_options && (mentionsStreamOptions || (!mentionsSpecificField && mentionsGenericUnsupported))) {
                 delete requestBody.stream_options;
                 stripped = true;
               }
-              if (requestBody.reasoning_effort && (mentionsReasoning || (!mentionsSpecificField && mentionsGenericUnsupported))) {
+              if (!isResponses && requestBody.reasoning_effort && (mentionsReasoning || (!mentionsSpecificField && mentionsGenericUnsupported))) {
                 delete requestBody.reasoning_effort;
+                stripped = true;
+              }
+              if (isResponses && requestBody.reasoning && (mentionsReasoning || (!mentionsSpecificField && mentionsGenericUnsupported))) {
+                delete requestBody.reasoning;
                 stripped = true;
               }
               if (typeof requestBody.parallel_tool_calls === 'boolean' && mentionsParallelToolCalls) {
                 delete requestBody.parallel_tool_calls;
+                stripped = true;
+              }
+              if (requestBody.prompt_cache_key && (mentionsPromptCacheKey || (!mentionsSpecificField && mentionsGenericUnsupported))) {
+                delete requestBody.prompt_cache_key;
                 stripped = true;
               }
               if (stripped) continue;
@@ -1090,18 +1178,43 @@ export class ModelClient {
               throw new Error('Model response did not include a readable stream body.');
             }
 
-            // Chat Completions 的流式响应是 SSE，每一段数据以 data: 开头。
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
             let content = '';
             let thinking = '';
-            /** @type {Array<{ id: string, name: string, arguments: string }>} */
-            const toolCallBuilders = [];
             /** @type {import('./types.js').NormalizedUsage | null} */
             let usage = null;
             /** @type {string | null} */
             let finishReason = null;
+            /** @type {Array<{ id: string, name: string, arguments: string }>} */
+            const toolCallBuilders = [];
+            /** @type {Map<number, { id: string, name: string, arguments: string }>} */
+            const responseToolBuilders = new Map();
+            /** @type {Map<number, import('./types.js').ToolCall>} */
+            const completedResponseToolCalls = new Map();
+            /** @type {Extract<import('./types.js').ModelStreamEvent, { type: 'done' }> | null} */
+            let completedResponsesEvent = null;
+
+            const assembleResponseToolCalls = () => {
+              const indices = new Set([
+                ...completedResponseToolCalls.keys(),
+                ...responseToolBuilders.keys()
+              ]);
+              return Array.from(indices)
+                .sort((a, b) => a - b)
+                .map((index, pos) => {
+                  const doneCall = completedResponseToolCalls.get(index);
+                  if (doneCall) return doneCall;
+                  const builder = responseToolBuilders.get(index);
+                  return {
+                    id: builder?.id || `call_${pos + 1}`,
+                    name: builder?.name || '',
+                    arguments: safeParseArguments(builder?.arguments || ''),
+                    rawArguments: builder?.arguments || ''
+                  };
+                });
+            };
 
             /**
              * 解析单个 SSE 事件块并返回需要向下游 yield 的增量事件。
@@ -1109,6 +1222,82 @@ export class ModelClient {
              * @returns {import('./types.js').ModelStreamEvent[]}
              */
             const parseEventBlock = (rawEvent) => {
+              if (isResponses) {
+                let eventName = '';
+                /** @type {string[]} */
+                const dataLines = [];
+                for (const line of rawEvent.split(/\r?\n/)) {
+                  if (line.startsWith('event:')) {
+                    eventName = line.slice(6).trim();
+                  } else if (line.startsWith('data:')) {
+                    dataLines.push(line.slice(5).trim());
+                  }
+                }
+                if (dataLines.length === 0) return [];
+                const payload = dataLines.join('\n').trim();
+                if (!payload || payload === '[DONE]') return [];
+
+                const evt = parseResponsesSseEvent(eventName, payload);
+                if (!evt) return [];
+
+                if (evt.type === 'text_delta') {
+                  content += evt.delta;
+                  return [evt];
+                }
+                if (evt.type === 'thinking_delta') {
+                  thinking += evt.delta;
+                  return [evt];
+                }
+                if (evt.type === 'toolcall_delta') {
+                  const current = responseToolBuilders.get(evt.index) || { id: '', name: '', arguments: '' };
+                  if (evt.id) current.id = evt.id;
+                  if (evt.name && !current.name) current.name = evt.name;
+                  if (evt.argumentsDelta) current.arguments += evt.argumentsDelta;
+                  responseToolBuilders.set(evt.index, current);
+                  return [evt];
+                }
+                if (evt.type === 'toolcall_done') {
+                  completedResponseToolCalls.set(evt.index, evt.toolCall);
+                  responseToolBuilders.set(evt.index, {
+                    id: evt.toolCall.id,
+                    name: evt.toolCall.name,
+                    arguments: evt.toolCall.rawArguments || ''
+                  });
+                  return [evt];
+                }
+                if (evt.type === 'error') {
+                  const err = new Error(redactSecretText(evt.message || 'Responses API error', 400));
+                  if (evt.code) {
+                    /** @type {any} */ (err).code = redactSecretText(evt.code, 64);
+                  }
+                  throw err;
+                }
+                if (evt.type === 'done') {
+                  if (evt.message.usage) usage = evt.message.usage;
+                  const finalToolCalls = evt.message.toolCalls.length > 0
+                    ? evt.message.toolCalls
+                    : assembleResponseToolCalls();
+                  const finalContent = content || evt.message.content;
+                  const finalThinking = thinking || evt.message.thinking || '';
+                  const stopReason = finalToolCalls.length > 0 ? 'toolUse' : evt.message.stopReason;
+                  completedResponsesEvent = {
+                    type: 'done',
+                    message: createAssistantMessage({
+                      content: finalContent,
+                      toolCalls: finalToolCalls,
+                      usage,
+                      thinking: finalThinking || undefined,
+                      stopReason
+                    })
+                  };
+                  if (evt.responseId) {
+                    completedResponsesEvent.responseId = evt.responseId;
+                  }
+                  return [];
+                }
+                return [];
+              }
+
               const dataLines = rawEvent
                 .split(/\r?\n/)
                 .filter((line) => line.startsWith('data:'))
@@ -1190,18 +1379,29 @@ export class ModelClient {
                 buffer = events.pop() || '';
                 for (const rawEvent of events) {
                   for (const evt of parseEventBlock(rawEvent)) {
-                    if (evt.type === 'thinking_delta' || evt.type === 'text_delta' || evt.type === 'toolcall_delta') {
+                    if (
+                      evt.type === 'thinking_delta'
+                      || evt.type === 'text_delta'
+                      || evt.type === 'toolcall_delta'
+                      || evt.type === 'toolcall_done'
+                    ) {
                       yieldedDelta = true;
                     }
                     yield evt;
                   }
+                  if (completedResponsesEvent) break;
                 }
-                if (done) break;
+                if (completedResponsesEvent || done) break;
               }
 
-              if (!streamError && buffer.trim()) {
+              if (!streamError && !completedResponsesEvent && buffer.trim()) {
                 for (const evt of parseEventBlock(buffer)) {
-                  if (evt.type === 'thinking_delta' || evt.type === 'text_delta' || evt.type === 'toolcall_delta') {
+                  if (
+                    evt.type === 'thinking_delta'
+                    || evt.type === 'text_delta'
+                    || evt.type === 'toolcall_delta'
+                    || evt.type === 'toolcall_done'
+                  ) {
                     yieldedDelta = true;
                   }
                   yield evt;
@@ -1228,6 +1428,24 @@ export class ModelClient {
               } else {
                 throw new Error(formatModelNetworkError(streamError), { cause: streamError });
               }
+            } else if (isResponses) {
+              reportMeta();
+              if (completedResponsesEvent) {
+                yield completedResponsesEvent;
+              } else {
+                const toolCalls = assembleResponseToolCalls();
+                yield {
+                  type: 'done',
+                  message: createAssistantMessage({
+                    content,
+                    toolCalls,
+                    usage,
+                    thinking: thinking || undefined,
+                    stopReason: toolCalls.length > 0 ? 'toolUse' : 'stop'
+                  })
+                };
+              }
+              return;
             } else {
               const toolCalls = toolCallBuilders
                 .filter(Boolean)

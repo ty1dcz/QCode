@@ -378,10 +378,23 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     nextDeferred = patch.deferredToolsEnabled;
   }
 
+  let nextApiProtocol = currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions';
+  if (patch.apiProtocol !== undefined) {
+    if (patch.apiProtocol !== 'chat_completions' && patch.apiProtocol !== 'responses') {
+      const err = new Error('apiProtocol must be "chat_completions" or "responses".');
+      err.statusCode = 400;
+      err.code = 'INVALID_API_PROTOCOL_SETTING';
+      throw err;
+    }
+    nextApiProtocol = patch.apiProtocol;
+  }
+
   return {
     maxToolRounds: nextMaxToolRounds,
     deferredToolsEnabled: nextDeferred,
-    deferredChanged: nextDeferred !== Boolean(currentSettings.deferredToolsEnabled)
+    deferredChanged: nextDeferred !== Boolean(currentSettings.deferredToolsEnabled),
+    apiProtocol: nextApiProtocol,
+    apiProtocolChanged: nextApiProtocol !== (currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions')
   };
 }
 

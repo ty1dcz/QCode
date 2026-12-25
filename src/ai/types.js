@@ -9,6 +9,7 @@
  * @property {number | null} cacheReadTokens
  * @property {number | null} cacheCreationTokens
  * @property {Record<string, any>} raw
+ * @property {string[]} [usageKeys] Non-enumerable sorted list of sanitized key names (no values, max 24).
  */
 
 /**
@@ -335,6 +336,44 @@ export function createTurnContextMeta({
   };
 }
 
+const MAX_USAGE_KEYS = 24;
+const MAX_USAGE_KEY_LENGTH = 64;
+const USAGE_KEY_DETAIL_CONTAINERS = ['prompt_tokens_details', 'input_tokens_details'];
+
+function isSafeUsageKey(key) {
+  if (typeof key !== 'string') return false;
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length > MAX_USAGE_KEY_LENGTH) return false;
+  if (/^sk-[A-Za-z0-9._-]{8,}$/i.test(trimmed)) return false;
+  return /^[A-Za-z0-9_.-]+$/.test(trimmed);
+}
+
+/**
+ * 提取 top-level 与 prompt_tokens_details / input_tokens_details 的键名集合（仅键名，不含值）。
+ * @param {Record<string, any>} raw
+ * @returns {string[]}
+ */
+function extractUsageKeys(raw) {
+  /** @type {Set<string>} */
+  const keys = new Set();
+  for (const key of Object.keys(raw)) {
+    if (isSafeUsageKey(key)) {
+      keys.add(key);
+    }
+  }
+  for (const containerKey of USAGE_KEY_DETAIL_CONTAINERS) {
+    const nested = raw[containerKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      for (const subKey of Object.keys(nested)) {
+        if (isSafeUsageKey(subKey)) {
+          keys.add(`${containerKey}.${subKey}`);
+        }
+      }
+    }
+  }
+  return Array.from(keys).sort().slice(0, MAX_USAGE_KEYS);
+}
+
 /**
  * 不同供应商对缓存 token 的字段命名不同，这里统一成应用自己的格式。
  * @param {Record<string, any> | null | undefined} raw
@@ -342,16 +381,23 @@ export function createTurnContextMeta({
  */
 export function normalizeUsage(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const promptDetails = raw.prompt_tokens_details
+  const promptDetailsRaw = raw.prompt_tokens_details
     || raw.promptTokensDetails
     || raw.input_tokens_details
-    || raw.inputTokensDetails
-    || {};
+    || raw.inputTokensDetails;
+  const promptDetails = promptDetailsRaw && typeof promptDetailsRaw === 'object' && !Array.isArray(promptDetailsRaw)
+    ? promptDetailsRaw
+    : {};
   const cacheReadTokens = raw.cache_read_input_tokens
     ?? raw.cache_read_tokens
     ?? raw.cache_read
+    ?? raw.prompt_cache_hit_tokens
+    ?? raw.cached_prompt_tokens
+    ?? raw.cached_input_tokens
     ?? raw.cached_tokens
     ?? promptDetails.cache_read_input_tokens
+    ?? promptDetails.prompt_cache_hit_tokens
+    ?? promptDetails.cached_input_tokens
     ?? promptDetails.cached_tokens
     ?? promptDetails.cache_read
     ?? null;
@@ -359,7 +405,7 @@ export function normalizeUsage(raw) {
     ?? raw.cache_creation_tokens
     ?? promptDetails.cache_creation_input_tokens
     ?? null;
-  return {
+  const normalized = {
     promptTokens: raw.prompt_tokens ?? raw.input_tokens ?? null,
     completionTokens: raw.completion_tokens ?? raw.output_tokens ?? null,
     totalTokens: raw.total_tokens ?? null,
@@ -368,4 +414,13 @@ export function normalizeUsage(raw) {
     cacheCreationTokens,
     raw
   };
+  // 定义为不可枚举属性以兼容既有 assert.deepEqual(normalizeUsage({}), ...) 契约，
+  // 调用方/Trace 可通过 usage.usageKeys 直接读取。
+  Object.defineProperty(normalized, 'usageKeys', {
+    value: extractUsageKeys(raw),
+    enumerable: false,
+    configurable: true,
+    writable: false
+  });
+  return normalized;
 }

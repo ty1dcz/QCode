@@ -18,6 +18,53 @@ const MAX_REFERENCES_PER_FILE = 64;
 const CACHE_TTL_MS = 15_000;
 const CACHE_MAX_ENTRIES = 32;
 const BINARY_PROBE_CHARS = 8192;
+const DEFAULT_LSP_MAX_FILES = 6;
+const MIN_LSP_MAX_FILES = 1;
+const MAX_LSP_MAX_FILES = 12;
+const DEFAULT_LSP_TIMEOUT_MS = 1500;
+const MIN_LSP_TIMEOUT_MS = 10;
+const MAX_LSP_TIMEOUT_MS = 30_000;
+
+const LSP_EXT_TO_SERVER_KEY = Object.freeze({
+  '.js': 'typescript',
+  '.mjs': 'typescript',
+  '.cjs': 'typescript',
+  '.jsx': 'typescript',
+  '.ts': 'typescript',
+  '.mts': 'typescript',
+  '.cts': 'typescript',
+  '.tsx': 'typescript',
+  '.py': 'python',
+  '.pyi': 'python'
+});
+
+const LSP_SYMBOL_KIND_MAP = Object.freeze({
+  2: 'module',
+  3: 'namespace',
+  4: 'package',
+  5: 'class',
+  6: 'method',
+  9: 'constructor',
+  10: 'enum',
+  11: 'interface',
+  12: 'function',
+  13: 'variable',
+  14: 'constant',
+  23: 'struct'
+});
+
+const LSP_CONTAINER_SYMBOL_KINDS = new Set([
+  2,  // module
+  3,  // namespace
+  4,  // package
+  5,  // class
+  10, // enum
+  11, // interface
+  23  // struct
+]);
+
+const LSP_ANONYMOUS_NAME_RE = /^<(?:anonymous|function|callback|global)>$/i;
+const LSP_DEDUP_PREFIX_RE = /^(?:(?:export\s+default|export|declare|pub(?:\([^)]*\))?|public|protected|private|static|abstract|async|suspend|final|sealed|override|readonly|data|open|internal|const|let|var|def|fun|func|function|class|interface|type|enum|struct|trait|record|object|method|constructor|module|namespace|package|constant|variable)\s+)+/i;
 
 const EXTENSION_LANGUAGE_MAP = new Map([
   ['.js', 'javascript'],
@@ -1394,6 +1441,7 @@ function rankFileRecords(records, focusQuery) {
       language: rec.language,
       score: Math.round(score * 100) / 100,
       symbols: rec.symbols,
+      symbolSource: 'regex',
       lines: rec.lines,
       _depth: rec.depth
     };
@@ -1428,9 +1476,242 @@ function formatFileLine(file, symbols, includeScore) {
 }
 
 /**
+ * Resolve whether an optional LSP manager is enabled and reports available server(s).
+ * Supports both `{ available: true }` and the `{ available: { typescript, python } }`
+ * shape returned by `createLspManager().getStatus()` in `lsp-client.js`.
+ * @param {any} lspManager
+ * @param {boolean} enrichWithLsp
+ * @returns {{ active: boolean, serverMap: Record<string, any> | null }}
+ */
+function resolveLspAvailability(lspManager, enrichWithLsp) {
+  if (
+    !enrichWithLsp ||
+    !lspManager ||
+    typeof lspManager.getStatus !== 'function' ||
+    typeof lspManager.query !== 'function'
+  ) {
+    return { active: false, serverMap: null };
+  }
+
+  let status;
+  try {
+    status = lspManager.getStatus();
+  } catch {
+    return { active: false, serverMap: null };
+  }
+
+  const available = status?.available;
+  if (available === true) {
+    return { active: true, serverMap: null };
+  }
+  if (available && typeof available === 'object') {
+    if (Object.values(available).some((value) => Boolean(value))) {
+      return { active: true, serverMap: available };
+    }
+  }
+  return { active: false, serverMap: null };
+}
+
+/**
+ * Race a promise against a bounded timeout with guaranteed timer cleanup.
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} timeoutMs
+ * @returns {Promise<T>}
+ */
+function withTimeout(promise, timeoutMs) {
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`LSP query timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  return Promise.race([
+    Promise.resolve(promise),
+    timeoutPromise
+  ]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
+}
+
+/**
+ * Clean a raw LSP symbol or container name.
+ * @param {any} value
+ * @returns {string}
+ */
+function cleanLspName(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.replace(/\s+/g, ' ').trim();
+  if (!trimmed || LSP_ANONYMOUS_NAME_RE.test(trimmed)) return '';
+  return trimmed.length > 120 ? trimmed.slice(0, 120) : trimmed;
+}
+
+/**
+ * Normalize nested `DocumentSymbol[]` or flat `SymbolInformation[]` entries
+ * into compact label strings (e.g. `class Foo`, `method Foo.bar`, `function baz`).
+ * @param {any[]} rawSymbols
+ * @param {number} maxSymbols
+ * @returns {string[]}
+ */
+function normalizeLspSymbols(rawSymbols, maxSymbols) {
+  if (!Array.isArray(rawSymbols) || rawSymbols.length === 0) return [];
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  const visited = new WeakSet();
+
+  const visit = (items, parentName, depth) => {
+    if (!Array.isArray(items) || depth > 4 || out.length >= maxSymbols) return;
+    for (const sym of items) {
+      if (out.length >= maxSymbols) return;
+      if (!sym || typeof sym !== 'object' || visited.has(sym)) continue;
+      visited.add(sym);
+
+      const rawName = cleanLspName(sym.name);
+      if (!rawName) continue;
+
+      const kind = typeof sym.kind === 'number' ? sym.kind : null;
+      const kindLabel = kind !== null ? (LSP_SYMBOL_KIND_MAP[kind] || '') : '';
+      const container = parentName || cleanLspName(sym.containerName);
+
+      // Skip local variables nested inside functions/methods/etc.
+      const keepSymbol = kindLabel && (kind !== 13 || !container);
+      const qualifiedName = container && !rawName.startsWith(`${container}.`)
+        ? `${container}.${rawName}`
+        : rawName;
+
+      if (keepSymbol) {
+        pushUnique(out, seen, `${kindLabel} ${qualifiedName}`, maxSymbols);
+      }
+
+      if (Array.isArray(sym.children) && sym.children.length > 0 && kind !== null && LSP_CONTAINER_SYMBOL_KINDS.has(kind)) {
+        visit(sym.children, qualifiedName, depth + 1);
+      }
+    }
+  };
+
+  visit(rawSymbols, '', 0);
+  return out;
+}
+
+/**
+ * Compute a normalized name key for deduplicating regex symbols against LSP symbols.
+ * @param {string} symbol
+ * @returns {string}
+ */
+function getSymbolDedupName(symbol) {
+  const cleaned = String(symbol || '').trim();
+  if (!cleaned || cleaned.startsWith('@')) return '';
+  return cleaned.replace(LSP_DEDUP_PREFIX_RE, '').trim().toLowerCase();
+}
+
+/**
+ * Merge LSP symbols ahead of regex symbols, deduplicating equivalent entries.
+ * @param {string[]} lspSymbols
+ * @param {string[]} regexSymbols
+ * @param {number} maxSymbols
+ * @returns {string[]}
+ */
+function mergeLspAndRegexSymbols(lspSymbols, regexSymbols, maxSymbols) {
+  /** @type {string[]} */
+  const merged = [];
+  const exactSeen = new Set();
+  const lspNames = new Set();
+
+  for (const sym of lspSymbols) {
+    if (merged.length >= maxSymbols) break;
+    const cleaned = String(sym || '').trim();
+    if (!cleaned) continue;
+    const exactKey = cleaned.toLowerCase();
+    if (exactSeen.has(exactKey)) continue;
+    exactSeen.add(exactKey);
+    const dedupName = getSymbolDedupName(cleaned);
+    if (dedupName) lspNames.add(dedupName);
+    merged.push(cleaned);
+  }
+
+  for (const sym of regexSymbols) {
+    if (merged.length >= maxSymbols) break;
+    const cleaned = String(sym || '').trim();
+    if (!cleaned) continue;
+    const exactKey = cleaned.toLowerCase();
+    if (exactSeen.has(exactKey)) continue;
+    const dedupName = getSymbolDedupName(cleaned);
+    if (dedupName && lspNames.has(dedupName)) continue;
+    exactSeen.add(exactKey);
+    merged.push(cleaned);
+  }
+
+  return merged;
+}
+
+/**
+ * Enrich the top-ranked supported files using `lspManager.query({ filePath, action: 'symbols' })`.
+ * Any error or timeout silently falls back to the file's regex symbols.
+ * @param {Array<{ path: string, language: string, score: number, symbols: string[], symbolSource: string, lines: number }>} ranked
+ * @param {object} options
+ * @param {string} options.root
+ * @param {any} options.lspManager
+ * @param {Record<string, any> | null} options.serverMap
+ * @param {number} options.maxFiles
+ * @param {number} options.lspMaxFiles
+ * @param {number} options.lspTimeoutMs
+ * @param {number} options.maxSymbolsPerFile
+ * @returns {Promise<void>}
+ */
+async function enrichRankedFilesWithLsp(ranked, {
+  root,
+  lspManager,
+  serverMap,
+  maxFiles,
+  lspMaxFiles,
+  lspTimeoutMs,
+  maxSymbolsPerFile
+}) {
+  /** @type {Array<{ path: string, symbols: string[], symbolSource: string }>} */
+  const targets = [];
+  const searchLimit = Math.min(ranked.length, maxFiles);
+
+  for (let i = 0; i < searchLimit && targets.length < lspMaxFiles; i += 1) {
+    const file = ranked[i];
+    const ext = extname(file.path).toLowerCase();
+    const serverKey = LSP_EXT_TO_SERVER_KEY[ext];
+    if (!serverKey) continue;
+    if (serverMap && !serverMap[serverKey]) continue;
+    targets.push(file);
+  }
+
+  if (targets.length === 0) return;
+
+  await Promise.all(targets.map(async (file) => {
+    try {
+      const response = await withTimeout(
+        lspManager.query({ filePath: resolve(root, file.path), action: 'symbols' }),
+        lspTimeoutMs
+      );
+      if (!response || response.ok !== true || !Array.isArray(response.result)) return;
+
+      const lspSymbols = normalizeLspSymbols(response.result, maxSymbolsPerFile);
+      if (lspSymbols.length === 0) return;
+
+      file.symbols = mergeLspAndRegexSymbols(lspSymbols, file.symbols, maxSymbolsPerFile);
+      file.symbolSource = 'lsp+regex';
+    } catch {
+      // Gracefully fall back to regex symbols on any LSP error or timeout.
+    }
+  }));
+}
+
+/**
  * Format a repo map result into compact Markdown honoring `maxTokens` and `maxFiles`.
  *
- * @param {{ root?: string, fileCount?: number, totalFilesScanned?: number, truncated?: boolean, files?: Array<{ path: string, language: string, score?: number, symbols?: string[], lines?: number }> }} result
+ * @param {{ root?: string, fileCount?: number, totalFilesScanned?: number, lspEnrichedCount?: number, truncated?: boolean, files?: Array<{ path: string, language: string, score?: number, symbols?: string[], symbolSource?: string, lines?: number }> }} result
  * @param {{ maxTokens?: number, maxFiles?: number, includeScore?: boolean }} [options]
  * @returns {string}
  */
@@ -1443,7 +1724,7 @@ export function formatRepoMapMarkdown(result, options = {}) {
  * Internal helper returning budgeted markdown plus the exact included files slice and token estimate.
  * @param {any} result
  * @param {{ maxTokens?: number, maxFiles?: number, includeScore?: boolean }} [options]
- * @returns {{ markdown: string, files: any[], truncated: boolean, estimatedTokens: number }}
+ * @returns {{ markdown: string, files: any[], truncated: boolean, estimatedTokens: number, lspEnrichedCount: number }}
  */
 function buildBudgetedMarkdown(result, options = {}) {
   const maxTokens = clampInt(options.maxTokens, DEFAULT_MAX_TOKENS, MIN_MAX_TOKENS, MAX_MAX_TOKENS);
@@ -1454,10 +1735,20 @@ function buildBudgetedMarkdown(result, options = {}) {
   const rootLabel = result?.root ? basename(String(result.root)) || String(result.root) : 'workspace';
   const totalScanned = Number(result?.totalFilesScanned) || allFiles.length;
   const upstreamTruncated = Boolean(result?.truncated);
+  const fallbackLspCount = Math.max(0, Math.floor(Number(result?.lspEnrichedCount) || 0));
 
   const headerLine = `# Repo Map: ${rootLabel}`;
-  const buildText = (lines, includedCount, truncatedFlag) => {
-    const summaryLine = `Files: ${includedCount}/${totalScanned}${truncatedFlag ? ' (truncated)' : ''}`;
+  const hasSymbolSources = allFiles.some((f) => typeof f?.symbolSource === 'string');
+  const countLspEnriched = (filesList) => {
+    if (hasSymbolSources) {
+      return filesList.filter((f) => f?.symbolSource === 'lsp+regex').length;
+    }
+    return fallbackLspCount;
+  };
+  const buildText = (lines, filesList, truncatedFlag) => {
+    const lspCount = countLspEnriched(filesList);
+    const lspNote = lspCount > 0 ? `, lspEnriched: ${lspCount}` : '';
+    const summaryLine = `Files: ${filesList.length}/${totalScanned}${lspNote}${truncatedFlag ? ' (truncated)' : ''}`;
     return [headerLine, summaryLine, '', ...lines].join('\n');
   };
 
@@ -1476,7 +1767,7 @@ function buildBudgetedMarkdown(result, options = {}) {
     const file = allFiles[i];
     const fullSymbols = Array.isArray(file.symbols) ? file.symbols : [];
     const candidateLine = formatFileLine(file, fullSymbols, includeScore);
-    const candidateText = buildText([...bodyLines, candidateLine], includedFiles.length + 1, truncated || i + 1 < allFiles.length);
+    const candidateText = buildText([...bodyLines, candidateLine], [...includedFiles, file], truncated || i + 1 < allFiles.length);
 
     if (estimateTextTokens(candidateText) <= maxTokens) {
       bodyLines.push(candidateLine);
@@ -1489,10 +1780,11 @@ function buildBudgetedMarkdown(result, options = {}) {
     for (let symCount = Math.min(fullSymbols.length - 1, 6); symCount >= 0; symCount -= 1) {
       const trimmedSymbols = fullSymbols.slice(0, symCount);
       const trimmedLine = formatFileLine(file, trimmedSymbols, includeScore);
-      const trimmedText = buildText([...bodyLines, trimmedLine], includedFiles.length + 1, true);
+      const trimmedFile = { ...file, symbols: trimmedSymbols };
+      const trimmedText = buildText([...bodyLines, trimmedLine], [...includedFiles, trimmedFile], true);
       if (estimateTextTokens(trimmedText) <= maxTokens) {
         bodyLines.push(trimmedLine);
-        includedFiles.push({ ...file, symbols: trimmedSymbols });
+        includedFiles.push(trimmedFile);
         fitted = true;
         break;
       }
@@ -1504,14 +1796,16 @@ function buildBudgetedMarkdown(result, options = {}) {
   }
 
   const finalTruncated = truncated || includedFiles.length < allFiles.length;
-  const markdown = buildText(bodyLines, includedFiles.length, finalTruncated);
+  const markdown = buildText(bodyLines, includedFiles, finalTruncated);
   const estimatedTokens = estimateTextTokens(markdown);
+  const lspEnrichedCount = countLspEnriched(includedFiles);
 
   return {
     markdown,
     files: includedFiles,
     truncated: finalTruncated,
-    estimatedTokens
+    estimatedTokens,
+    lspEnrichedCount
   };
 }
 
@@ -1561,15 +1855,20 @@ function setCacheEntry(cacheKey, entry) {
  * @param {number} [options.maxScanFiles=4000]
  * @param {number} [options.maxDepth=16]
  * @param {number} [options.maxSymbolsPerFile=24]
+ * @param {any} [options.lspManager]
+ * @param {boolean} [options.enrichWithLsp]
+ * @param {number} [options.lspMaxFiles=6]
+ * @param {number} [options.lspTimeoutMs=1500]
  * @returns {Promise<{
  *   root: string,
  *   generatedAt: string,
  *   cached: boolean,
  *   fileCount: number,
  *   totalFilesScanned: number,
+ *   lspEnrichedCount: number,
  *   truncated: boolean,
  *   estimatedTokens: number,
- *   files: Array<{ path: string, language: string, score: number, symbols: string[], lines: number }>,
+ *   files: Array<{ path: string, language: string, score: number, symbols: string[], symbolSource: string, lines: number }>,
  *   markdown: string
  * }>}
  */
@@ -1582,10 +1881,15 @@ export async function buildRepoMap(options = {}) {
   const maxScanFiles = clampInt(options.maxScanFiles, DEFAULT_MAX_SCAN_FILES, 1, 20_000);
   const maxDepth = clampInt(options.maxDepth, DEFAULT_MAX_DEPTH, 0, 64);
   const maxSymbolsPerFile = clampInt(options.maxSymbolsPerFile, DEFAULT_MAX_SYMBOLS_PER_FILE, 1, 100);
+  const lspManager = options.lspManager && typeof options.lspManager === 'object' ? options.lspManager : null;
+  const enrichWithLsp = lspManager !== null && options.enrichWithLsp !== false;
+  const lspMaxFiles = clampInt(options.lspMaxFiles, DEFAULT_LSP_MAX_FILES, MIN_LSP_MAX_FILES, MAX_LSP_MAX_FILES);
+  const lspTimeoutMs = clampInt(options.lspTimeoutMs, DEFAULT_LSP_TIMEOUT_MS, MIN_LSP_TIMEOUT_MS, MAX_LSP_TIMEOUT_MS);
 
   const { root, scanRoot, subpathPosix } = await validateAndResolveScanRoot(workspaceRoot, subpath);
   const rootKey = normalizePathKey(root);
-  const cacheKey = JSON.stringify([rootKey, subpathPosix, focusQuery, maxTokens, maxFiles, maxScanFiles, maxDepth]);
+  const { active: lspActive, serverMap: lspServerMap } = resolveLspAvailability(lspManager, enrichWithLsp);
+  const cacheKey = JSON.stringify([rootKey, subpathPosix, focusQuery, maxTokens, maxFiles, maxScanFiles, maxDepth, lspActive]);
   const signature = await computeDirectorySignature(scanRoot, root);
   const now = Date.now();
 
@@ -1689,6 +1993,18 @@ export async function buildRepoMap(options = {}) {
   await walk(scanRoot, 0);
 
   const ranked = rankFileRecords(records, focusQuery);
+  if (lspActive && lspManager) {
+    await enrichRankedFilesWithLsp(ranked, {
+      root,
+      lspManager,
+      serverMap: lspServerMap,
+      maxFiles,
+      lspMaxFiles,
+      lspTimeoutMs,
+      maxSymbolsPerFile
+    });
+  }
+
   const budgeted = buildBudgetedMarkdown(
     {
       root: scanRoot,
@@ -1705,6 +2021,7 @@ export async function buildRepoMap(options = {}) {
     cached: false,
     fileCount: budgeted.files.length,
     totalFilesScanned,
+    lspEnrichedCount: budgeted.lspEnrichedCount,
     truncated: budgeted.truncated,
     estimatedTokens: budgeted.estimatedTokens,
     files: budgeted.files,

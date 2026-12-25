@@ -142,13 +142,25 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
     assert.equal(badDeferred.status, 400);
 
     // Persist valid custom settings and reopen runtime against the same SQLite DB
+    const badProtocol = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiProtocol: 'invalid_proto' }),
+    });
+    assert.equal(badProtocol.status, 400);
+
     const updated = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ maxToolRounds: 88, deferredToolsEnabled: false }),
     });
     assert.equal(updated.status, 200);
-    assert.deepEqual(updated.body, { ok: true, maxToolRounds: 88, deferredToolsEnabled: false });
+    assert.deepEqual(updated.body, {
+      ok: true,
+      maxToolRounds: 88,
+      deferredToolsEnabled: false,
+      apiProtocol: 'chat_completions'
+    });
 
     const healthUpdated = await fetchJson(`${baseUrl1}/api/health`);
     assert.equal(healthUpdated.body.maxToolRounds, 88);

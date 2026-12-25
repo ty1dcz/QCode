@@ -849,9 +849,60 @@ export function saveRuntimeSettings(patch = {}) {
     if (patch.deferredToolsEnabled !== undefined) {
       body.deferredToolsEnabled = Boolean(patch.deferredToolsEnabled);
     }
+    if (patch.apiProtocol !== undefined) {
+      body.apiProtocol = String(patch.apiProtocol);
+    }
   }
   return requestJson('/api/runtime/settings', {
     method: 'POST',
     body,
+  });
+}
+
+// --- Git Worktree Isolation API ---
+
+export function listWorktrees(repoRoot) {
+  const trimmed = typeof repoRoot === 'string' ? repoRoot.trim() : '';
+  return requestJson(`/api/worktrees${buildQuery({ repoRoot: trimmed || undefined })}`);
+}
+
+export function createWorktree({ repoRoot, label, baseRef } = {}) {
+  const body = {};
+  if (repoRoot !== undefined && repoRoot !== null && String(repoRoot).trim() !== '') {
+    body.repoRoot = String(repoRoot).trim();
+  }
+  if (label !== undefined && label !== null && String(label).trim() !== '') {
+    body.label = String(label).trim();
+  }
+  if (baseRef !== undefined && baseRef !== null && String(baseRef).trim() !== '') {
+    body.baseRef = String(baseRef).trim();
+  }
+  return requestJson('/api/worktrees', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function getWorktreeDiff(id) {
+  return requestJson(`/api/worktrees/${encodeId(id)}/diff`);
+}
+
+export function mergeWorktree(id, { message, deleteAfter } = {}) {
+  const body = {};
+  if (message !== undefined && message !== null && String(message).trim() !== '') {
+    body.message = String(message).trim();
+  }
+  if (deleteAfter !== undefined) {
+    body.deleteAfter = Boolean(deleteAfter);
+  }
+  return requestJson(`/api/worktrees/${encodeId(id)}/merge`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function discardWorktree(id) {
+  return requestJson(`/api/worktrees/${encodeId(id)}`, {
+    method: 'DELETE',
   });
 }

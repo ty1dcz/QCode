@@ -6,6 +6,25 @@
 
 ---
 
+## Upcoming `v1.0.4` 亮点
+
+当前版本为 **`1.0.3`**，以下能力将在 **`v1.0.4`** 随主线发布：
+
+- **Codex Harness 对齐**：
+  - `AGENTS.override.md` 层级发现与 32 KiB（32,768 B）预算裁剪（`src/runtime/prompt-loader.js`）
+  - 动态 `<environment_context>` 注入与并行只读工具批处理
+  - Token 感知的 UTF-8 安全首尾截断 `output-truncation`（`src/core/output-truncation.js`）
+  - `execpolicy` 命令规则引擎与沙箱/审批策略映射（`src/runtime/exec-policy.js`：`read-only` / `workspace-write` / `danger-full-access` 与 `untrusted` / `on-request` / `never`）
+  - `view_image` 图片查看工具、`update_plan` 计划工具，以及 `apply_patch` 的 `Move to` / EOF 锚点支持
+  - `normalizeContextForModel` 与 6 段式结构化压缩交接（`User Goal` / `Key Decisions` / `Files Read / Modified` / `Commands & Verification` / `Errors / Blockers` / `Next Concrete Step`）
+  - 脱敏 `codex-events` JSONL rollout 导出器（`src/runtime/codex-events.js`）
+- **缓存兼容与 `/v1/responses` 协议开关**：支持 `prompt_cache_key`、兼容识别 `prompt_cache_hit_tokens` / `cached_prompt_tokens` / `cached_input_tokens` 并在 Trace 中记录 `usageKeys`；设置面板提供 `/v1/responses` 协议切换开关。
+- **Git Worktree 隔离重构**：通过 `/api/worktrees*` 管理独立工作树，隔离实验性重构改动。
+- **LSP 增强 `repo_map`**：优先借助 LSP 符号信息增强代码地图，缺失时优雅回退至正则解析。
+- **离线评测脚本**：内置 `node scripts/eval-harness.mjs`，支持无外部依赖的回归评测。
+
+---
+
 ## 1. 快速开始
 
 ```powershell
@@ -43,7 +62,7 @@ npm.cmd run cli
 - 无需安装或启动任何外部数据库。
 - 每条记录通过 `parentId` 串联，切换分支（`branch`）或分叉新会话（`fork`）不会丢失任何历史。
 - 上下文压缩（`compact`）严格在工具配对安全边界进行，绝不拆散 `assistant.toolCalls` 与 `toolResult`。
-- 模型供应商返回的 Prompt Cache 统计（`prompt_tokens_details.cached_tokens`、`cache_read_input_tokens`、`cache_read_tokens`）自动计算命中率 `%` 并随回复持久化。
+- 模型供应商返回的 Prompt Cache 统计（`prompt_tokens_details.cached_tokens`、`cache_read_input_tokens`、`cache_read_tokens`、`prompt_cache_hit_tokens`、`cached_prompt_tokens`、`cached_input_tokens`）自动计算命中率 `%` 并随回复持久化；同时支持 `prompt_cache_key` 并在 Trace 中记录 `usageKeys`。
 
 ---
 
@@ -75,13 +94,17 @@ src/
     types.js                #   AgentMessage 构造器、metrics 与 normalizeUsage()
     model-client.js         #   OpenAI SSE 流式客户端 + 工具增量拼装
   core/                     # Layer 2: 纯 Agent 核心循环
-    context.js              #   transformContext / convertToLlm / 工具配对保护
+    context.js              #   transformContext / convertToLlm / normalizeContextForModel / 工具配对保护
+    output-truncation.js    #   Token 感知 UTF-8 安全首尾截断
     agent-loop.js           #   单一循环 + 事件流 + steering/followUp 双队列
     agent.js                #   有状态 Agent 封装（订阅、中断、排队）
   runtime/                  # Layer 3: 运行时、树形会话与扩展机制
     session-tree.js         #   pi v3 只追加树模型（分支 / fork / 压缩 / 迁移）
     session-store.js        #   JsonlSessionStore 与路径安全清洗
-    prompt-loader.js        #   AGENTS.md / .pi/AGENTS.md 自动发现与拼装
+    prompt-loader.js        #   AGENTS.override.md / AGENTS.md / .pi/AGENTS.md 发现与 32 KiB 预算裁剪
+    compactor.js            #   6 段式结构化上下文压缩交接
+    exec-policy.js          #   ExecPolicy 命令规则引擎与沙箱/审批策略映射
+    codex-events.js         #   Codex 事件适配与脱敏 rollout JSONL 导出
     skills.js               #   SKILL.md 自动发现与 load_skill 扩展
     extensions.js           #   ToolRegistry 与 ExtensionHost 生命周期钩子
     workbench-api.js        #   工作台文件树 / 搜索 / Git / 终端 / 统计 API
@@ -109,7 +132,7 @@ public/                     # Q 单侧栏工作台 Web UI（对齐官方 pi-web 
 desktop/                    # 独立 Electron 桌面客户端（详见 desktop/README.md）
 extensions/                 # 示例扩展（safety-guard, audit-logger）
 skills/                     # 示例技能（code-review, repo-tour, cs-demo-editor）
-scripts/                    # cs-demo.js / smoke-check.js / bench.js / check-env.js
+scripts/                    # cs-demo.js / smoke-check.js / bench.js / check-env.js / prepare-installer.mjs / eval-harness.mjs
 test/                       # node --test 单元与集成测试
 ```
 
@@ -121,7 +144,7 @@ test/                       # node --test 单元与集成测试
 
 | 分组 | 工具名称 | 说明 |
 | --- | --- | --- |
-| **Core（始终启用）** | `read`, `write`, `edit`, `apply_patch`, `run_command` | 精准读取（`offset`/`limit`、50 KB 截断提示）、写入（自动建父目录、200 KB 上限）、原子唯一匹配编辑（支持 `edits[]`）、多文件容错原子补丁（`apply_patch`）、PowerShell/sh 命令执行（支持 `AbortSignal` 与流式输出） |
+| **Core（始终启用）** | `read`, `write`, `edit`, `apply_patch`, `run_command` | 精准读取（`offset`/`limit`、50 KB 截断提示）、写入（自动建父目录、200 KB 上限）、原子唯一匹配编辑（支持 `edits[]`）、多文件容错原子补丁（`apply_patch`，支持 `Move to` / EOF 锚点）、PowerShell/sh 命令执行（支持 `AbortSignal` 与流式输出） |
 | **元工具（按模式）** | `tool_search` | 仅 **project 模式**在启用延迟加载时挂载，用于按需检索并激活扩展工具 |
 | **files（6 + 2 别名）** | `list_files`, `search_files`, `append_text_file`, `get_file_info`, `git_status`, `git_diff`（含兼容别名 `read_text_file`, `write_text_file`） | 目录浏览、内容搜索（`search_files` 支持更快 ripgrep 自动发现与 `.gitignore` 感知回退搜索）、追加文本、元信息、Git 状态与差异 |
 | **web（3）** | `web_fetch`, `web_search`, `get_weather` | Playwright 无头 Chrome 渲染（可设 `renderJavaScript: false`）、DuckDuckGo 搜索、`wttr.in` 天气 |
@@ -160,8 +183,9 @@ test/                       # node --test 单元与集成测试
 | `GET /api/sessions/:id/context-breakdown` | 会话上下文 Token 构成明细（检视器「上下文」标签） | `200` breakdown 对象 |
 | `GET /api/sessions/:id/traces` | 获取每轮 LLM Request Trace 诊断记录（检视器「统计」标签） | `200` traces 对象 |
 | `DELETE /api/sessions/:id/traces` | 清空指定会话的 LLM Request Trace 诊断记录 | `200 { ok: true }` |
-| `GET /api/runtime/settings` | 读取持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`） | `200` settings 对象 |
-| `POST /api/runtime/settings` | 更新并持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`） | `200` settings 对象 |
+| `GET /api/runtime/settings` | 读取持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`、`/v1/responses` 协议开关） | `200` settings 对象 |
+| `POST /api/runtime/settings` | 更新并持久化运行时设置（`maxToolRounds` 10–200、`deferredToolsEnabled`、`/v1/responses` 协议开关） | `200` settings 对象 |
+| `/api/worktrees*` | Git Worktree 隔离重构工作树管理（upcoming `v1.0.4`） | 依具体子路由而定 |
 | `GET /api/workspace/tree` | 工作区文件树（路径安全限制） | `200` tree 对象 |
 | `GET /api/workspace/file` | 读取工作区文本文件预览 | `200` file 对象 |
 | `GET /api/workspace/search` | 工作区子串搜索 | `200` matches 对象 |
@@ -278,13 +302,13 @@ npm.cmd start
 
 ### 应用内更新（Public GitHub Releases）
 
-当前版本为 **`1.0.1`**（本轮编码能力更新预计随 **`1.0.2`** 发布）。桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入 **Public** GitHub 仓库 <https://github.com/ty1dcz/QCode>（`private: false`，仅安装后的桌面版启用检查、下载与覆盖安装），**终端用户无需配置 GitHub PAT 即可直接检查、下载与更新**。
+当前版本为 **`1.0.3`**（本轮 Harness 与编码能力更新预计随 **`v1.0.4`** 发布）。桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入 **Public** GitHub 仓库 <https://github.com/ty1dcz/QCode>（`private: false`，仅安装后的桌面版启用检查、下载与覆盖安装），**终端用户无需配置 GitHub PAT 即可直接检查、下载与更新**。
 
 #### 自动化发布（GitHub Actions）
 
 仓库已内置 [.github/workflows/release.yml](.github/workflows/release.yml)（`windows-latest` + Node.js 24）：
 
-- **触发方式**：推送与 `desktop/package.json` 版本号一致的 `v*` 标签（例如 `v1.0.1`、`v1.0.2`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选填写 `tag` 输入项）。
+- **触发方式**：推送与 `desktop/package.json` 版本号一致的 `v*` 标签（例如 `v1.0.3`、`v1.0.4`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`（可选填写 `tag` 输入项）。
 - **自动校验与发布**：验证标签与 `desktop/package.json` 的 `version` 一致，执行 `npm run build:installer`（含白名单暂存与隐私审计），校验并自动创建正式 Release，上传以下 3 个产物：
   - `Q-Setup-<v>-x64.exe`
   - `Q-Setup-<v>-x64.exe.blockmap`
@@ -296,9 +320,9 @@ npm.cmd start
    ```powershell
    npm.cmd run build:installer
    ```
-2. **手动发布 Release（如需离线打包）**：在仓库新建与 `desktop/package.json` 对应的标签（如 `v1.0.1`），将上述 **3 个文件全部作为 Release 附件上传**并发布为正式（非草稿）Release。
+2. **手动发布 Release（如需离线打包）**：在仓库新建与 `desktop/package.json` 对应的标签（如 `v1.0.3`），将上述 **3 个文件全部作为 Release 附件上传**并发布为正式（非草稿）Release。
 3. **客户端可选配置**：Public 仓库默认**免 Token** 更新；仅当切换为私有仓库 fork 或 Generic HTTPS 更新源时，才需在 **设置 → 软件更新** 填入具备 `Contents: Read` 权限的 Fine-grained 只读 GitHub PAT（或设置 `GH_TOKEN` / `GITHUB_TOKEN` 环境变量）或填写提供 `latest.yml` 的 HTTPS 地址。
-4. **凭据安全**：保存的 Token 经 **Windows DPAPI**（Electron `safeStorage`）加密写入本地 `.agent-data/updater-token.dpapi`，绝不会写入仓库或打入安装包。
+4. **凭据安全**：保存的 Token 经 **Windows DPAPI**（Electron 45 异步 `safeStorage`）加密写入本地 `.agent-data/updater-token.dpapi`，并自动封装密封 `Q_MASTER_KEY`，绝不会写入仓库或打入安装包。跨平台打包与 Windows Authenticode 代码签名指南见 [desktop/README.md](desktop/README.md)。
 
 ---
 
@@ -312,4 +336,9 @@ npm.cmd test
 
 # 运行端到端自检（临时端口 + 临时 JSONL 目录 + 路径穿越安全检查）
 npm.cmd run smoke
+
+# 运行离线评测脚本（upcoming v1.0.4）
+node scripts/eval-harness.mjs
 ```
+
+仓库 CI 工作流 [.github/workflows/ci.yml](.github/workflows/ci.yml) 在 `windows-latest` + Node.js 24 上执行 `npm test`、`npm run smoke` 与 `desktop/*.cjs` 语法校验。

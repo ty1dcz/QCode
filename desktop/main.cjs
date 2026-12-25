@@ -252,15 +252,35 @@ function writeFileAtomic(targetPath, data, mode) {
   }
 }
 
-function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
+async function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
   if (typeof process.env.Q_MASTER_KEY === 'string' && process.env.Q_MASTER_KEY.trim()) {
     return process.env.Q_MASTER_KEY;
   }
-  if (
-    !safeStorageRef ||
-    typeof safeStorageRef.isEncryptionAvailable !== 'function' ||
-    !safeStorageRef.isEncryptionAvailable()
-  ) {
+  if (!safeStorageRef) {
+    return null;
+  }
+
+  const useAsync =
+    typeof safeStorageRef.isAsyncEncryptionAvailable === 'function' &&
+    typeof safeStorageRef.encryptStringAsync === 'function' &&
+    typeof safeStorageRef.decryptStringAsync === 'function';
+
+  let available = false;
+  if (useAsync) {
+    try {
+      available = Boolean(await safeStorageRef.isAsyncEncryptionAvailable());
+    } catch (err) {
+      appendLog(
+        'system',
+        `Warning: failed to check async safeStorage availability (${err?.message || 'unknown error'}).`
+      );
+      return null;
+    }
+  } else if (typeof safeStorageRef.isEncryptionAvailable === 'function') {
+    available = Boolean(safeStorageRef.isEncryptionAvailable());
+  }
+
+  if (!available) {
     return null;
   }
 
@@ -273,10 +293,31 @@ function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
   if (fs.existsSync(keyFile)) {
     try {
       const encrypted = fs.readFileSync(keyFile);
-      const decrypted = safeStorageRef.decryptString(encrypted);
+      let decrypted;
+      let shouldReEncrypt = false;
+      if (useAsync) {
+        const res = await safeStorageRef.decryptStringAsync(encrypted);
+        decrypted = res && typeof res === 'object' ? res.result : res;
+        shouldReEncrypt = Boolean(res && typeof res === 'object' && res.shouldReEncrypt === true);
+      } else {
+        decrypted = safeStorageRef.decryptString(encrypted);
+      }
       const trimmed = typeof decrypted === 'string' ? decrypted.trim() : '';
       if (!trimmed) {
         throw new Error('Decrypted master key is empty.');
+      }
+      if (useAsync && shouldReEncrypt) {
+        try {
+          const reEncrypted = await safeStorageRef.encryptStringAsync(trimmed);
+          if (Buffer.isBuffer(reEncrypted) && reEncrypted.length > 0) {
+            writeFileAtomic(keyFile, reEncrypted, 0o600);
+          }
+        } catch (reErr) {
+          appendLog(
+            'system',
+            `Warning: failed to re-encrypt DPAPI master key after rotation (${reErr?.message || 'unknown error'}).`
+          );
+        }
       }
       cachedMasterKey = trimmed;
       cachedMasterKeyDir = resolvedDir;
@@ -293,7 +334,9 @@ function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
 
   try {
     const generated = crypto.randomBytes(32).toString('hex');
-    const encrypted = safeStorageRef.encryptString(generated);
+    const encrypted = useAsync
+      ? await safeStorageRef.encryptStringAsync(generated)
+      : safeStorageRef.encryptString(generated);
     writeFileAtomic(keyFile, encrypted, 0o600);
     cachedMasterKey = generated;
     cachedMasterKeyDir = resolvedDir;
@@ -307,7 +350,7 @@ function loadOrCreateMasterKey(userDataDir, safeStorageRef) {
   }
 }
 
-function buildChildEnv(port, workspaceDir) {
+async function buildChildEnv(port, workspaceDir) {
   const dataRootEnv = parseEnvFile(path.join(DEFAULT_DATA_ROOT, '.env'));
   const workspaceEnv =
     !sameDirPath(workspaceDir, DEFAULT_DATA_ROOT)
@@ -341,7 +384,7 @@ function buildChildEnv(port, workspaceDir) {
   }
 
   if (!isSmokeTest && !(typeof env.Q_MASTER_KEY === 'string' && env.Q_MASTER_KEY.trim())) {
-    const masterKey = loadOrCreateMasterKey(path.join(DEFAULT_DATA_ROOT, '.agent-data'), safeStorage);
+    const masterKey = await loadOrCreateMasterKey(path.join(DEFAULT_DATA_ROOT, '.agent-data'), safeStorage);
     if (masterKey) {
       env.Q_MASTER_KEY = masterKey;
     }
@@ -648,9 +691,14 @@ async function startBackend({ navigateOnReady = true } = {}) {
     `Spawning ${nodeRuntime.command} ${SERVER_ENTRY} on port ${port} (cwd: ${currentWorkspace})`
   );
 
+  const childEnv = await buildChildEnv(port, currentWorkspace);
+  if (generation !== bootGeneration) {
+    return { ok: false, error: 'Superseded by another start.' };
+  }
+
   const child = spawn(nodeRuntime.command, [SERVER_ENTRY], {
     cwd: currentWorkspace,
-    env: buildChildEnv(port, currentWorkspace),
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
   });

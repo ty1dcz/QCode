@@ -18,6 +18,7 @@ import { initSettingsModals } from './settings-modals.js';
 import { initWorkspacePopover } from './workspace-popover.js';
 import { initModelPopover } from './model-popover.js';
 import { initSessionController } from './session-controller.js';
+import { initWorktreeModal } from './worktree-modal.js';
 
 const STORAGE_KEYS = {
   theme: 'js-agent-theme',
@@ -831,6 +832,7 @@ function boot() {
       toggleWorkMode: () => agentModals.toggleWorkMode(),
       openProcesses: () => agentModals.openProcessesModal(),
       openCheckpoints: () => agentModals.openCheckpointsModal(),
+      openWorktrees: () => initWorktreeModal({ openAgentModal: agentModals.openAgentModal }).openWorktreeModal(),
       openMcpServers: () => agentModals.openMcpModal(),
       openCdp: () => settingsModals.openCdpModal(),
       openUsage: () => settingsModals.openUsageModal(),

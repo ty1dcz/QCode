@@ -1587,7 +1587,10 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
 
     if (t.cacheReported === false) {
       addMetric('缓存 未返回', '', '上游接口未在 usage 中返回缓存字段');
-    } else if (t.cacheReported === true || Number.isFinite(Number(t.cacheRate))) {
+    } else if (
+      t.cacheReported === true ||
+      (t.cacheRate !== null && t.cacheRate !== undefined && t.cacheRate !== '' && Number.isFinite(Number(t.cacheRate)))
+    ) {
       const rawRate = Number(t.cacheRate);
       const pct = Number.isFinite(rawRate)
         ? (rawRate <= 1 && rawRate > 0 ? rawRate * 100 : rawRate)
@@ -1617,6 +1620,23 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
 
     if (metrics.childElementCount > 0) {
       item.appendChild(metrics);
+    }
+
+    if (!t.cacheReported && Array.isArray(t.usageKeys) && t.usageKeys.length > 0) {
+      const cleanKeys = t.usageKeys
+        .map((k) => String(k ?? '').trim())
+        .filter(Boolean);
+      if (cleanKeys.length > 0) {
+        const MAX_DISPLAY_KEYS = 10;
+        const shownKeys = cleanKeys.slice(0, MAX_DISPLAY_KEYS);
+        const overflowCount = cleanKeys.length - shownKeys.length;
+        const displayText = overflowCount > 0
+          ? `usage 字段: ${shownKeys.join(', ')} +${overflowCount}`
+          : `usage 字段: ${shownKeys.join(', ')}`;
+        const keysEl = el('div', 'trace-usage-keys', displayText);
+        keysEl.title = `usage 字段: ${cleanKeys.join(', ')}`;
+        item.appendChild(keysEl);
+      }
     }
 
     const errText = formatTraceError(t.error);

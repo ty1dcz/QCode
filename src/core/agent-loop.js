@@ -723,6 +723,10 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
     roundLimitReason = null
   }) => {
     const cachedTokens = roundMetrics?.cachedTokens ?? null;
+    const rawUsageKeys = assistantMessage?.usage?.usageKeys;
+    const usageKeys = Array.isArray(rawUsageKeys) && rawUsageKeys.length > 0
+      ? rawUsageKeys.slice(0, 24)
+      : undefined;
     safeEmit({
       type: 'llm_trace',
       trace: {
@@ -740,6 +744,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         cachedTokens,
         cacheRate: roundMetrics?.cacheRate ?? null,
         cacheReported: cachedTokens !== null,
+        ...(usageKeys ? { usageKeys } : {}),
         retryCount: meta?.retryCount || 0,
         httpStatus: meta?.httpStatus ?? null,
         requestChars: meta?.requestChars || approxRequestChars,

@@ -3755,6 +3755,17 @@
   color: var(--ok);
 }
 
+.trace-usage-keys {
+  padding-top: 2px;
+  border-top: 1px dashed var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+
 .trace-error {
   padding: 4px 7px;
   border-radius: var(--radius-xs);
@@ -3874,6 +3885,36 @@
 .runtime-settings-number:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.runtime-settings-select {
+  min-width: 220px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.runtime-settings-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.runtime-settings-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.runtime-settings-select option {
+  background: var(--bg-elevated);
+  color: var(--text);
 }
 
 .runtime-settings-toggle {

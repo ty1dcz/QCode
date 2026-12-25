@@ -216,6 +216,7 @@ function normalizeActions(rawActions) {
     { key: 'toggleWorkMode', id: 'toggle-work-mode', label: '切换计划 / 执行模式', subtitle: '在 plan（只规划）与 build（执行）之间切换', shortcut: '', keywords: 'plan build work mode 计划 执行' },
     { key: 'openProcesses', id: 'open-processes', label: '查看后台进程', subtitle: '检查后台运行任务日志、输入 stdin 或停止进程', shortcut: '', keywords: 'process background task logs kill 后台 进程 任务' },
     { key: 'openCheckpoints', id: 'open-checkpoints', label: '查看文件快照与回滚', subtitle: '查看本会话各轮修改 diff 并一键撤销', shortcut: '', keywords: 'checkpoint snapshot rollback undo diff 快照 回滚 撤销' },
+    { key: 'openWorktrees', id: 'open-worktrees', label: 'Git Worktree 隔离管理', subtitle: '创建隔离 worktree 执行重构、查看 Diff、合并或丢弃', shortcut: '', keywords: 'worktree git branch isolate merge diff 隔离 分支 合并' },
     { key: 'openMcpServers', id: 'open-mcp-servers', label: 'MCP 服务器管理', subtitle: '配置、连接、断开或删除外部 stdio / HTTP / SSE MCP 工具服务', shortcut: '', keywords: 'mcp server stdio http sse tools 服务器 工具' },
     { key: 'openCdp', id: 'open-cdp', label: 'CDP 浏览器 / 连接 Chrome', subtitle: '连接本机 Chrome / Edge 远程调试端口，查看标签页与聊天模式授权', shortcut: '', keywords: 'cdp chrome edge browser debug port 9222 浏览器 调试 远程 连接 标签页' },
     { key: 'openUsage', id: 'open-usage', label: '用量与模型窗口', subtitle: '查看 Token 用量、估算费用与上下文窗口/单价覆写', shortcut: '', keywords: 'usage tokens cost price context window model meta 用量 费用 窗口 单价 模型' },
@@ -308,8 +309,25 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   let settingsLoading = false;
   let settingsError = '';
 
-  let runtimeSettings = { maxToolRounds: 60, deferredToolsEnabled: true };
-  let runtimeDraft = { maxToolRounds: '60', deferredToolsEnabled: true };
+  const API_PROTOCOL_OPTIONS = [
+    { value: 'chat_completions', label: 'Chat Completions（默认）' },
+    { value: 'responses', label: 'OpenAI Responses API（/v1/responses）' },
+  ];
+
+  function normalizeApiProtocol(value) {
+    return value === 'responses' ? 'responses' : 'chat_completions';
+  }
+
+  let runtimeSettings = {
+    maxToolRounds: 60,
+    deferredToolsEnabled: true,
+    apiProtocol: 'chat_completions',
+  };
+  let runtimeDraft = {
+    maxToolRounds: '60',
+    deferredToolsEnabled: true,
+    apiProtocol: 'chat_completions',
+  };
   let runtimeDraftDirty = false;
   let runtimeBusy = false;
   let runtimeMessage = '';
@@ -320,14 +338,19 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     const maxRounds = Number(data.maxToolRounds);
     const normalizedRounds = Number.isFinite(maxRounds) ? Math.round(maxRounds) : 60;
     const deferred = data.deferredToolsEnabled !== false;
+    const apiProtocol = data.apiProtocol !== undefined
+      ? normalizeApiProtocol(data.apiProtocol)
+      : runtimeSettings.apiProtocol;
     runtimeSettings = {
       maxToolRounds: normalizedRounds,
       deferredToolsEnabled: deferred,
+      apiProtocol,
     };
     if (!runtimeDraftDirty) {
       runtimeDraft.maxToolRounds = String(normalizedRounds);
     }
     runtimeDraft.deferredToolsEnabled = deferred;
+    runtimeDraft.apiProtocol = apiProtocol;
   }
 
   const hasDesktopUpdater =
@@ -1428,7 +1451,11 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       try {
         const res = await saveRuntimeSettings({ maxToolRounds: parsed });
         runtimeDraftDirty = false;
-        syncRuntimeDraft(res || { maxToolRounds: parsed, deferredToolsEnabled: runtimeSettings.deferredToolsEnabled });
+        syncRuntimeDraft(res || {
+          maxToolRounds: parsed,
+          deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
+          apiProtocol: runtimeSettings.apiProtocol,
+        });
         runtimeMessage = `已保存：单轮最大工具轮数 ${runtimeSettings.maxToolRounds}`;
         runtimeMessageIsError = false;
         showToast(runtimeMessage, 'success', 1800);
@@ -1459,7 +1486,11 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       renderSettings();
       try {
         const res = await saveRuntimeSettings({ deferredToolsEnabled: nextVal });
-        syncRuntimeDraft(res || { maxToolRounds: runtimeSettings.maxToolRounds, deferredToolsEnabled: nextVal });
+        syncRuntimeDraft(res || {
+          maxToolRounds: runtimeSettings.maxToolRounds,
+          deferredToolsEnabled: nextVal,
+          apiProtocol: runtimeSettings.apiProtocol,
+        });
         runtimeMessage = runtimeSettings.deferredToolsEnabled
           ? '已开启按需延迟加载低频工具包。'
           : '已关闭按需延迟加载低频工具包。';
@@ -1476,6 +1507,50 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     });
     deferRow.append(deferCb, createEl('span', '', '按需延迟加载低频工具包（cs-demo / cdp）'));
     runtimeCard.appendChild(deferRow);
+
+    const protocolRow = createEl('div', 'runtime-settings-row');
+    const protocolLabel = createEl('label', 'runtime-settings-field', '接口协议');
+    protocolLabel.htmlFor = 'runtime-api-protocol-select';
+    const protocolSelect = createEl('select', 'runtime-settings-select');
+    protocolSelect.id = 'runtime-api-protocol-select';
+    protocolSelect.disabled = runtimeBusy;
+    protocolSelect.setAttribute('aria-label', '接口协议');
+    for (const opt of API_PROTOCOL_OPTIONS) {
+      const optionEl = document.createElement('option');
+      optionEl.value = opt.value;
+      optionEl.textContent = opt.label;
+      protocolSelect.appendChild(optionEl);
+    }
+    protocolSelect.value = normalizeApiProtocol(runtimeSettings.apiProtocol);
+    protocolSelect.addEventListener('change', async () => {
+      const nextVal = normalizeApiProtocol(protocolSelect.value);
+      runtimeBusy = true;
+      runtimeMessage = '';
+      runtimeMessageIsError = false;
+      renderSettings();
+      try {
+        const res = await saveRuntimeSettings({ apiProtocol: nextVal });
+        syncRuntimeDraft(res || {
+          maxToolRounds: runtimeSettings.maxToolRounds,
+          deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
+          apiProtocol: nextVal,
+        });
+        runtimeMessage = runtimeSettings.apiProtocol === 'responses'
+          ? '已切换接口协议：OpenAI Responses API（/v1/responses）。'
+          : '已切换接口协议：Chat Completions（默认）。';
+        runtimeMessageIsError = false;
+        showToast(runtimeMessage, 'success', 1800);
+      } catch (err) {
+        runtimeMessage = `切换接口协议失败：${err?.message || '未知错误'}`;
+        runtimeMessageIsError = true;
+        showToast(runtimeMessage, 'error');
+      } finally {
+        runtimeBusy = false;
+        if (getState('settingsOpen')) renderSettings();
+      }
+    });
+    protocolRow.append(protocolLabel, protocolSelect);
+    runtimeCard.appendChild(protocolRow);
 
     runtimeCard.appendChild(
       createEl('div', 'runtime-settings-hint', '轮数范围 10–200（默认 60）。开启延迟加载后，仅在需要时激活低频工具以节省上下文 Token。')

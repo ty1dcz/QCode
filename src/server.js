@@ -1678,6 +1678,61 @@ export function createAppServer({
         return sendJson(response, 200, { ok: true, fallbackChain });
       }
 
+      // --- Git Worktree Isolation API ---
+      if (pathname === '/api/worktrees' && method === 'GET') {
+        const rt = await getRuntime();
+        const repoRoot = url.searchParams.get('repoRoot') || undefined;
+        const worktrees = await rt.listWorktrees({ repoRoot });
+        return sendJson(response, 200, { worktrees });
+      }
+
+      if (pathname === '/api/worktrees' && method === 'POST') {
+        const body = await readJsonBody(request);
+        const rt = await getRuntime();
+        const worktree = await rt.createWorktree({
+          ...(typeof body.repoRoot === 'string' && body.repoRoot.trim() ? { repoRoot: body.repoRoot.trim() } : {}),
+          ...(typeof body.label === 'string' ? { label: body.label } : {}),
+          ...(typeof body.baseRef === 'string' && body.baseRef.trim() ? { baseRef: body.baseRef.trim() } : {}),
+        });
+        return sendJson(response, 201, { ok: true, worktree });
+      }
+
+      const worktreeDiffMatch = /^\/api\/worktrees\/([^/]+)\/diff$/.exec(pathname);
+      if (worktreeDiffMatch && method === 'GET') {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(worktreeDiffMatch[1], 'worktree id');
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.getWorktreeDiff(id));
+      }
+
+      const worktreeMergeMatch = /^\/api\/worktrees\/([^/]+)\/merge$/.exec(pathname);
+      if (worktreeMergeMatch && method === 'POST') {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(worktreeMergeMatch[1], 'worktree id');
+        const body = await readJsonBody(request);
+        const rt = await getRuntime();
+        const result = await rt.mergeWorktree(id, {
+          ...(typeof body.message === 'string' ? { message: body.message } : {}),
+          deleteAfter: Boolean(body.deleteAfter),
+        });
+        return sendJson(response, 200, { ok: true, ...result });
+      }
+
+      const worktreeIdMatch = /^\/api\/worktrees\/([^/]+)$/.exec(pathname);
+      if (worktreeIdMatch && method === 'DELETE') {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(worktreeIdMatch[1], 'worktree id');
+        const rt = await getRuntime();
+        const result = await rt.discardWorktree(id);
+        return sendJson(response, 200, { ok: true, ...result });
+      }
+
       if (pathname === '/api/workbench/repo-map' && method === 'GET') {
         const rt = await getRuntime();
         const maxTokensRaw = url.searchParams.get('maxTokens');

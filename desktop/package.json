@@ -1,7 +1,7 @@
 {
   "name": "agent-practice-desktop",
   "productName": "Q",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "description": "Q Desktop Agent Workbench",
   "author": "Q",
@@ -9,7 +9,9 @@
   "scripts": {
     "start": "electron .",
     "smoke-test": "electron . --smoke-test",
-    "dist": "electron-builder --win nsis --publish never"
+    "dist": "electron-builder --win nsis --publish never",
+    "dist:mac": "electron-builder --mac --publish never",
+    "dist:linux": "electron-builder --linux --publish never"
   },
   "build": {
     "appId": "com.q.agentdesktop",
@@ -68,6 +70,23 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Q",
       "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "icon.png",
+      "artifactName": "Q-${version}-${arch}.${ext}"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development",
+      "icon": "icon.png",
+      "artifactName": "Q-${version}-${arch}.${ext}"
     }
   },
   "devDependencies": {
