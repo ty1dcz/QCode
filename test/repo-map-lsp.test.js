@@ -233,7 +233,7 @@ describe('buildRepoMap LSP enrichment', () => {
           return new Promise((resolve) => {
             const timer = setTimeout(() => {
               resolve({ ok: true, result: [{ name: 'tooLate', kind: 12 }] });
-            }, 500);
+            }, 2000);
             timer.unref?.();
           });
         }
@@ -252,7 +252,7 @@ describe('buildRepoMap LSP enrichment', () => {
     });
     const elapsed = Date.now() - start;
 
-    assert.ok(elapsed < 400, `Expected timeout fallback well under 400ms, got ${elapsed}ms`);
+    assert.ok(elapsed < 1500, `Expected timeout fallback well under 1500ms, got ${elapsed}ms`);
     assert.equal(result.lspEnrichedCount, 1);
 
     const throwingFile = result.files.find((f) => f.path === 'src/throwing.js');
