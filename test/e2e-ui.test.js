@@ -71,6 +71,7 @@ async function createIsolatedE2E(options = {}) {
   await mkdir(sessionDir, { recursive: true });
 
   const model = options.model ?? createMockModel(options.scriptedTurns ?? ['E2E mock reply']);
+  const enabledToolPacks = options.enabledToolPacks ?? ['files', 'data'];
   const config = loadConfig({
     port: 0,
     sessionStore: 'sqlite',
@@ -81,8 +82,10 @@ async function createIsolatedE2E(options = {}) {
     openAiBaseUrl: 'http://127.0.0.1:1/v1',
     openAiApiKey: '',
     contextWindowTokens: 128000,
-    permissionMode: 'ask',
-    enabledToolPacks: ['files', 'data'],
+    permissionMode: options.permissionMode ?? 'ask',
+    enabledToolPacks,
+    ...(options.maxToolRounds !== undefined ? { maxToolRounds: options.maxToolRounds } : {}),
+    ...(options.deferredToolsEnabled !== undefined ? { deferredToolsEnabled: options.deferredToolsEnabled } : {}),
   });
 
   const runtime = createAgentRuntime({
@@ -90,7 +93,7 @@ async function createIsolatedE2E(options = {}) {
     model,
     appRoot: workspaceDir,
     workspaceRoot: workspaceDir,
-    enabledPacks: ['files', 'data'],
+    enabledPacks: enabledToolPacks,
   });
   await runtime.init();
 
@@ -1026,5 +1029,400 @@ describe('E2E UI regression (headless Chrome)', () => {
       }
       await mockMcp.close();
     }
+  });
+});
+
+describe('v1.0.2 UI E2E', () => {
+  let ctx = null;
+
+  afterEach(async () => {
+    if (ctx) {
+      const toClose = ctx;
+      ctx = null;
+      await toClose.cleanup();
+    }
+  });
+
+  it('opens Context Breakdown card via clickable #context-usage-label and displays deferred savings', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E({
+      enabledToolPacks: ['files', 'data', 'cdp', 'cs-demo'],
+      deferredToolsEnabled: true,
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Switch to project mode so project deferred tool packs (cdp / cs-demo) apply
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    // Click #context-usage-label to open Inspector 「上下文」 tab
+    const usageLabel = ctx.page.locator('#context-usage-label');
+    assert.equal(await usageLabel.getAttribute('role'), 'button');
+    await usageLabel.click();
+
+    const contextTab = ctx.page.locator('.inspector-tab[data-tab="context"]');
+    await ctx.page.waitForFunction(
+      () => {
+        const dock = document.getElementById('inspector-dock');
+        const tab = document.querySelector('.inspector-tab[data-tab="context"]');
+        return Boolean(
+          dock &&
+          !dock.hidden &&
+          tab?.classList.contains('is-active') &&
+          tab.getAttribute('aria-selected') === 'true'
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    assert.equal(await contextTab.getAttribute('aria-selected'), 'true');
+
+    const card = ctx.page.locator('#pane-context .ctx-breakdown-card');
+    await card.waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.waitForFunction(
+      () => {
+        const c = document.querySelector('#pane-context .ctx-breakdown-card');
+        return Boolean(
+          c &&
+          c.querySelector('.ctx-breakdown-bar') &&
+          c.querySelector('.ctx-breakdown-tools-meta') &&
+          c.querySelector('.ctx-breakdown-saved-badge')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    const rowsCount = await card.locator('.ctx-breakdown-rows .ctx-breakdown-row').count();
+    assert.ok(rowsCount > 0, 'Expected at least one context breakdown segment row');
+
+    const savedBadgeText = (await card.locator('.ctx-breakdown-saved-badge').first().innerText()).trim();
+    assert.match(savedBadgeText, /^已节省\s*~\S+\s*tok$/);
+
+    const toolsMetaText = (await card.locator('.ctx-breakdown-tools-meta').innerText()).trim();
+    assert.ok(toolsMetaText.includes('激活工具'), `Expected 激活工具 in meta row, got: ${toolsMetaText}`);
+    assert.match(toolsMetaText, /延迟工具\s+[1-9]\d*/);
+
+    // Refresh button inside breakdown card works cleanly
+    await card.locator('button[title="刷新上下文拆解"]').click();
+    await ctx.page.waitForFunction(
+      () => Boolean(document.querySelector('#pane-context .ctx-breakdown-card .ctx-breakdown-bar')),
+      null,
+      { timeout: 5_000 }
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('renders Request Trace Diagnostics in Stats tab with retry badge, cache 0% vs 未返回, refresh, and clear', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const baseModel = createMockModel([
+      {
+        chunks: ['Trace ', 'round one'],
+        delayMs: 10,
+        usage: {
+          prompt_tokens: 120,
+          completion_tokens: 20,
+          total_tokens: 140,
+          cached_tokens: 0,
+        },
+      },
+      {
+        chunks: ['Trace ', 'round two'],
+        delayMs: 10,
+        usage: {
+          prompt_tokens: 80,
+          completion_tokens: 15,
+          total_tokens: 95,
+        },
+      },
+    ]);
+
+    let streamIdx = 0;
+    const tracedModel = {
+      ...baseModel,
+      async *stream(opts) {
+        const myIdx = streamIdx++;
+        if (myIdx === 0) {
+          opts?.onMeta?.({ retryCount: 2, httpStatus: 200, model: 'mock-e2e-model' });
+        } else {
+          opts?.onMeta?.({ httpStatus: 200, model: 'mock-e2e-model' });
+        }
+        yield* baseModel.stream(opts);
+      },
+    };
+
+    ctx = await createIsolatedE2E({ model: tracedModel });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Turn 1: explicit cached_tokens=0 + retryCount=2
+    await ctx.page.locator('#input').fill('First trace prompt');
+    await ctx.page.locator('#input').press('Enter');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Trace round one'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    // Turn 2: no cache field returned + no retries
+    await ctx.page.locator('#input').fill('Second trace prompt');
+    await ctx.page.locator('#input').press('Enter');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('messages')?.innerText?.includes('Trace round two'),
+      null,
+      { timeout: 10_000 }
+    );
+    await waitForReadyStatus(ctx.page);
+
+    // Open Inspector and switch to 「统计」 tab
+    const dockOpen = await ctx.page.locator('#inspector-dock').evaluate((el) => !el.hidden);
+    if (!dockOpen) {
+      await ctx.page.click('#toggle-inspector');
+    }
+    await ctx.page.click('.inspector-tab[data-tab="stats"]');
+
+    const traceCard = ctx.page.locator('#pane-stats .trace-card');
+    await traceCard.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => document.querySelectorAll('#pane-stats .trace-card .trace-item').length === 2,
+      null,
+      { timeout: 5_000 }
+    );
+
+    const cardText = await traceCard.innerText();
+    assert.ok(cardText.includes('请求 Trace 诊断'), `Expected trace card title, got:\n${cardText}`);
+    assert.ok(cardText.includes('2 条'), `Expected 2 条 badge, got:\n${cardText}`);
+
+    const itemTexts = await traceCard.locator('.trace-item').allInnerTexts();
+    const firstTraceItem = itemTexts.find((txt) => txt.includes('重试×2'));
+    const secondTraceItem = itemTexts.find((txt) => !txt.includes('重试×'));
+
+    assert.ok(firstTraceItem, `Expected a trace item with retry badge "重试×2", got:\n${itemTexts.join('\n---\n')}`);
+    assert.ok(firstTraceItem.includes('缓存 0%'), `Expected explicit "缓存 0%" in retried trace item, got:\n${firstTraceItem}`);
+    assert.ok(secondTraceItem, `Expected a trace item without retry badge, got:\n${itemTexts.join('\n---\n')}`);
+    assert.ok(secondTraceItem.includes('缓存 未返回'), `Expected "缓存 未返回" when cache field omitted, got:\n${secondTraceItem}`);
+
+    // Click Refresh button and verify traces persist
+    await traceCard.locator('button', { hasText: '刷新' }).click();
+    await ctx.page.waitForFunction(
+      () => document.querySelectorAll('#pane-stats .trace-card .trace-item').length === 2,
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Click Clear button and verify empty state
+    await traceCard.locator('button', { hasText: '清空' }).click();
+    await ctx.page.waitForFunction(
+      () => {
+        const card = document.querySelector('#pane-stats .trace-card');
+        return Boolean(
+          card &&
+          card.textContent?.includes('0 条') &&
+          card.textContent?.includes('当前会话暂无 LLM 请求 Trace')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    assertCleanPage(ctx);
+  });
+
+  it('validates maxToolRounds (10-200) and persists runtime settings including deferredToolsEnabled across reload', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E({
+      enabledToolPacks: ['files', 'data', 'cdp', 'cs-demo'],
+      deferredToolsEnabled: true,
+    });
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    await openSettingsModal(ctx.page);
+
+    const card = ctx.page.locator('#settings-body .runtime-settings-card');
+    await card.waitFor({ state: 'visible', timeout: 5_000 });
+
+    const roundsInput = card.locator('input.runtime-settings-number');
+    const saveBtn = card.locator('button', { hasText: '保存' });
+    const deferCheckbox = card.locator('.runtime-settings-toggle input[type="checkbox"]');
+
+    assert.equal(await deferCheckbox.isChecked(), true);
+
+    // Out-of-range low value (5)
+    await roundsInput.fill('5');
+    await saveBtn.click();
+    await card.locator('.runtime-settings-feedback.is-error').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.ok(
+      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–200'),
+      'Expected 10–200 range validation error for value 5'
+    );
+
+    // Out-of-range high value (250)
+    await roundsInput.fill('250');
+    await saveBtn.click();
+    await card.locator('.runtime-settings-feedback.is-error').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.ok(
+      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–200'),
+      'Expected 10–200 range validation error for value 250'
+    );
+
+    // Valid value (42) saves cleanly
+    await roundsInput.fill('42');
+    await saveBtn.click();
+    await ctx.page.waitForFunction(
+      () => {
+        const fb = document.querySelector('#settings-body .runtime-settings-card .runtime-settings-feedback');
+        return Boolean(fb && !fb.classList.contains('is-error') && fb.textContent?.includes('42'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Toggle deferredToolsEnabled off
+    await deferCheckbox.uncheck();
+    await ctx.page.waitForFunction(
+      () => {
+        const fb = document.querySelector('#settings-body .runtime-settings-card .runtime-settings-feedback');
+        return Boolean(fb && !fb.classList.contains('is-error') && fb.textContent?.includes('已关闭按需延迟加载'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    assert.equal(await deferCheckbox.isChecked(), false);
+
+    // Reload page and confirm both settings persisted
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+    await openSettingsModal(ctx.page);
+
+    const reloadedCard = ctx.page.locator('#settings-body .runtime-settings-card');
+    await reloadedCard.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => {
+        const input = document.querySelector('#settings-body .runtime-settings-card input.runtime-settings-number');
+        const cb = document.querySelector('#settings-body .runtime-settings-card .runtime-settings-toggle input[type="checkbox"]');
+        return Boolean(input && input.value === '42' && cb && cb.checked === false);
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    assert.equal(await reloadedCard.locator('input.runtime-settings-number').inputValue(), '42');
+    assert.equal(await reloadedCard.locator('.runtime-settings-toggle input[type="checkbox"]').isChecked(), false);
+
+    assertCleanPage(ctx);
+  });
+
+  it('shows loop_warning and continues cleanly when clicking 「继续执行」 after repeated tool calls', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    const targetFile = 'loop-target.txt';
+    const repeatedTurns = Array.from({ length: 5 }, (_, idx) => ({
+      toolCalls: [
+        {
+          id: `call_loop_read_${idx + 1}`,
+          name: 'read',
+          arguments: { path: targetFile },
+        },
+      ],
+    }));
+
+    const model = createMockModel([
+      ...repeatedTurns,
+      { content: 'Paused after detecting repeated read tool calls.' },
+      (req) => {
+        const lastUser = [...req.messages].reverse().find((m) => m.role === 'user');
+        const userContent = typeof lastUser?.content === 'string'
+          ? lastUser.content
+          : JSON.stringify(lastUser?.content ?? '');
+        assert.ok(userContent.includes('继续'), `Expected continue prompt to contain "继续", got: ${userContent}`);
+        return { content: 'Resumed and completed cleanly!' };
+      },
+    ]);
+
+    ctx = await createIsolatedE2E({
+      model,
+      enabledToolPacks: ['files', 'data'],
+      permissionMode: 'ask',
+    });
+    await writeFile(path.join(ctx.workspaceDir, targetFile), 'hello loop check\n', 'utf8');
+
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Switch to project mode so the `read` tool is available
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.locator('#input').fill('Inspect loop-target.txt');
+    await ctx.page.click('#send-button');
+
+    // Expect loop_warning inline notice (emitted at repeat count 3)
+    const loopNotice = ctx.page.locator('#messages .inline-status-notice.tone-warn', { hasText: '循环防护提示' });
+    await loopNotice.waitFor({ state: 'visible', timeout: 10_000 });
+
+    // Expect wrap-up text and enabled 「继续执行」 button (loop_detected at repeat count 5)
+    const continueBar = ctx.page.locator('#messages .limit-continue-bar.is-loop');
+    await continueBar.waitFor({ state: 'visible', timeout: 10_000 });
+    const continueBtn = continueBar.locator('button.limit-continue-btn');
+    assert.equal((await continueBtn.innerText()).trim(), '继续执行');
+
+    await ctx.page.waitForFunction(
+      () => {
+        const btn = document.querySelector('#messages .limit-continue-btn');
+        const messagesText = document.getElementById('messages')?.innerText || '';
+        return Boolean(
+          btn &&
+          !btn.disabled &&
+          messagesText.includes('Paused after detecting repeated read tool calls.')
+        );
+      },
+      null,
+      { timeout: 10_000 }
+    );
+
+    // Persistent loop-pause banner text and ready status before clicking continue
+    assert.equal(
+      (await continueBar.locator('.limit-continue-text').innerText()).trim(),
+      '检测到重复工具调用打转，已暂停总结'
+    );
+    await waitForReadyStatus(ctx.page);
+
+    // Clicking 「继续执行」 sends "继续" and completes cleanly
+    await continueBtn.click();
+    await ctx.page.waitForFunction(
+      () => {
+        const messagesText = document.getElementById('messages')?.innerText || '';
+        const statusText = document.getElementById('status')?.textContent?.trim();
+        return messagesText.includes('Resumed and completed cleanly!') && statusText === '就绪';
+      },
+      null,
+      { timeout: 10_000 }
+    );
+
+    // Verify "继续" user message was sent and the mock model ran the resumed turn (5 reads + 1 wrap-up + 1 continue)
+    const userMessages = await ctx.page.locator('#messages .message.user').allInnerTexts();
+    assert.ok(userMessages.some((txt) => txt.includes('继续')), `Expected "继续" user message in chat, got: ${JSON.stringify(userMessages)}`);
+    assert.equal(model.getCallCount(), 7, 'Expected 5 repeated tool calls + 1 wrap-up + 1 resumed turn');
+    assertCleanPage(ctx);
   });
 });

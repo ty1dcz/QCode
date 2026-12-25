@@ -128,6 +128,8 @@ async function main() {
     const config = loadConfig({
       port: 0,
       openAiApiKey: 'mock-key-for-smoke-check',
+      sessionStore: 'sqlite',
+      sqliteDbPath: path.join(tempSessionDir, 'q.db'),
       sessionDir: tempSessionDir,
       enabledToolPacks: 'data',
       workspaceRoot: REPO_ROOT
@@ -161,7 +163,7 @@ async function main() {
       const res = await fetch(`${baseUrl}/api/health`);
       assert.equal(res.status, 200);
       const body = await res.json();
-      assert.equal(body.sessionStore, 'jsonl');
+      assert.equal(body.sessionStore, 'sqlite');
       return `status=${res.status}, tools=${body.toolCount}`;
     });
 

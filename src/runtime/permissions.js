@@ -63,6 +63,7 @@ export const READ_ONLY_TOOLS = new Set([
   'get_diagnostics',
   'find_symbols',
   'find_references',
+  'repo_map',
   'process_status',
   'list_processes',
   'todo_read',

@@ -1,12 +1,11 @@
 // Layer 3: AgentRuntime — integrates config, AI client, agent core, JSONL session tree/store,
 // AGENTS.md prompt loading, uploads/vision hydration, and modular tools/extensions.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../config.js';
 import { createUserMessage } from '../ai/types.js';
 import { ModelClient } from '../ai/model-client.js';
-import { createCompactingTransform, defaultConvertToLlm, estimateTokens } from '../core/context.js';
+import { createCompactingTransform, defaultConvertToLlm } from '../core/context.js';
 import { Agent } from '../core/agent.js';
 import { SessionTree } from './session-tree.js';
 import { createSessionStore, SqliteSessionStore } from './session-store.js';
@@ -20,7 +19,6 @@ import { hydrateAttachmentsForLlm, stripInlineDataForStorage } from './uploads.j
 import {
   PERMISSION_MODES,
   createPermissionManager,
-  buildApprovalExtension,
   createSafetyGuardExtension
 } from './permissions.js';
 import { createCheckpointStore, captureToolBefore, captureToolAfter } from './checkpoints.js';
@@ -30,857 +28,87 @@ import { createMcpManager } from './mcp-client.js';
 import { createSubagentTool } from './subagent.js';
 import { findRipgrepBinary } from '../tools/pack-coding.js';
 import { buildExtractiveSummary, estimatePromptTokens, shouldAutoCompact, summarizeWithLlm } from './compactor.js';
-import { resolveSearchProvider, SEARCH_PROVIDERS } from '../tools/pack-web.js';
-import { DEFAULT_CDP_ENDPOINT, createCdpManager, validateCdpEndpoint } from '../tools/pack-cdp.js';
+import { resolveSearchProvider } from '../tools/pack-web.js';
+import { DEFAULT_CDP_ENDPOINT, createCdpManager } from '../tools/pack-cdp.js';
 import { createUsageTracker } from './usage-tracker.js';
 import { sealSecret, openSecret } from './secret-box.js';
 import { createLspManager } from './lsp-client.js';
+import { buildRepoMap } from './repo-map.js';
 import { parseUnifiedDiffHunks, applySingleHunkRevert } from './hunk-patcher.js';
 import {
   createAutomationManager,
-  isRetryableModelError as baseIsRetryableModelError,
   probeOptionalRuntimeCapabilities
 } from './automation.js';
-
-const RUNTIME_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const RUNTIME_RETRYABLE_STATUS_RE = /\b(?:408|429|500|502|503|504)\b/;
-const RUNTIME_RETRYABLE_MESSAGE_RE = /terminated|fetch[\s_-]*failed|econnreset|etimedout|epipe|socket[\s_-]*hang[\s_-]*up|und_err_|other[\s_-]*side[\s_-]*closed|idle[\s_-]*timeout|rate[\s_-]*limit|overloaded|timeout|timed[\s_-]*out/i;
-const RUNTIME_RETRYABLE_CODE_RE = /^(?:ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_[A-Z0-9_]*)$/i;
-
-/**
- * Resolve a non-zero token cap for `createCompactingTransform`, falling back to
- * 78% of the active model's context window when `compactTokenThreshold` is 0/unset.
- * @param {number | null | undefined} contextWindowTokens
- * @param {number | null | undefined} compactTokenThreshold
- * @returns {number}
- */
-function resolveCompactMaxTokens(contextWindowTokens, compactTokenThreshold) {
-  const ctxWindow = Math.max(1, Math.floor(Number(contextWindowTokens) || 128000));
-  const rawThreshold = Number(compactTokenThreshold) || 0;
-  if (rawThreshold > 0) {
-    return Math.min(Math.floor(rawThreshold), ctxWindow);
-  }
-  return Math.max(1, Math.floor(ctxWindow * 0.78));
-}
-
-/**
- * Classify transient provider/network errors eligible for fallback retry.
- * Extends `automation.js`'s classifier with stream drops and HTTP 408 while walking `error.cause`.
- * @param {unknown} err
- * @returns {boolean}
- */
-function isRetryableModelError(err) {
-  if (baseIsRetryableModelError(err)) return true;
-  if (!err) return false;
-  if (typeof err === 'string') {
-    return RUNTIME_RETRYABLE_STATUS_RE.test(err) || RUNTIME_RETRYABLE_MESSAGE_RE.test(err);
-  }
-  if (typeof err !== 'object') return false;
-  const seen = new Set();
-  let cur = /** @type {Record<string, any> | null | undefined} */ (err);
-  while (cur && typeof cur === 'object' && !seen.has(cur)) {
-    seen.add(cur);
-    for (const status of [cur.status, cur.statusCode, cur.httpStatus, cur.response?.status]) {
-      const num = Number(status);
-      if (Number.isInteger(num) && RUNTIME_RETRYABLE_STATUSES.has(num)) return true;
-    }
-    for (const code of [cur.code, cur.errno]) {
-      if (typeof code === 'string' && RUNTIME_RETRYABLE_CODE_RE.test(code.trim())) return true;
-    }
-    for (const text of [cur.name, cur.message, cur.error?.message]) {
-      if (typeof text === 'string' && text && (RUNTIME_RETRYABLE_STATUS_RE.test(text) || RUNTIME_RETRYABLE_MESSAGE_RE.test(text))) {
-        return true;
-      }
-    }
-    cur = cur.cause;
-  }
-  return false;
-}
-
-/**
- * Enrich bare `terminated` / `fetch failed` error messages with `error.cause` code/message when absent.
- * @param {any} error
- * @returns {string}
- */
-function formatRuntimeErrorMessage(error) {
-  const base = String(error?.message ?? error ?? 'Unknown error').trim() || 'Unknown error';
-  const lower = base.toLowerCase();
-  if (lower === 'terminated' || lower === 'fetch failed') {
-    const causeCode = typeof error?.cause?.code === 'string' ? error.cause.code.trim() : '';
-    const causeMsg = typeof error?.cause?.message === 'string' ? error.cause.message.trim() : '';
-    const details = [];
-    if (causeCode && !lower.includes(causeCode.toLowerCase())) {
-      details.push(causeCode);
-    }
-    if (causeMsg && !lower.includes(causeMsg.toLowerCase()) && causeMsg.toLowerCase() !== causeCode.toLowerCase()) {
-      details.push(causeMsg);
-    }
-    if (details.length > 0) {
-      return `${base} (${details.join(': ')})`;
-    }
-  }
-  return base;
-}
-
-const VALID_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-const META_MODEL_SETTINGS_KEY = 'model_settings';
-const META_MODEL_PROFILES_KEY = 'model_profiles';
-const META_WORKSPACES_KEY = 'workspaces';
-const META_ACTIVE_WORKSPACE_KEY = 'active_workspace_id';
-const META_PERMISSION_MODE_KEY = 'permission_mode';
-const META_WEB_SEARCH_CONFIG_KEY = 'web_search_config';
-const META_CDP_CONFIG_KEY = 'cdp_config';
-const META_RUNTIME_SETTINGS_KEY = 'runtime_settings';
-const MAX_SESSION_TRACES = 100;
-const MIN_MAX_TOOL_ROUNDS = 10;
-const MAX_MAX_TOOL_ROUNDS = 200;
-const LEGACY_ALIAS_TOOLS = new Set(['read_text_file', 'write_text_file']);
-const TRACE_SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|x-auth-token|authorization|proxy-authorization|bearer|cookie|set-cookie|secret|password|passwd|credential|auth[_-]?header|token|access[_-]?token|refresh[_-]?token)$/i;
-const MEMORY_BLOCK_STRIP_RE = /\n*<long_term_memory>\nSaved cross-session facts and user preferences\.[\s\S]*?<\/long_term_memory>\n*/g;
-const CONTEXT_FILES_SECTION_RE = /\n*## Project Instructions \(AGENTS\.md\)\n[\s\S]*$/;
-const TOOL_PACK_LOOKUP = new Map([
-  ['read', 'core'],
-  ['write', 'core'],
-  ['edit', 'core'],
-  ['apply_patch', 'core'],
-  ['run_command', 'core'],
-  ['tool_search', 'meta'],
-  ['list_files', 'files'],
-  ['search_files', 'files'],
-  ['append_text_file', 'files'],
-  ['get_file_info', 'files'],
-  ['git_status', 'files'],
-  ['git_diff', 'files'],
-  ['read_text_file', 'legacy'],
-  ['write_text_file', 'legacy'],
-  ['glob', 'coding'],
-  ['delete_file', 'coding'],
-  ['move_file', 'coding'],
-  ['start_background_command', 'coding'],
-  ['process_status', 'coding'],
-  ['process_input', 'coding'],
-  ['process_kill', 'coding'],
-  ['list_processes', 'coding'],
-  ['git_log', 'coding'],
-  ['git_blame', 'coding'],
-  ['git_branch', 'coding'],
-  ['git_stage', 'coding'],
-  ['git_commit', 'coding'],
-  ['web_fetch', 'web'],
-  ['web_search', 'web'],
-  ['get_weather', 'web'],
-  ['get_current_time', 'data'],
-  ['calculator', 'data'],
-  ['read_json_file', 'data'],
-  ['write_json_file', 'data'],
-  ['read_csv_file', 'data'],
-  ['sqlite_query', 'data'],
-  ['get_diagnostics', 'intel'],
-  ['find_symbols', 'intel'],
-  ['find_references', 'intel'],
-  ['todo_read', 'plan'],
-  ['todo_write', 'plan'],
-  ['submit_plan', 'plan'],
-  ['memory_save', 'memory'],
-  ['memory_search', 'memory'],
-  ['memory_list', 'memory'],
-  ['memory_delete', 'memory'],
-  ['load_skill', 'skills'],
-  ['spawn_subagent', 'subagent'],
-]);
-const SEARCH_PROVIDER_SET = new Set(SEARCH_PROVIDERS);
-const APP_ROOT_WORKSPACE_ID = 'app_root';
-const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const CDP_TOOLS = new Set([
-  'cdp_status',
-  'cdp_tabs',
-  'cdp_snapshot',
-  'cdp_screenshot',
-  'cdp_connect',
-  'cdp_disconnect',
-  'cdp_navigate',
-  'cdp_click',
-  'cdp_type',
-  'cdp_eval',
-]);
-const CHAT_MODE_ALLOWED_TOOLS = new Set([
-  'web_fetch',
-  'web_search',
-  'get_weather',
-  'get_current_time',
-  'calculator',
-  'memory_save',
-  'memory_search',
-  'memory_list',
-  'memory_delete',
-]);
-
-function isExistingDirectory(targetPath) {
-  try {
-    return statSync(targetPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function normalizeFsPath(targetPath) {
-  let resolved = path.resolve(String(targetPath || ''));
-  if (process.platform === 'win32') {
-    if (/^\\\\\?\\[a-zA-Z]:$/.test(resolved)) {
-      resolved = `${resolved}\\`;
-    } else if (/^\\\\\?\\[a-zA-Z]:[\\/]/.test(resolved)) {
-      resolved = resolved.slice(4);
-    }
-    if (/^[a-zA-Z]:$/.test(resolved)) {
-      resolved = `${resolved}\\`;
-    }
-    return resolved.toLowerCase();
-  }
-  return resolved;
-}
-
-function sameFsPath(a, b) {
-  return normalizeFsPath(a) === normalizeFsPath(b);
-}
-
-function assertAbsoluteLocalPath(rawInput, invalidMsg, relativeMsg) {
-  const input = typeof rawInput === 'string' ? rawInput.trim() : '';
-  if (!input || /[\x00-\x1f\x7f]/.test(input)) {
-    const err = new Error(invalidMsg);
-    err.statusCode = 400;
-    err.code = 'INVALID_WORKSPACE_PATH';
-    throw err;
-  }
-
-  if (process.platform === 'win32') {
-    if (/^\\\\\?\\UNC[\\/]/i.test(input) || /^\/\/\?\/UNC[\\/]/i.test(input)) {
-      const err = new Error('不支持网络共享 (UNC) 路径');
-      err.statusCode = 400;
-      err.code = 'INVALID_WORKSPACE_PATH';
-      throw err;
-    }
-    const isExtendedLocalDrive = /^\\\\\?\\[a-zA-Z]:[\\/]/.test(input);
-    if (!isExtendedLocalDrive && /^(\\\\|\/\/)/.test(input)) {
-      const err = new Error('不支持网络共享 (UNC) 或设备路径');
-      err.statusCode = 400;
-      err.code = 'INVALID_WORKSPACE_PATH';
-      throw err;
-    }
-    if (!isExtendedLocalDrive && !/^[a-zA-Z]:[\\/]/.test(input)) {
-      const err = new Error(relativeMsg);
-      err.statusCode = 400;
-      err.code = 'INVALID_WORKSPACE_PATH';
-      throw err;
-    }
-  } else if (!path.isAbsolute(input)) {
-    const err = new Error(relativeMsg);
-    err.statusCode = 400;
-    err.code = 'INVALID_WORKSPACE_PATH';
-    throw err;
-  }
-
-  let resolved = path.resolve(input);
-  if (process.platform === 'win32' && /^\\\\\?\\[a-zA-Z]:$/.test(resolved)) {
-    resolved = `${resolved}\\`;
-  }
-  return resolved;
-}
-
-function sanitizeWorkspaceDisplayName(raw, fallbackPath) {
-  const cleaned = typeof raw === 'string'
-    ? raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
-    : '';
-  if (cleaned) return cleaned.slice(0, 80);
-  const fallback = String(path.basename(fallbackPath) || fallbackPath || '')
-    .replace(/[\x00-\x1f\x7f]+/g, ' ')
-    .trim();
-  return (fallback || 'workspace').slice(0, 80);
-}
-
-function validateWorkspaceName(raw) {
-  const name = typeof raw === 'string' ? raw.trim() : '';
-  if (!name || name.length > 80) {
-    const err = new Error('项目名称不能为空，且长度不能超过 80 个字符');
-    err.statusCode = 400;
-    err.code = 'INVALID_WORKSPACE_NAME';
-    throw err;
-  }
-  if (
-    name === '.' ||
-    name === '..' ||
-    /[\x00-\x1f\x7f<>:"/\\|?*]/.test(name) ||
-    /[. ]$/.test(name) ||
-    WINDOWS_RESERVED_NAME_RE.test(name)
-  ) {
-    const err = new Error('项目名称包含非法字符或为系统保留名');
-    err.statusCode = 400;
-    err.code = 'INVALID_WORKSPACE_NAME';
-    throw err;
-  }
-  return name;
-}
-
-function normalizeBaseUrl(raw) {
-  const str = String(raw ?? '').trim().replace(/\/+$/, '');
-  if (!str || /[\x00-\x1f\x7f]/.test(str)) {
-    const err = new Error('Base URL must be a valid http:// or https:// URL.');
-    err.statusCode = 400;
-    err.code = 'INVALID_BASE_URL';
-    throw err;
-  }
-  let parsed;
-  try {
-    parsed = new URL(str);
-  } catch {
-    const err = new Error('Base URL must be a valid http:// or https:// URL.');
-    err.statusCode = 400;
-    err.code = 'INVALID_BASE_URL';
-    throw err;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    const err = new Error('Base URL must start with http:// or https://.');
-    err.statusCode = 400;
-    err.code = 'INVALID_BASE_URL';
-    throw err;
-  }
-  if (parsed.username || parsed.password) {
-    const err = new Error('Base URL must not embed credentials.');
-    err.statusCode = 400;
-    err.code = 'INVALID_BASE_URL';
-    throw err;
-  }
-  return str;
-}
-
-function urlOriginKey(rawUrl) {
-  try {
-    return new URL(String(rawUrl || '')).origin.toLowerCase();
-  } catch {
-    return '';
-  }
-}
-
-function maskApiKey(key) {
-  const k = String(key ?? '').trim();
-  if (!k) return '';
-  if (k.length <= 8) return `${k.slice(0, 2)}***`;
-  return `${k.slice(0, 3)}***${k.slice(-4)}`;
-}
-
-function sanitizeProfilePublic(profile) {
-  return {
-    id: profile.id,
-    name: profile.name,
-    baseUrl: profile.baseUrl,
-    model: profile.model,
-    hasApiKey: Boolean(profile.apiKey),
-    apiKeyMasked: maskApiKey(profile.apiKey),
-    createdAt: profile.createdAt,
-    updatedAt: profile.updatedAt,
-  };
-}
-
-function normalizeOptionalSessionMode(mode) {
-  if (mode === undefined || mode === null || mode === '') return undefined;
-  const normalized = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
-  if (normalized !== 'chat' && normalized !== 'project') {
-    const err = new Error('Invalid mode. Must be "chat" or "project".');
-    err.statusCode = 400;
-    err.code = 'INVALID_SESSION_MODE';
-    throw err;
-  }
-  return normalized;
-}
-
-/**
- * Normalize and validate a thinking level value.
- * @param {any} value
- * @param {string} [fallback]
- * @returns {string}
- */
-function normalizeThinkingLevel(value, fallback = 'off') {
-  if (value === undefined || value === null || value === '') return fallback;
-  const normalized = String(value).trim().toLowerCase();
-  return VALID_THINKING_LEVELS.has(normalized) ? normalized : fallback;
-}
-
-/**
- * Check whether an error represents a user/request abort.
- * @param {any} error
- * @returns {boolean}
- */
-function isAbortError(error) {
-  return error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
-}
-
-/**
- * Convert an assistant/user/tool content value to a displayable string or pass through.
- * @param {any} content
- * @returns {string}
- */
-function toText(content) {
-  if (typeof content === 'string') return content;
-  if (content === null || content === undefined) return '';
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && typeof part.text === 'string') return part.text;
-        return JSON.stringify(part);
-      })
-      .join('');
-  }
-  return JSON.stringify(content);
-}
-
-/**
- * Compute prompt cache hit rate percentage (0..100, 1 decimal) when token counts are available.
- * @param {number | null | undefined} promptTokens
- * @param {number | null | undefined} cachedTokens
- * @param {number | null | undefined} cacheReadTokens
- * @returns {number | null}
- */
-function computeCacheRate(promptTokens, cachedTokens, cacheReadTokens) {
-  const read = cachedTokens ?? cacheReadTokens ?? null;
-  if (typeof promptTokens !== 'number' || promptTokens <= 0 || read === null || read === undefined) {
-    return null;
-  }
-  const numRead = Number(read);
-  if (!Number.isFinite(numRead) || numRead < 0) return null;
-  return Math.min(100, Number(((numRead / promptTokens) * 100).toFixed(1)));
-}
-
-const MAX_HISTORY_TOOL_RESULT_CHARS = 16 * 1024;
-
-/**
- * Cap a tool result preview string so `/api/history` payloads stay snappy.
- * @param {any} value
- * @param {number} [maxChars]
- * @returns {string}
- */
-function capToolResultPreview(value, maxChars = MAX_HISTORY_TOOL_RESULT_CHARS) {
-  const text = toText(value);
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n…[已截断，共 ${text.length} 字符]`;
-}
-
-/**
- * Determine whether a message should be persisted into the SessionTree.
- * Skips empty aborted/errored assistant shells so tree context stays clean.
- * @param {any} msg
- * @returns {boolean}
- */
-function shouldPersistMessage(msg) {
-  if (!msg || typeof msg !== 'object') return false;
-  if (msg.role === 'user' || msg.role === 'toolResult') return true;
-  if (msg.role === 'assistant') {
-    const hasToolCalls = Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0;
-    const hasContent = Boolean(msg.content && String(msg.content).length > 0);
-    if ((msg.stopReason === 'aborted' || msg.stopReason === 'error') && !hasContent && !hasToolCalls) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
-
-function isAssistantEntryWithToolCalls(entry) {
-  return (
-    entry?.type === 'message' &&
-    entry.message?.role === 'assistant' &&
-    Array.isArray(entry.message.toolCalls) &&
-    entry.message.toolCalls.length > 0
-  );
-}
-
-/**
- * Mirror `SessionTree.compact` cut-boundary selection so LLM summarization runs on the exact
- * dropped message slice without splitting assistant tool calls from their tool results.
- * @param {SessionTree} tree
- * @param {number} [keepRecent]
- * @returns {{ hasSafeCut: boolean, droppedMessages: Array<Record<string, any>>, previousSummary: string }}
- */
-function computeCompactionSlice(tree, keepRecent = 8) {
-  const branch = tree.getBranch();
-  if (!branch.length) {
-    return { hasSafeCut: false, droppedMessages: [], previousSummary: '' };
-  }
-
-  let windowStart = 0;
-  let lastCompactionIdx = -1;
-  for (let i = branch.length - 1; i >= 0; i -= 1) {
-    if (branch[i].type === 'compaction') {
-      lastCompactionIdx = i;
-      break;
-    }
-  }
-  const previousSummary = lastCompactionIdx >= 0
-    ? String(branch[lastCompactionIdx].summary ?? '').trim()
-    : '';
-  if (lastCompactionIdx >= 0) {
-    const keptId = branch[lastCompactionIdx].firstKeptEntryId;
-    const keptIdx = keptId ? branch.findIndex((entry) => entry.id === keptId) : -1;
-    windowStart = keptIdx >= 0 && keptIdx <= lastCompactionIdx ? keptIdx : lastCompactionIdx + 1;
-  }
-
-  const msgEntries = [];
-  for (let i = windowStart; i < branch.length; i += 1) {
-    if (branch[i].type === 'message') {
-      msgEntries.push(branch[i]);
-    }
-  }
-
-  if (msgEntries.length <= keepRecent) {
-    return { hasSafeCut: false, droppedMessages: [], previousSummary };
-  }
-
-  let cutIdx = Math.max(1, msgEntries.length - Math.max(1, keepRecent));
-  while (cutIdx > 0 && msgEntries[cutIdx]?.message?.role === 'toolResult') {
-    cutIdx -= 1;
-  }
-  while (cutIdx > 0 && isAssistantEntryWithToolCalls(msgEntries[cutIdx - 1])) {
-    cutIdx -= 1;
-    while (cutIdx > 0 && msgEntries[cutIdx]?.message?.role === 'toolResult') {
-      cutIdx -= 1;
-    }
-  }
-
-  if (cutIdx <= 0) {
-    let forwardIdx = Math.max(1, msgEntries.length - Math.max(1, keepRecent));
-    while (
-      forwardIdx < msgEntries.length &&
-      (msgEntries[forwardIdx]?.message?.role === 'toolResult' ||
-        isAssistantEntryWithToolCalls(msgEntries[forwardIdx - 1]))
-    ) {
-      forwardIdx += 1;
-    }
-    cutIdx = forwardIdx < msgEntries.length ? forwardIdx : 0;
-  }
-
-  if (cutIdx <= 0) {
-    return { hasSafeCut: false, droppedMessages: [], previousSummary };
-  }
-
-  return {
-    hasSafeCut: true,
-    droppedMessages: msgEntries.slice(0, cutIdx).map((e) => e.message).filter(Boolean),
-    previousSummary
-  };
-}
-
-const SECRET_PATTERNS = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi,
-  /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
-  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
-  /\btvly-[A-Za-z0-9_-]{8,}\b/gi,
-  /\bBSA-[A-Za-z0-9_-]{8,}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9]{8,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{16,}\b/g,
-  /([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)=([^\s"'&]+)/g
-];
-
-function redactSecrets(text) {
-  let result = String(text ?? '');
-  for (const pattern of SECRET_PATTERNS) {
-    pattern.lastIndex = 0;
-    result = result.replace(pattern, (match, g1) => {
-      if (/^Bearer\s+/i.test(match)) return 'Bearer [REDACTED]';
-      if (/^Basic\s+/i.test(match)) return 'Basic [REDACTED]';
-      if (match.includes('=') && g1) return `${g1}=[REDACTED]`;
-      return '[REDACTED]';
-    });
-  }
-  return result;
-}
-
-function clampMaxToolRounds(raw, fallback = 60) {
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(Number(fallback) || 60)));
-  return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(num)));
-}
-
-function classifyToolPack(toolName) {
-  const name = String(toolName || '').trim();
-  if (name.startsWith('cs_demo_')) return 'cs-demo';
-  if (CDP_TOOLS.has(name) || name.startsWith('cdp_')) return 'cdp';
-  if (name.startsWith('mcp__')) return 'mcp';
-  return TOOL_PACK_LOOKUP.get(name) || 'other';
-}
-
-function estimateTextTokens(text) {
-  const s = String(text ?? '');
-  if (!s) return 0;
-  return Math.max(0, estimateTokens([{ role: 'user', content: s }]) - 4);
-}
-
-function estimateToolSchemaTokens(tools) {
-  if (!Array.isArray(tools) || tools.length === 0) return 0;
-  let total = 0;
-  for (const tool of tools) {
-    if (!tool) continue;
-    const schema = {
-      type: 'function',
-      function: {
-        name: tool.name || '',
-        description: tool.description || '',
-        parameters: tool.parameters || { type: 'object', properties: {} }
-      }
-    };
-    total += estimateTextTokens(JSON.stringify(schema));
-  }
-  return total;
-}
-
-function sanitizeTraceValue(value, seen = new WeakSet(), depth = 0) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    const redacted = redactSecrets(value);
-    return redacted.length > 4000 ? `${redacted.slice(0, 3999)}…` : redacted;
-  }
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value !== 'object') return undefined;
-  if (seen.has(value) || depth >= 6) return '[Truncated]';
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.slice(0, 100).map((item) => sanitizeTraceValue(item, seen, depth + 1));
-  }
-  /** @type {Record<string, any>} */
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (TRACE_SENSITIVE_KEY_RE.test(k)) {
-      continue;
-    }
-    const sanitized = sanitizeTraceValue(v, seen, depth + 1);
-    if (sanitized !== undefined) {
-      out[k] = sanitized;
-    }
-  }
-  return out;
-}
-
-function sanitizeTrace(rawTrace) {
-  const base = rawTrace && typeof rawTrace === 'object' && !Array.isArray(rawTrace)
-    ? sanitizeTraceValue(rawTrace)
-    : { value: sanitizeTraceValue(rawTrace) };
-  if (base && typeof base === 'object' && !Array.isArray(base)) {
-    return {
-      ...base,
-      timestamp: base.timestamp ?? Date.now()
-    };
-  }
-  return { timestamp: Date.now() };
-}
-
-function sanitizeToolResultDetails(details) {
-  if (!details || typeof details !== 'object' || Array.isArray(details)) return details;
-  if (!Array.isArray(details.activateTools)) return details;
-  const hasObjects = details.activateTools.some((item) => item && typeof item === 'object');
-  if (!hasObjects) return details;
-  return {
-    ...details,
-    activateTools: details.activateTools
-      .map((item) => (typeof item === 'string' ? item : item?.name))
-      .filter(Boolean)
-  };
-}
-
-function resolveCanonicalPathForGuard(targetPath) {
-  const resolved = path.resolve(targetPath);
-  const missingSegments = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      return missingSegments.length > 0
-        ? path.join(real, ...missingSegments.reverse())
-        : real;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      missingSegments.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-function isPathInsideAllowedRoot(targetPath, allowedRoot) {
-  const canonicalTarget = resolveCanonicalPathForGuard(targetPath);
-  const canonicalRoot = resolveCanonicalPathForGuard(allowedRoot);
-  const rel = path.relative(
-    process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot,
-    process.platform === 'win32' ? canonicalTarget.toLowerCase() : canonicalTarget
-  );
-  return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
-}
-
-function extractPatchFilePaths(args) {
-  if (!args || typeof args !== 'object') return [];
-  const paths = [];
-  const seen = new Set();
-  const pushPath = (raw) => {
-    if (typeof raw !== 'string') return;
-    let cleaned = raw.trim().replace(/^["']|["']$/g, '');
-    if (!cleaned || cleaned === '/dev/null' || cleaned.includes('\0')) return;
-    if (cleaned.startsWith('a/') || cleaned.startsWith('b/')) {
-      cleaned = cleaned.slice(2);
-    }
-    if (!cleaned || seen.has(cleaned)) return;
-    seen.add(cleaned);
-    paths.push(cleaned);
-  };
-
-  pushPath(args.path);
-  pushPath(args.filePath);
-
-  if (Array.isArray(args.files)) {
-    for (const entry of args.files) {
-      if (entry && typeof entry === 'object') {
-        pushPath(entry.path);
-        pushPath(entry.filePath);
-        pushPath(entry.moveTo);
-      }
-    }
-  }
-
-  const patchText = [args.patch, args.input, args.diff, args.text]
-    .find((val) => typeof val === 'string' && val.trim().length > 0);
-  if (patchText) {
-    for (const line of patchText.split(/\r?\n/)) {
-      const codexMatch = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$/.exec(line);
-      if (codexMatch) {
-        pushPath(codexMatch[1]);
-        continue;
-      }
-      const moveMatch = /^\*\*\*\s+Move\s+to:\s*(.+)$/.exec(line);
-      if (moveMatch) {
-        pushPath(moveMatch[1]);
-        continue;
-      }
-      const gitDiffMatch = /^diff\s+--git\s+a\/(.+?)\s+b\/(.+)$/.exec(line);
-      if (gitDiffMatch) {
-        pushPath(gitDiffMatch[1]);
-        pushPath(gitDiffMatch[2]);
-        continue;
-      }
-      const headerMatch = /^(?:---|\+\+\+)\s+(?:[ab]\/)?([^\t\r\n]+)/.exec(line);
-      if (headerMatch) {
-        const candidate = headerMatch[1].trim();
-        if (candidate && candidate !== '/dev/null') {
-          pushPath(candidate);
-        }
-      }
-    }
-  }
-  return paths;
-}
-
-function isLoopbackUrl(rawUrl) {
-  try {
-    const parsed = new URL(String(rawUrl || ''));
-    const host = parsed.hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
-  } catch {
-    return false;
-  }
-}
-
-function isBlockedSearxngHost(rawHostname) {
-  const host = String(rawHostname || '')
-    .toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/\.+$/, '');
-  if (!host) return true;
-  if (
-    host === '0.0.0.0' ||
-    host === '::' ||
-    host === '0:0:0:0:0:0:0:0' ||
-    host === 'metadata.google.internal' ||
-    host.endsWith('.metadata.google.internal') ||
-    host === 'fd00:ec2::254'
-  ) {
-    return true;
-  }
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4Match) {
-    const a = Number(ipv4Match[1]);
-    const b = Number(ipv4Match[2]);
-    if (a === 169 && b === 254) return true;
-    if (host === '0.0.0.0') return true;
-  }
-  const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (mappedHexMatch) {
-    const hi = parseInt(mappedHexMatch[1], 16);
-    const lo = parseInt(mappedHexMatch[2], 16);
-    if (hi === 0xa9fe || (hi === 0 && lo === 0)) return true;
-  }
-  const mappedDotMatch = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (mappedDotMatch) {
-    const a = Number(mappedDotMatch[1]);
-    const b = Number(mappedDotMatch[2]);
-    if (a === 169 && b === 254) return true;
-    if (a === 0 && b === 0 && Number(mappedDotMatch[3]) === 0 && Number(mappedDotMatch[4]) === 0) return true;
-  }
-  if (host.includes(':')) {
-    const firstHextetStr = host.split(':')[0];
-    if (firstHextetStr) {
-      const firstHextet = parseInt(firstHextetStr, 16);
-      if (Number.isInteger(firstHextet) && firstHextet >= 0xfe80 && firstHextet <= 0xfebf) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function normalizeSearxngUrlInput(rawUrl) {
-  const str = String(rawUrl ?? '').trim().replace(/\/+$/, '');
-  if (!str) return '';
-  if (/[\x00-\x1f\x7f]/.test(str)) {
-    const err = new Error('SearXNG URL must not contain control characters.');
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  const schemeEnd = str.indexOf('://');
-  const authorityRest = schemeEnd >= 0 ? str.slice(schemeEnd + 3) : str;
-  const authorityEnd = authorityRest.search(/[/?#]/);
-  const rawAuthority = authorityEnd >= 0 ? authorityRest.slice(0, authorityEnd) : authorityRest;
-  if (rawAuthority.includes('\\')) {
-    const err = new Error('SearXNG URL authority must not contain backslashes.');
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  let parsed;
-  try {
-    parsed = new URL(str);
-  } catch {
-    const err = new Error('SearXNG URL must be a valid http:// or https:// URL.');
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    const err = new Error('SearXNG URL must use http:// or https://.');
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  if (parsed.username || parsed.password || rawAuthority.includes('@')) {
-    const err = new Error('SearXNG URL must not embed credentials.');
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  if (isBlockedSearxngHost(parsed.hostname)) {
-    const err = new Error(`SearXNG URL host is blocked for security: ${parsed.hostname}`);
-    err.statusCode = 400;
-    err.code = 'INVALID_SEARCH_CONFIG';
-    throw err;
-  }
-  return str;
-}
+import {
+  isRetryableModelError,
+  formatRuntimeErrorMessage,
+  isAbortError,
+  redactSecrets,
+  recordTraceInMap,
+  getTracesFromMap,
+  clearTracesInMap
+} from './redaction-trace.js';
+import {
+  resolveCompactMaxTokens,
+  computeCacheRate,
+  shouldPersistMessage,
+  computeCompactionSlice,
+  formatSessionHistoryEntries,
+  calculateContextBreakdown
+} from './context-metrics.js';
+import {
+  LEGACY_ALIAS_TOOLS,
+  CDP_TOOLS,
+  CHAT_MODE_ALLOWED_TOOLS,
+  classifyToolPack,
+  sanitizeToolResultDetails,
+  extractPatchFilePaths,
+  createRuntimeApprovalExtension,
+  createPatchGuardExtension,
+  createToolSearchExtension
+} from './tool-guards.js';
+import {
+  VALID_THINKING_LEVELS,
+  META_MODEL_SETTINGS_KEY,
+  META_MODEL_PROFILES_KEY,
+  META_PERMISSION_MODE_KEY,
+  META_WEB_SEARCH_CONFIG_KEY,
+  META_CDP_CONFIG_KEY,
+  META_RUNTIME_SETTINGS_KEY,
+  SEARCH_PROVIDER_SET,
+  normalizeBaseUrl,
+  urlOriginKey,
+  maskApiKey,
+  sanitizeProfilePublic,
+  normalizeOptionalSessionMode,
+  normalizeThinkingLevel,
+  clampMaxToolRounds,
+  isLoopbackUrl,
+  readMetaJson,
+  writeMetaJson,
+  normalizeValidatedCdpEndpoint,
+  buildPublicSearchConfig,
+  applySearchConfigPatch,
+  applyRuntimeSettingsPatch,
+  parsePersistedModelProfiles,
+  buildModelProfileRecord,
+  probeModelConnection
+} from './runtime-settings.js';
+import {
+  APP_ROOT_WORKSPACE_ID,
+  META_WORKSPACES_KEY,
+  META_ACTIVE_WORKSPACE_KEY,
+  isExistingDirectory,
+  sameFsPath,
+  assertAbsoluteLocalPath,
+  validateWorkspaceName,
+  resolveWorkspaceDisplayName,
+  validateProjectWorkspaceId,
+  loadWorkspaceStateFromMeta,
+  formatWorkspacesState,
+  prepareNewWorkspaceDirectory,
+  prepareOpenWorkspaceTarget
+} from './workspace-manager.js';
 
 /**
  * @typedef {Object} SessionState
@@ -1158,209 +386,22 @@ export class AgentRuntime {
       }
     }
 
-    const baseApprovalExtension = buildApprovalExtension({
+    const approvalExtension = createRuntimeApprovalExtension({
       permissionManager: this.permissionManager,
       getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId,
       getEmit: (ctx) => this._activeSessionEmit.get(ctx?.sessionId ?? this._lastActiveSessionId) || null,
       getPlanMode: (ctx) => this.planTodoManager.getWorkMode(ctx?.sessionId ?? this._lastActiveSessionId) === 'plan'
     });
-    const approvalExtension = ({ on }) => {
-      baseApprovalExtension({
-        on: (eventName, handler) => on(eventName, (payload) => {
-          if (payload?._subagentPreApproved) return undefined;
-          if (payload?.toolName === 'tool_search') return undefined;
-          if (payload?.toolName === 'apply_patch') {
-            const sid = payload?.sessionId ?? this._lastActiveSessionId;
-            const planMode = this.planTodoManager.getWorkMode(sid) === 'plan';
-            if (planMode) {
-              return {
-                block: true,
-                reason: 'Plan mode is active. File edits via apply_patch are blocked until the plan is approved.'
-              };
-            }
-            const permMode = this.permissionManager.getMode();
-            if (permMode === 'read-only') {
-              return {
-                block: true,
-                reason: 'Read-only permission mode blocks apply_patch.'
-              };
-            }
-            if (permMode === 'ask') {
-              const emitFn = this._activeSessionEmit.get(sid) || undefined;
-              return this.permissionManager.checkAndAwaitApproval({
-                sessionId: sid,
-                toolName: 'apply_patch',
-                args: payload.args,
-                mode: 'ask',
-                planMode: false,
-                emitEvent: emitFn,
-                signal: payload.signal
-              }).then((result) => (
-                result?.allowed
-                  ? undefined
-                  : { block: true, reason: result?.reason || 'User denied apply_patch.' }
-              ));
-            }
-            return undefined;
-          }
-          return handler(payload);
-        })
-      });
-    };
 
-    const patchGuardExtension = ({ on }) => {
-      on('tool_call', (payload) => {
-        if (payload?.toolName !== 'apply_patch') return undefined;
-        const cwd = payload?.cwd ?? resolvedRoot;
-        const targetPaths = extractPatchFilePaths(payload?.args);
-        for (const rawPath of targetPaths) {
-          const absTarget = path.isAbsolute(rawPath)
-            ? path.resolve(rawPath)
-            : path.resolve(cwd, rawPath);
-          if (!isPathInsideAllowedRoot(absTarget, resolvedRoot)) {
-            return {
-              block: true,
-              reason: `Blocked apply_patch path outside allowed workspace root: ${rawPath}`
-            };
-          }
-        }
-        return undefined;
-      });
-    };
+    const patchGuardExtension = createPatchGuardExtension(resolvedRoot);
 
-    const toolSearchExtension = ({ registerTool }) => {
-      registerTool({
-        name: 'tool_search',
-        label: 'Tool Search',
-        description: 'Search deferred and active project tools by keyword or pack (e.g. "cs-demo", "cdp", "legacy", "render", "browser") and optionally activate matching tools for this session.',
-        promptSnippet: 'Search deferred/active tools by query or pack and activate them on demand',
-        parameters: {
-          type: 'object',
-          properties: {
-            query: {
-              type: 'string',
-              description: 'Optional search keyword matching tool name, description, or pack.'
-            },
-            pack: {
-              type: 'string',
-              description: 'Optional pack filter (e.g. "cs-demo", "cdp", "legacy", "coding", "files", "web", "data", "intel", "mcp").'
-            },
-            activate: {
-              type: 'boolean',
-              description: 'When true (default), activate matching deferred tools for this session.'
-            }
-          }
-        },
-        execute: async (args = {}, ctx = {}) => {
-          const sessionId = ctx?.sessionId ?? this._lastActiveSessionId;
-          const state = sessionId ? this._sessions.get(sessionId) : null;
-          const rawQuery = typeof args?.query === 'string' ? args.query.trim().toLowerCase() : '';
-          const rawPack = typeof args?.pack === 'string' ? args.pack.trim().toLowerCase() : '';
-          const shouldActivate = args?.activate !== false;
-          const terms = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
-
-          const candidates = [];
-          for (const tool of this._hookedToolMap.values()) {
-            if (!tool || tool.name === 'tool_search') continue;
-            const pack = this._toolPackMap.get(tool.name) || classifyToolPack(tool.name);
-            if (rawPack && pack.toLowerCase() !== rawPack) continue;
-
-            const isDeferred = this._deferredToolNames.has(tool.name);
-            const isActivated = Boolean(state?.activatedToolNames?.has(tool.name));
-            if (terms.length === 0) {
-              if (!rawPack && !isDeferred) continue;
-              candidates.push({ tool, pack, isDeferred, isActivated, score: isDeferred ? 2 : 1 });
-              continue;
-            }
-
-            const nameLower = tool.name.toLowerCase();
-            const descLower = `${tool.description || ''} ${tool.promptSnippet || ''}`.toLowerCase();
-            const packLower = pack.toLowerCase();
-            let score = 0;
-            let allMatch = true;
-            for (const term of terms) {
-              if (nameLower.includes(term)) {
-                score += nameLower === term ? 10 : 5;
-              } else if (packLower.includes(term)) {
-                score += 4;
-              } else if (descLower.includes(term)) {
-                score += 2;
-              } else {
-                allMatch = false;
-                break;
-              }
-            }
-            if (allMatch && score > 0) {
-              candidates.push({ tool, pack, isDeferred, isActivated, score: score + (isDeferred ? 1 : 0) });
-            }
-          }
-
-          candidates.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
-          const limited = candidates.slice(0, 25);
-
-          const activatedNames = [];
-          const activateTools = [];
-          if (shouldActivate) {
-            for (const item of limited) {
-              const name = item.tool.name;
-              const alreadyActive = !item.isDeferred || item.isActivated;
-              if (alreadyActive) continue;
-              if (state?.activatedToolNames) {
-                state.activatedToolNames.add(name);
-              }
-              item.isActivated = true;
-              activatedNames.push(name);
-              const rawHooked = this._hookedToolMap.get(name);
-              if (rawHooked) {
-                activateTools.push({
-                  ...rawHooked,
-                  execute: (tArgs, tCtx = {}) => rawHooked.execute(tArgs, { ...tCtx, sessionId })
-                });
-              }
-            }
-          }
-
-          const matches = limited.map((item) => {
-            const firstLine = String(item.tool.description || item.tool.promptSnippet || '')
-              .split(/\r?\n/)[0]
-              .replace(/\s+/g, ' ')
-              .trim();
-            const desc = firstLine.length > 140 ? `${firstLine.slice(0, 139).trimEnd()}…` : firstLine;
-            return {
-              name: item.tool.name,
-              pack: item.pack,
-              deferred: item.isDeferred,
-              activated: !item.isDeferred || item.isActivated,
-              description: desc,
-              parameters: Object.keys(item.tool.parameters?.properties || {})
-            };
-          });
-
-          if (matches.length === 0) {
-            return {
-              content: `No matching tools found${rawQuery ? ` for "${rawQuery}"` : ''}${rawPack ? ` in pack "${rawPack}"` : ''}.`,
-              details: { matches: [], activatedNames: [], activateTools: [] },
-              isError: false
-            };
-          }
-
-          const lines = matches.map((m) => {
-            const stateTag = m.deferred ? (m.activated ? 'activated' : 'deferred') : 'active';
-            const paramsStr = m.parameters.length > 0 ? `(${m.parameters.join(', ')})` : '()';
-            return `- ${m.name}${paramsStr} [${m.pack}, ${stateTag}]: ${m.description}`;
-          });
-          const header = activatedNames.length > 0
-            ? `Found ${matches.length} tool(s); activated ${activatedNames.length}: ${activatedNames.join(', ')}`
-            : `Found ${matches.length} tool(s):`;
-
-          return {
-            content: `${header}\n${lines.join('\n')}`,
-            details: { matches, activatedNames, activateTools },
-            isError: false
-          };
-        }
-      });
-    };
+    const toolSearchExtension = createToolSearchExtension({
+      getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId,
+      getSessionState: (sessionId) => this._sessions.get(sessionId) || null,
+      getHookedToolMap: () => this._hookedToolMap,
+      getToolPackMap: () => this._toolPackMap,
+      getDeferredToolNames: () => this._deferredToolNames
+    });
 
     const planTodoExtension = ({ registerTool }) => {
       const planTodoTools = createPlanTodoTools({
@@ -1405,6 +446,62 @@ export class AgentRuntime {
       }
     };
 
+    const repoMapExtension = ({ registerTool }) => {
+      registerTool({
+        name: 'repo_map',
+        description: 'Build a compact ranked code structure index (Repo Map) of files and key symbols (JS/TS, Java/Spring, MyBatis XML, Python, Go, Rust) for the workspace. Use this early when exploring an unfamiliar or large repository.',
+        parameters: {
+          type: 'object',
+          properties: {
+            focusQuery: {
+              type: 'string',
+              description: 'Optional keywords, class/method/file names to boost in ranking.'
+            },
+            subpath: {
+              type: 'string',
+              description: 'Optional relative subdirectory inside the workspace to scope indexing.'
+            },
+            maxTokens: {
+              type: 'number',
+              description: 'Token budget for the returned outline (200-8000, default 1600).'
+            },
+            maxFiles: {
+              type: 'number',
+              description: 'Maximum number of ranked files to include (default 60).'
+            }
+          }
+        },
+        execute: async (args = {}) => {
+          try {
+            const map = await buildRepoMap({
+              workspaceRoot: resolvedRoot,
+              focusQuery: typeof args?.focusQuery === 'string' ? args.focusQuery : '',
+              subpath: typeof args?.subpath === 'string' ? args.subpath : '',
+              ...(Number.isFinite(Number(args?.maxTokens)) ? { maxTokens: Number(args.maxTokens) } : {}),
+              ...(Number.isFinite(Number(args?.maxFiles)) ? { maxFiles: Number(args.maxFiles) } : {})
+            });
+            return {
+              content: map.markdown,
+              details: {
+                fileCount: map.fileCount,
+                totalFilesScanned: map.totalFilesScanned,
+                truncated: map.truncated,
+                cached: map.cached,
+                estimatedTokens: map.estimatedTokens
+              },
+              isError: false
+            };
+          } catch (error) {
+            return {
+              content: `repo_map failed: ${error instanceof Error ? error.message : String(error)}`,
+              details: { code: error?.code || 'REPO_MAP_ERROR' },
+              isError: true
+            };
+          }
+        }
+      });
+    };
+
     const effectiveExtensions = [
       createSafetyGuardExtension({ allowedRoots: [resolvedRoot] }),
       patchGuardExtension,
@@ -1412,6 +509,7 @@ export class AgentRuntime {
       planTodoExtension,
       subagentExtension,
       mcpExtension,
+      repoMapExtension,
       toolSearchExtension,
       createSkillsExtension({ workspaceRoot: resolvedRoot, extraDirs: extraSkillDirs }),
       ...(this.memoryStore
@@ -1487,6 +585,7 @@ export class AgentRuntime {
     const explorationEfficiencySection = {
       title: 'Large Repository Exploration',
       content: [
+        '- Use `repo_map` (with optional `focusQuery` / `subpath`) first on unfamiliar or large repositories to locate key files and symbols.',
         '- Prefer `search_files` / `glob` over blind recursive directory dumps to locate relevant files and symbols quickly.',
         '- Read targeted line ranges (`offset`/`limit`) instead of loading entire large files into context.',
         '- Batch independent read-only tool calls in parallel to minimize round trips and token growth.'
@@ -1736,129 +835,7 @@ export class AgentRuntime {
    * @returns {{ sessionId: string, history: Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], isError?: boolean, timestamp?: number }>, leafId: string | null }}
    */
   _formatHistory(tree) {
-    const branch = tree.getBranch();
-    /** @type {Map<string, any>} */
-    const toolResultsByCallId = new Map();
-    for (const entry of branch) {
-      if (entry.type === 'message' && entry.message?.role === 'toolResult') {
-        const tr = entry.message;
-        const callId = String(tr.toolCallId ?? tr.tool_call_id ?? '');
-        if (callId) toolResultsByCallId.set(callId, tr);
-      }
-    }
-
-    /** @type {Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], tools?: Array<{ toolCallId: string, toolName: string, args: any, result: string | null, isError: boolean, durationMs?: number }>, isError?: boolean, timestamp?: number }>} */
-    const history = [];
-
-    for (const entry of branch) {
-      if (entry.type === 'label') continue;
-
-      if (entry.type === 'compaction') {
-        history.push({
-          role: 'compactionSummary',
-          content: String(entry.summary ?? ''),
-          entryId: entry.id,
-          parentId: entry.parentId ?? null,
-          timestamp: entry.timestamp
-        });
-        continue;
-      }
-
-      if (entry.type === 'branch_summary') {
-        history.push({
-          role: 'branch_summary',
-          content: String(entry.summary ?? ''),
-          entryId: entry.id,
-          parentId: entry.parentId ?? null,
-          timestamp: entry.timestamp
-        });
-        continue;
-      }
-
-      if (entry.type === 'message' && entry.message) {
-        const msg = entry.message;
-        if (msg.role === 'user') {
-          /** @type {any} */
-          const item = {
-            role: 'user',
-            content: toText(msg.content),
-            entryId: entry.id,
-            parentId: entry.parentId ?? null,
-            timestamp: entry.timestamp
-          };
-          if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
-            item.attachments = stripInlineDataForStorage(msg.attachments);
-          }
-          history.push(item);
-        } else if (msg.role === 'assistant') {
-          const rawCalls = Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
-          const toolNames = rawCalls.map((call) => call?.name).filter(Boolean);
-          const tools = rawCalls.map((call) => {
-            const toolCallId = String(call?.id ?? '');
-            const toolName = String(call?.name ?? call?.function?.name ?? 'tool');
-            const args = call?.arguments ?? call?.function?.arguments ?? {};
-            const matched = toolCallId ? toolResultsByCallId.get(toolCallId) : null;
-            /** @type {any} */
-            const toolItem = {
-              toolCallId,
-              toolName,
-              args,
-              result: matched ? capToolResultPreview(matched.content) : null,
-              isError: Boolean(matched?.isError)
-            };
-            const durationMs = matched?.details?.durationMs ?? matched?.durationMs;
-            if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
-              toolItem.durationMs = Math.round(durationMs);
-            }
-            return toolItem;
-          });
-          /** @type {any} */
-          const item = {
-            role: 'assistant',
-            content: toText(msg.content),
-            entryId: entry.id,
-            parentId: entry.parentId ?? null,
-            timestamp: entry.timestamp
-          };
-          if (toolNames.length > 0) item.toolNames = toolNames;
-          if (tools.length > 0) item.tools = tools;
-          if (typeof msg.thinking === 'string' && msg.thinking.length > 0) item.thinking = msg.thinking;
-          if (msg.usage !== undefined && msg.usage !== null) item.usage = msg.usage;
-          if (msg.metrics !== undefined && msg.metrics !== null) item.metrics = msg.metrics;
-          if (typeof msg.cacheHit === 'boolean') item.cacheHit = msg.cacheHit;
-          history.push(item);
-        } else if (msg.role === 'toolResult') {
-          /** @type {any} */
-          const item = {
-            role: 'toolResult',
-            content: toText(msg.content),
-            entryId: entry.id,
-            parentId: entry.parentId ?? null,
-            isError: Boolean(msg.isError),
-            timestamp: entry.timestamp
-          };
-          if (msg.toolName) item.toolNames = [msg.toolName];
-          history.push(item);
-        } else if (msg.role === 'compactionSummary') {
-          history.push({
-            role: 'compactionSummary',
-            content: String(msg.summary ?? ''),
-            entryId: entry.id,
-            parentId: entry.parentId ?? null,
-            timestamp: entry.timestamp
-          });
-        } else if (msg.role === 'custom' && msg.display !== false) {
-          history.push({
-            role: 'custom',
-            content: toText(msg.content),
-            entryId: entry.id,
-            parentId: entry.parentId ?? null,
-            timestamp: entry.timestamp
-          });
-        }
-      }
-    }
-
+    const history = formatSessionHistoryEntries(tree);
     const meta = this._getSessionMetaFromTree(tree);
     return {
       sessionId: tree.getHeader().id,
@@ -1871,16 +848,7 @@ export class AgentRuntime {
   }
 
   _resolveWorkspaceDisplayName(mode, workspaceId, cwd = '') {
-    if (mode === 'chat') return '聊天';
-    if (workspaceId === APP_ROOT_WORKSPACE_ID) return 'Q 工作区 (本体)';
-    if (workspaceId) {
-      const found = this._workspaces.find((ws) => ws.id === workspaceId);
-      if (found?.name) return found.name;
-    }
-    if (cwd) {
-      return path.basename(cwd) || cwd;
-    }
-    return '项目空间';
+    return resolveWorkspaceDisplayName(this._workspaces, mode, workspaceId, cwd);
   }
 
   _getSessionMetaFromTree(tree) {
@@ -1896,26 +864,7 @@ export class AgentRuntime {
   }
 
   _validateProjectWorkspaceId(rawWorkspaceId) {
-    if (typeof rawWorkspaceId !== 'string') {
-      const err = new Error('Invalid workspaceId. Must be a string.');
-      err.statusCode = 400;
-      err.code = 'INVALID_WORKSPACE_ID';
-      throw err;
-    }
-    const trimmed = rawWorkspaceId.trim();
-    if (!trimmed) {
-      const err = new Error('Invalid workspaceId.');
-      err.statusCode = 400;
-      err.code = 'INVALID_WORKSPACE_ID';
-      throw err;
-    }
-    if (trimmed === APP_ROOT_WORKSPACE_ID || this._workspaces.some((ws) => ws.id === trimmed)) {
-      return trimmed;
-    }
-    const err = new Error(`Unknown workspaceId: ${trimmed}`);
-    err.statusCode = 400;
-    err.code = 'UNKNOWN_WORKSPACE_ID';
-    throw err;
+    return validateProjectWorkspaceId(this._workspaces, rawWorkspaceId);
   }
 
   _createUnpersistedSessionTree(sessionId, defaults = {}) {
@@ -3770,75 +2719,12 @@ export class AgentRuntime {
 
   async getSearchConfigPublic() {
     await this._ensureInitialized();
-    const effective = this._getEffectiveSearchConfig();
-    let resolvedProvider = 'duckduckgo';
-    try {
-      resolvedProvider = resolveSearchProvider(effective);
-    } catch {
-      resolvedProvider = 'duckduckgo';
-    }
-    return {
-      provider: this._webSearchConfig.provider || 'auto',
-      providers: [...SEARCH_PROVIDERS],
-      resolvedProvider,
-      hasTavilyApiKey: Boolean(this._webSearchConfig.tavilyApiKey),
-      tavilyApiKeyMasked: maskApiKey(this._webSearchConfig.tavilyApiKey),
-      tavilyEnvConfigured: Boolean(String(process.env.TAVILY_API_KEY || '').trim()),
-      hasBraveApiKey: Boolean(this._webSearchConfig.braveApiKey),
-      braveApiKeyMasked: maskApiKey(this._webSearchConfig.braveApiKey),
-      braveEnvConfigured: Boolean(String(process.env.BRAVE_API_KEY || '').trim()),
-      hasSerperApiKey: Boolean(this._webSearchConfig.serperApiKey),
-      serperApiKeyMasked: maskApiKey(this._webSearchConfig.serperApiKey),
-      serperEnvConfigured: Boolean(String(process.env.SERPER_API_KEY || '').trim()),
-      searxngUrl: this._webSearchConfig.searxngUrl || '',
-      searxngEnvConfigured: Boolean(String(process.env.SEARXNG_BASE_URL || '').trim())
-    };
+    return buildPublicSearchConfig(this._webSearchConfig, this._getEffectiveSearchConfig());
   }
 
   async updateSearchConfig(patch = {}) {
     await this._ensureInitialized();
-    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      const err = new Error('Search config patch must be an object.');
-      err.statusCode = 400;
-      err.code = 'INVALID_SEARCH_CONFIG';
-      throw err;
-    }
-
-    const next = { ...this._webSearchConfig };
-    if (patch.provider !== undefined) {
-      const provider = typeof patch.provider === 'string' ? patch.provider.trim().toLowerCase() : '';
-      if (!SEARCH_PROVIDER_SET.has(provider)) {
-        const err = new Error(`Invalid search provider. Must be one of: ${SEARCH_PROVIDERS.join(', ')}.`);
-        err.statusCode = 400;
-        err.code = 'INVALID_SEARCH_CONFIG';
-        throw err;
-      }
-      next.provider = provider;
-    }
-
-    const applyApiKey = (field, clearField) => {
-      if (patch[clearField] === true || patch[field] === null) {
-        next[field] = '';
-      } else if (typeof patch[field] === 'string' && patch[field].trim()) {
-        next[field] = patch[field].trim();
-      }
-    };
-    applyApiKey('tavilyApiKey', 'clearTavilyApiKey');
-    applyApiKey('braveApiKey', 'clearBraveApiKey');
-    applyApiKey('serperApiKey', 'clearSerperApiKey');
-
-    if (patch.clearSearxngUrl === true || patch.searxngUrl === null || patch.searxngUrl === '') {
-      next.searxngUrl = '';
-    } else if (patch.searxngUrl !== undefined) {
-      if (typeof patch.searxngUrl !== 'string') {
-        const err = new Error('searxngUrl must be a string.');
-        err.statusCode = 400;
-        err.code = 'INVALID_SEARCH_CONFIG';
-        throw err;
-      }
-      next.searxngUrl = normalizeSearxngUrlInput(patch.searxngUrl);
-    }
-
+    const next = applySearchConfigPatch(this._webSearchConfig, patch);
     this._webSearchConfig = next;
     this._writeMetaJson(META_WEB_SEARCH_CONFIG_KEY, {
       ...next,
@@ -3850,31 +2736,7 @@ export class AgentRuntime {
   }
 
   _normalizeValidatedCdpEndpoint(rawEndpoint, allowNonLoopback) {
-    try {
-      const validated = validateCdpEndpoint(rawEndpoint, { allowNonLoopback: Boolean(allowNonLoopback) });
-      if (typeof validated === 'string' && validated.trim()) {
-        return validated.trim();
-      }
-      if (validated && typeof validated === 'object') {
-        if (validated.ok === false) {
-          const err = new Error(validated.error || 'Invalid CDP endpoint.');
-          err.statusCode = 400;
-          err.code = 'INVALID_CDP_CONFIG';
-          throw err;
-        }
-        const candidate = validated.endpoint || validated.url;
-        if (typeof candidate === 'string' && candidate.trim()) {
-          return candidate.trim();
-        }
-      }
-      return String(rawEndpoint ?? '').trim();
-    } catch (err) {
-      if (err && typeof err === 'object' && !err.statusCode) {
-        err.statusCode = 400;
-        err.code = err.code || 'INVALID_CDP_CONFIG';
-      }
-      throw err;
-    }
+    return normalizeValidatedCdpEndpoint(rawEndpoint, allowNonLoopback);
   }
 
   _loadPersistedCdpConfig() {
@@ -4035,6 +2897,28 @@ export class AgentRuntime {
         err.code = 'INVALID_MODEL_META';
       }
       throw err;
+    }
+  }
+
+  async getRepoMap(opts = {}) {
+    await this._ensureInitialized();
+    try {
+      return await buildRepoMap({
+        workspaceRoot: this.workspaceRoot,
+        subpath: typeof opts?.subpath === 'string' ? opts.subpath : '',
+        focusQuery: typeof opts?.focusQuery === 'string' ? opts.focusQuery : '',
+        ...(opts?.maxTokens !== undefined && opts?.maxTokens !== '' ? { maxTokens: Number(opts.maxTokens) } : {}),
+        ...(opts?.maxFiles !== undefined && opts?.maxFiles !== '' ? { maxFiles: Number(opts.maxFiles) } : {})
+      });
+    } catch (error) {
+      if (
+        !error?.statusCode &&
+        (error?.code === 'PATH_TRAVERSAL' || /escapes workspace root|null byte/i.test(String(error?.message || '')))
+      ) {
+        error.code = 'PATH_TRAVERSAL';
+        error.statusCode = 403;
+      }
+      throw error;
     }
   }
 
@@ -4244,28 +3128,11 @@ export class AgentRuntime {
   }
 
   _readMetaJson(key, fallback) {
-    try {
-      const db = this.dbHandle?.db;
-      if (!db) return fallback;
-      const row = db.prepare('SELECT v FROM meta WHERE k = ?').get(key);
-      if (!row?.v) return fallback;
-      return JSON.parse(row.v);
-    } catch {
-      return fallback;
-    }
+    return readMetaJson(this.dbHandle, key, fallback);
   }
 
   _writeMetaJson(key, value) {
-    try {
-      const db = this.dbHandle?.db;
-      if (!db) return;
-      db.prepare(`
-        INSERT INTO meta (k, v) VALUES (?, ?)
-        ON CONFLICT(k) DO UPDATE SET v = excluded.v
-      `).run(key, JSON.stringify(value));
-    } catch (err) {
-      console.warn(`[runtime] Failed to persist meta "${key}": ${err?.message || err}`);
-    }
+    writeMetaJson(this.dbHandle, key, value);
   }
 
   _applyModelConnection({ baseUrl, model, thinkingLevel, apiKey } = {}) {
@@ -4314,19 +3181,7 @@ export class AgentRuntime {
 
   _loadPersistedModelState() {
     const savedProfiles = this._readMetaJson(META_MODEL_PROFILES_KEY, []);
-    if (Array.isArray(savedProfiles)) {
-      this._modelProfiles = savedProfiles
-        .filter((p) => p && typeof p.id === 'string' && typeof p.baseUrl === 'string' && typeof p.model === 'string')
-        .map((p) => ({
-          id: p.id,
-          name: String(p.name || `${p.model}`).trim().slice(0, 80),
-          baseUrl: p.baseUrl,
-          model: p.model,
-          apiKey: typeof p.apiKey === 'string' ? openSecret(p.apiKey) : '',
-          createdAt: p.createdAt || new Date().toISOString(),
-          updatedAt: p.updatedAt || new Date().toISOString(),
-        }));
-    }
+    this._modelProfiles = parsePersistedModelProfiles(savedProfiles);
 
     const saved = this._readMetaJson(META_MODEL_SETTINGS_KEY, null);
     if (!saved || typeof saved !== 'object') return;
@@ -4488,55 +3343,23 @@ export class AgentRuntime {
    * Save (create or update) a named Base URL + Model + optional API Key profile.
    */
   saveModelProfile(input = {}) {
-    const baseUrl = normalizeBaseUrl(input.baseUrl);
-    const model = typeof input.model === 'string' ? input.model.trim() : '';
-    if (!model) {
-      const err = new Error('model is required');
-      err.statusCode = 400;
-      throw err;
-    }
-    const rawName = typeof input.name === 'string' ? input.name.trim() : '';
-    let hostLabel = '';
-    try { hostLabel = new URL(baseUrl).host; } catch { /* ignore */ }
-    const name = (rawName || `${model}${hostLabel ? ` @ ${hostLabel}` : ''}`).slice(0, 80);
-    const now = new Date().toISOString();
     const existingIdx = input.id ? this._modelProfiles.findIndex((p) => p.id === String(input.id)) : -1;
     const prev = existingIdx >= 0 ? this._modelProfiles[existingIdx] : null;
-
-    let apiKey = prev ? prev.apiKey : '';
-    if (input.clearApiKey === true) {
-      apiKey = '';
-    } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
-      apiKey = input.apiKey.trim();
-    } else if (prev) {
-      const originChanged = urlOriginKey(baseUrl) !== urlOriginKey(prev.baseUrl);
-      if (originChanged && input.useCurrentKey !== true) {
-        apiKey = '';
-      }
-    } else {
-      if (input.useCurrentKey === true || urlOriginKey(baseUrl) === urlOriginKey(this.config.openAiBaseUrl)) {
-        apiKey = this.config.openAiApiKey || '';
-      } else if (urlOriginKey(baseUrl) === urlOriginKey(this._envBaseUrl)) {
-        apiKey = this._envApiKey || '';
-      }
-    }
-
-    const profile = {
-      id: prev ? prev.id : `mp_${randomUUID().slice(0, 8)}`,
-      name,
-      baseUrl,
-      model,
-      apiKey,
-      createdAt: prev ? prev.createdAt : now,
-      updatedAt: now,
-    };
+    const profile = buildModelProfileRecord({
+      input,
+      existingProfile: prev,
+      currentBaseUrl: this.config.openAiBaseUrl,
+      currentApiKey: this.config.openAiApiKey,
+      envBaseUrl: this._envBaseUrl,
+      envApiKey: this._envApiKey
+    });
 
     if (existingIdx >= 0) {
       this._modelProfiles[existingIdx] = profile;
     } else {
       this._modelProfiles.unshift(profile);
     }
-    this._customModels.add(model);
+    this._customModels.add(profile.model);
     this._persistModelProfiles();
 
     if (input.activate === true) {
@@ -4598,103 +3421,30 @@ export class AgentRuntime {
    * Probe an OpenAI-compatible endpoint (`GET <baseUrl>/models`) with an 8s timeout.
    */
   async testModelConnection({ baseUrl, apiKey, useCurrentKey = false } = {}) {
-    const targetBaseUrl = baseUrl !== undefined && String(baseUrl).trim()
-      ? normalizeBaseUrl(baseUrl)
-      : this.config.openAiBaseUrl;
-
-    let effectiveKey = '';
-    if (typeof apiKey === 'string' && apiKey.trim()) {
-      effectiveKey = apiKey.trim();
-    } else if (useCurrentKey || urlOriginKey(targetBaseUrl) === urlOriginKey(this.config.openAiBaseUrl)) {
-      effectiveKey = this.config.openAiApiKey || '';
-    } else if (urlOriginKey(targetBaseUrl) === urlOriginKey(this._envBaseUrl)) {
-      effectiveKey = this._envApiKey || '';
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    timer.unref?.();
-    const startedAt = Date.now();
-    try {
-      const resp = await fetch(`${targetBaseUrl}/models`, {
-        method: 'GET',
-        headers: {
-          ...(effectiveKey ? { Authorization: `Bearer ${effectiveKey}` } : {}),
-        },
-        signal: controller.signal,
-      });
-      const latencyMs = Date.now() - startedAt;
-      const text = await resp.text();
-      let json = null;
-      try { json = text ? JSON.parse(text) : null; } catch { /* ignore */ }
-      if (!resp.ok) {
-        const msg = redactSecrets(json?.error?.message || json?.message || text.slice(0, 200) || `HTTP ${resp.status}`);
-        return { ok: false, status: resp.status, latencyMs, models: [], error: msg };
-      }
-      const list = Array.isArray(json?.data)
-        ? json.data
-        : Array.isArray(json?.models)
-          ? json.models
-          : [];
-      const models = [];
-      for (const item of list) {
-        const id = typeof item === 'string' ? item : item?.id || item?.name;
-        if (typeof id === 'string' && id.trim() && !models.includes(id.trim())) {
-          models.push(id.trim());
-          if (models.length >= 100) break;
-        }
-      }
-      return { ok: true, status: resp.status, latencyMs, models };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 0,
-        latencyMs: Date.now() - startedAt,
-        models: [],
-        error: err?.name === 'AbortError' ? '连接超时 (8s)' : (err?.message || String(err)),
-      };
-    } finally {
-      clearTimeout(timer);
-    }
+    return probeModelConnection({
+      baseUrl,
+      apiKey,
+      useCurrentKey,
+      currentBaseUrl: this.config.openAiBaseUrl,
+      currentApiKey: this.config.openAiApiKey,
+      envBaseUrl: this._envBaseUrl,
+      envApiKey: this._envApiKey
+    });
   }
 
   _loadPersistedWorkspaceState() {
     const saved = this._readMetaJson(META_WORKSPACES_KEY, []);
-    if (Array.isArray(saved)) {
-      this._workspaces = saved
-        .filter((ws) => ws && typeof ws.id === 'string' && typeof ws.path === 'string' && ws.path.trim())
-        .filter((ws) => ws.id !== APP_ROOT_WORKSPACE_ID && !sameFsPath(ws.path, this.appRoot))
-        .map((ws) => ({
-          id: ws.id,
-          name: String(ws.name || path.basename(ws.path) || ws.path).trim().slice(0, 80),
-          path: path.resolve(ws.path),
-          createdAt: ws.createdAt || new Date().toISOString(),
-          lastUsedAt: ws.lastUsedAt || new Date().toISOString(),
-        }));
-    }
-
     const savedActiveId = this._readMetaJson(META_ACTIVE_WORKSPACE_KEY, APP_ROOT_WORKSPACE_ID);
-    if (typeof savedActiveId === 'string' && savedActiveId && savedActiveId !== APP_ROOT_WORKSPACE_ID) {
-      const target = this._workspaces.find((ws) => ws.id === savedActiveId);
-      if (target && isExistingDirectory(target.path)) {
-        this._activeWorkspaceId = target.id;
-        this.workspaceRoot = target.path;
-        return;
-      }
-      if (this._activeWorkspaceId !== APP_ROOT_WORKSPACE_ID) {
-        this._activeWorkspaceId = APP_ROOT_WORKSPACE_ID;
-        this.workspaceRoot = this.appRoot;
-        return;
-      }
-      this._activeWorkspaceId = APP_ROOT_WORKSPACE_ID;
-      return;
-    }
-    if (this._activeWorkspaceId !== APP_ROOT_WORKSPACE_ID) {
-      this._activeWorkspaceId = APP_ROOT_WORKSPACE_ID;
-      this.workspaceRoot = this.appRoot;
-      return;
-    }
-    this._activeWorkspaceId = APP_ROOT_WORKSPACE_ID;
+    const loaded = loadWorkspaceStateFromMeta({
+      savedWorkspaces: saved,
+      savedActiveId,
+      appRoot: this.appRoot,
+      currentActiveId: this._activeWorkspaceId,
+      currentWorkspaceRoot: this.workspaceRoot
+    });
+    this._workspaces = loaded.workspaces;
+    this._activeWorkspaceId = loaded.activeWorkspaceId;
+    this.workspaceRoot = loaded.workspaceRoot;
   }
 
   _persistWorkspaceState() {
@@ -4731,31 +3481,16 @@ export class AgentRuntime {
    * Return saved project workspaces and active workspace metadata.
    */
   getWorkspacesState() {
-    return {
+    return formatWorkspacesState({
       appRoot: this.appRoot,
       workspaceRoot: this.workspaceRoot,
       defaultParentDir: this._defaultWorkspacesParent,
       activeWorkspaceId: this._activeWorkspaceId,
       activeWorkspaceName: this._getActiveWorkspaceName(),
+      workspaces: this._workspaces,
       outputDir: this.outputDir,
-      defaultOutputDir: this.outputDirLabel,
-      workspaces: [
-        {
-          id: APP_ROOT_WORKSPACE_ID,
-          name: 'Q 工作区 (本体)',
-          path: this.appRoot,
-          isDefault: true,
-          exists: true,
-          active: this._activeWorkspaceId === APP_ROOT_WORKSPACE_ID,
-        },
-        ...this._workspaces.map((ws) => ({
-          ...ws,
-          isDefault: false,
-          exists: isExistingDirectory(ws.path),
-          active: this._activeWorkspaceId === ws.id,
-        })),
-      ],
-    };
+      outputDirLabel: this.outputDirLabel
+    });
   }
 
   /**
@@ -4790,68 +3525,16 @@ export class AgentRuntime {
 
     let record;
     try {
-      if (!hasExplicitParent || sameFsPath(resolvedParent, this._defaultWorkspacesParent)) {
-        mkdirSync(this._defaultWorkspacesParent, { recursive: true });
-      } else {
-        let parentStat;
-        try {
-          parentStat = statSync(resolvedParent);
-        } catch (statErr) {
-          if (statErr?.code === 'ENOENT' || statErr?.code === 'ENOTDIR') {
-            const err = new Error('指定的父目录不存在或不是目录');
-            err.statusCode = 400;
-            err.code = 'INVALID_WORKSPACE_PATH';
-            throw err;
-          }
-          throw statErr;
-        }
-        if (!parentStat.isDirectory()) {
-          const err = new Error('指定的父目录不存在或不是目录');
-          err.statusCode = 400;
-          err.code = 'INVALID_WORKSPACE_PATH';
-          throw err;
-        }
-      }
-
-      try {
-        const existingStat = lstatSync(targetPath);
-        const err = new Error(
-          existingStat.isDirectory()
-            ? '同名目录已存在，请换个名称或使用「打开已有文件夹」'
-            : '目标路径已存在同名文件或链接'
-        );
-        err.statusCode = 409;
-        err.code = 'WORKSPACE_ALREADY_EXISTS';
-        throw err;
-      } catch (statErr) {
-        if (statErr?.statusCode === 409) throw statErr;
-        if (statErr?.code !== 'ENOENT') throw statErr;
-      }
-
-      try {
-        mkdirSync(targetPath, { recursive: false });
-      } catch (mkErr) {
-        if (mkErr?.code === 'EEXIST') {
-          const err = new Error('同名目录或文件已存在，请换个名称或使用「打开已有文件夹」');
-          err.statusCode = 409;
-          err.code = 'WORKSPACE_ALREADY_EXISTS';
-          throw err;
-        }
-        throw mkErr;
-      }
-
-      const now = new Date().toISOString();
-      record = {
-        id: `ws_${randomUUID().slice(0, 8)}`,
-        name: validName,
-        path: targetPath,
-        createdAt: now,
-        lastUsedAt: now,
-      };
+      record = prepareNewWorkspaceDirectory({
+        validName,
+        hasExplicitParent,
+        resolvedParent,
+        defaultWorkspacesParent: this._defaultWorkspacesParent
+      });
 
       if (activate) {
         await this._runWithContextRebuildLock(async () => {
-          const built = await this._buildWorkspaceContext(targetPath);
+          const built = await this._buildWorkspaceContext(record.path);
           this._workspaces.unshift(record);
           this.workspaceRoot = built.workspaceRoot;
           this._activeWorkspaceId = record.id;
@@ -4885,17 +3568,12 @@ export class AgentRuntime {
    */
   async openWorkspace({ path: rawPath, name, activate = true } = {}) {
     await this._ensureInitialized();
-    const targetPath = assertAbsoluteLocalPath(
-      typeof rawPath === 'string' ? rawPath.trim() : '',
-      '请填写有效的文件夹路径',
-      '文件夹路径必须是绝对路径'
-    );
-    if (!isExistingDirectory(targetPath)) {
-      const err = new Error('指定的文件夹不存在或不是目录');
-      err.statusCode = 400;
-      err.code = 'WORKSPACE_NOT_FOUND';
-      throw err;
-    }
+    const target = prepareOpenWorkspaceTarget({
+      rawPath,
+      name,
+      appRoot: this.appRoot,
+      workspaces: this._workspaces
+    });
 
     if (activate) {
       this._assertNotStreaming();
@@ -4903,7 +3581,7 @@ export class AgentRuntime {
     }
 
     try {
-      if (sameFsPath(targetPath, this.appRoot)) {
+      if (target.isAppRoot) {
         if (activate && this._activeWorkspaceId !== APP_ROOT_WORKSPACE_ID) {
           await this._runWithContextRebuildLock(async () => {
             const built = await this._buildWorkspaceContext(this.appRoot);
@@ -4927,30 +3605,10 @@ export class AgentRuntime {
         };
       }
 
-      const now = new Date().toISOString();
-      const existing = this._workspaces.find((ws) => sameFsPath(ws.path, targetPath));
-      const cleanedCustomName = typeof name === 'string'
-        ? name.replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
-        : '';
-      const displayName = sanitizeWorkspaceDisplayName(name, targetPath);
-
-      const nextRecord = existing
-        ? {
-            ...existing,
-            lastUsedAt: now,
-            ...(cleanedCustomName ? { name: displayName } : {}),
-          }
-        : {
-            id: `ws_${randomUUID().slice(0, 8)}`,
-            name: displayName,
-            path: targetPath,
-            createdAt: now,
-            lastUsedAt: now,
-          };
-
+      const nextRecord = target.record;
       if (activate) {
         await this._runWithContextRebuildLock(async () => {
-          const built = await this._buildWorkspaceContext(targetPath);
+          const built = await this._buildWorkspaceContext(target.targetPath);
           this._workspaces = [nextRecord, ...this._workspaces.filter((ws) => ws.id !== nextRecord.id)];
           this.workspaceRoot = built.workspaceRoot;
           this._activeWorkspaceId = nextRecord.id;
@@ -5144,48 +3802,18 @@ export class AgentRuntime {
 
   async updateRuntimeSettings(patch = {}) {
     await this._ensureInitialized();
-    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      const err = new Error('Runtime settings patch must be an object.');
-      err.statusCode = 400;
-      err.code = 'INVALID_RUNTIME_SETTINGS';
-      throw err;
-    }
+    const {
+      maxToolRounds: nextMaxToolRounds,
+      deferredToolsEnabled: nextDeferred,
+      deferredChanged
+    } = applyRuntimeSettingsPatch(
+      {
+        maxToolRounds: this.config.maxToolRounds,
+        deferredToolsEnabled: Boolean(this._deferredToolsEnabled)
+      },
+      patch
+    );
 
-    let nextMaxToolRounds = this.config.maxToolRounds;
-    if (patch.maxToolRounds !== undefined) {
-      if (
-        patch.maxToolRounds === null ||
-        patch.maxToolRounds === '' ||
-        typeof patch.maxToolRounds === 'boolean' ||
-        Array.isArray(patch.maxToolRounds)
-      ) {
-        const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
-        err.statusCode = 400;
-        err.code = 'INVALID_MAX_TOOL_ROUNDS';
-        throw err;
-      }
-      const n = Number(patch.maxToolRounds);
-      if (!Number.isFinite(n)) {
-        const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
-        err.statusCode = 400;
-        err.code = 'INVALID_MAX_TOOL_ROUNDS';
-        throw err;
-      }
-      nextMaxToolRounds = clampMaxToolRounds(n, this.config.maxToolRounds);
-    }
-
-    let nextDeferred = Boolean(this._deferredToolsEnabled);
-    if (patch.deferredToolsEnabled !== undefined) {
-      if (typeof patch.deferredToolsEnabled !== 'boolean') {
-        const err = new Error('deferredToolsEnabled must be a boolean.');
-        err.statusCode = 400;
-        err.code = 'INVALID_DEFERRED_TOOLS_SETTING';
-        throw err;
-      }
-      nextDeferred = patch.deferredToolsEnabled;
-    }
-
-    const deferredChanged = nextDeferred !== Boolean(this._deferredToolsEnabled);
     this.config.maxToolRounds = nextMaxToolRounds;
     this._deferredToolsEnabled = nextDeferred;
     this._persistRuntimeSettings();
@@ -5202,38 +3830,17 @@ export class AgentRuntime {
   }
 
   recordSessionTrace(sessionId, trace) {
-    const id = String(sessionId || '').trim() || 'default';
-    const sanitized = sanitizeTrace(trace);
-    let bucket = this._sessionTraces.get(id);
-    if (!bucket) {
-      bucket = [];
-      this._sessionTraces.set(id, bucket);
-    }
-    bucket.push(sanitized);
-    if (bucket.length > MAX_SESSION_TRACES) {
-      bucket.splice(0, bucket.length - MAX_SESSION_TRACES);
-    }
-    return sanitized;
+    return recordTraceInMap(this._sessionTraces, sessionId, trace);
   }
 
   async getSessionTraces(sessionId) {
     await this._ensureInitialized();
-    const id = String(sessionId || '').trim() || 'default';
-    const traces = this._sessionTraces.get(id);
-    return {
-      sessionId: id,
-      traces: traces ? [...traces] : []
-    };
+    return getTracesFromMap(this._sessionTraces, sessionId);
   }
 
   async clearSessionTraces(sessionId) {
     await this._ensureInitialized();
-    const id = String(sessionId || '').trim() || 'default';
-    this._sessionTraces.delete(id);
-    return {
-      ok: true,
-      sessionId: id
-    };
+    return clearTracesInMap(this._sessionTraces, sessionId);
   }
 
   async getContextBreakdown(sessionId) {
@@ -5259,22 +3866,12 @@ export class AgentRuntime {
     const modelMeta = this.usageTracker.getModelMeta(this.config.openAiModel);
     const contextWindowTokens = Number(modelMeta?.contextWindowTokens ?? this.config.contextWindowTokens) || 128000;
 
-    // Prompt components (strip embedded contextFiles and longTermMemory blocks from systemPrompt to avoid double-counting)
     const rawPrompt = sessionMode === 'chat' ? this._chatSystemPrompt : this.systemPrompt;
     const memoryBlockText = this.memoryStore ? formatMemoriesPromptSection(this.memoryStore) : '';
     const contextFilesText = sessionMode === 'chat'
       ? ''
       : this.contextFiles.map((f) => String(f?.content || '')).filter(Boolean).join('\n\n');
-    const strippedPrompt = String(rawPrompt || '')
-      .replace(MEMORY_BLOCK_STRIP_RE, '\n\n')
-      .replace(CONTEXT_FILES_SECTION_RE, '')
-      .trim();
 
-    const systemPromptTokens = estimateTextTokens(strippedPrompt);
-    const contextFilesTokens = estimateTextTokens(contextFilesText);
-    const longTermMemoryTokens = estimateTextTokens(memoryBlockText);
-
-    // Active vs deferred tools
     let activeToolsList = [];
     let deferredToolsList = [];
     if (sessionMode === 'chat') {
@@ -5299,81 +3896,16 @@ export class AgentRuntime {
       deferredToolsList = this._deferredTools.filter((t) => !activeNameSet.has(t.name));
     }
 
-    const activeToolsTokens = estimateToolSchemaTokens(activeToolsList);
-    const deferredSavedTokens = estimateToolSchemaTokens(deferredToolsList);
-    const deferredToolNames = deferredToolsList.map((t) => t.name);
-
-    // Conversation, toolResults, and compaction messages from active context
-    const { messages } = tree.buildContext();
-    const conversationMsgs = [];
-    const toolResultMsgs = [];
-    const compactionMsgs = [];
-    for (const msg of messages) {
-      if (!msg || typeof msg !== 'object') continue;
-      if (msg.role === 'toolResult' || msg.role === 'tool') {
-        toolResultMsgs.push(msg);
-      } else if (msg.role === 'compactionSummary') {
-        compactionMsgs.push(msg);
-      } else {
-        conversationMsgs.push(msg);
-      }
-    }
-
-    const conversationTokens = estimateTokens(conversationMsgs);
-    const toolResultsTokens = estimateTokens(toolResultMsgs);
-    const compactionTokens = estimateTokens(compactionMsgs);
-
-    // Extract last actual prompt/context token counts from the most recent assistant message
-    let lastPromptTokens = null;
-    let contextTokens = null;
-    const branch = tree.getBranch();
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      const entry = branch[i];
-      if (entry?.type !== 'message' || entry.message?.role !== 'assistant') continue;
-      const m = entry.message;
-      const lp = m.metrics?.lastPromptTokens ?? m.usage?.promptTokens ?? m.metrics?.promptTokens ?? null;
-      const ct = m.metrics?.contextTokens ?? m.usage?.totalTokens ?? m.metrics?.totalTokens ?? null;
-      if (lp !== null || ct !== null) {
-        lastPromptTokens = typeof lp === 'number' ? lp : null;
-        contextTokens = typeof ct === 'number' ? ct : null;
-        break;
-      }
-    }
-
-    const rawSegments = [
-      { key: 'systemPrompt', label: 'System Prompt', tokens: systemPromptTokens },
-      { key: 'contextFiles', label: 'Context Files (AGENTS.md)', tokens: contextFilesTokens },
-      { key: 'longTermMemory', label: 'Long-Term Memory', tokens: longTermMemoryTokens },
-      { key: 'activeTools', label: 'Active Tools', tokens: activeToolsTokens },
-      { key: 'conversation', label: 'Conversation', tokens: conversationTokens },
-      { key: 'toolResults', label: 'Tool Results', tokens: toolResultsTokens },
-      { key: 'compaction', label: 'Compaction Summary', tokens: compactionTokens }
-    ];
-
-    const totalEstimatedTokens = rawSegments.reduce((sum, seg) => sum + seg.tokens, 0);
-    const pctDenominator = contextWindowTokens > 0
-      ? contextWindowTokens
-      : (totalEstimatedTokens > 0 ? totalEstimatedTokens : 1);
-
-    const segments = rawSegments.map((seg) => ({
-      key: seg.key,
-      label: seg.label,
-      tokens: seg.tokens,
-      pct: Math.min(100, Number(((seg.tokens / pctDenominator) * 100).toFixed(1)))
-    }));
-
-    return {
+    return calculateContextBreakdown({
       sessionId: id,
+      tree,
       contextWindowTokens,
-      lastPromptTokens,
-      contextTokens,
-      totalEstimatedTokens,
-      deferredSavedTokens,
-      activeToolCount: activeToolsList.length,
-      deferredToolCount: deferredToolsList.length,
-      deferredToolNames,
-      segments
-    };
+      rawPrompt,
+      memoryBlockText,
+      contextFilesText,
+      activeToolsList,
+      deferredToolsList
+    });
   }
 
   /**

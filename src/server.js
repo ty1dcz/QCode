@@ -1677,6 +1677,19 @@ export function createAppServer({
         return sendJson(response, 200, { ok: true, fallbackChain });
       }
 
+      if (pathname === '/api/workbench/repo-map' && method === 'GET') {
+        const rt = await getRuntime();
+        const maxTokensRaw = url.searchParams.get('maxTokens');
+        const maxFilesRaw = url.searchParams.get('maxFiles');
+        const result = await rt.getRepoMap({
+          subpath: url.searchParams.get('subpath') || '',
+          focusQuery: url.searchParams.get('focus') || url.searchParams.get('focusQuery') || '',
+          ...(maxTokensRaw !== null && maxTokensRaw !== '' ? { maxTokens: Number(maxTokensRaw) } : {}),
+          ...(maxFilesRaw !== null && maxFilesRaw !== '' ? { maxFiles: Number(maxFilesRaw) } : {}),
+        });
+        return sendJson(response, 200, result);
+      }
+
       if (pathname === '/api/lsp/status' && method === 'GET') {
         const rt = await getRuntime();
         return sendJson(response, 200, await rt.getLspStatus());
