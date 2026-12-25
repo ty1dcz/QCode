@@ -1,6 +1,6 @@
 # Q Architecture
 
-This document describes the architecture of **Q** (`agent-practice-swarm`). Inspired by [badlogic/pi-mono](https://github.com/badlogic/pi-mono) and aligned with the official `pi-web` single-sidebar workbench UI, it uses a strict 3-layer architecture in **vanilla JavaScript ESM + JSDoc**, with **zero build step**, **local-only JSONL tree sessions**, and only `playwright-core` as a runtime npm dependency.
+This document describes the architecture of **Q**. Inspired by [badlogic/pi-mono](https://github.com/badlogic/pi-mono) and aligned with the official `pi-web` single-sidebar workbench UI, it uses a strict 3-layer architecture in **vanilla JavaScript ESM + JSDoc**, with **zero build step**, **local-only JSONL tree sessions**, and only `playwright-core` as a runtime npm dependency.
 
 ---
 

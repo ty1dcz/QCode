@@ -9,7 +9,7 @@
 ## 1. 快速开始
 
 ```powershell
-cd d:\code\agent-practice-swarm
+cd QCode
 npm.cmd install
 Copy-Item .env.example .env
 notepad .env

@@ -817,7 +817,7 @@ export function parseDemoSummary(demoPath, { includeTicks = false, tickStep = 4 
     }
 
     // CS2 still awards an enemy assist when a player dies to a teamkill or bomb/world
-    // (e.g. tick 75229: 比你帅 assisted enemy 梓炫军团团长's death to Tomkiking's HE).
+    // (e.g. player A assisted enemy player B's death to teammate C's HE grenade).
     if (assisterSteamId && assisterSteamId !== victimSteamId && assisterSteamId !== attackerSteamId) {
       const assisterTeam = normalizeTeam(ev.assister_team_num, ev.assister_team_name);
       if (assisterTeam !== victimTeam) {

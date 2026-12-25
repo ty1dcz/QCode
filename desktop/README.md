@@ -1,11 +1,11 @@
 # Q Desktop (Electron)
 
-Isolated Electron desktop client for `d:\code\agent-practice-swarm`. It spawns the existing Node.js backend (`../src/server.js`) as a child process using the **system `node`** runtime (falling back to Electron's bundled Node via `ELECTRON_RUN_AS_NODE=1` only if `node` is not on `PATH`), so built-in `node:sqlite` (Node v26+), `pg`, and `playwright-core` all work with zero ABI friction.
+Isolated Electron desktop client for **Q**. It spawns the existing Node.js backend (`../src/server.js`) as a child process using the **system `node`** runtime (falling back to Electron's bundled Node via `ELECTRON_RUN_AS_NODE=1` only if `node` is not on `PATH`), so built-in `node:sqlite` (Node v26+), `pg`, and `playwright-core` all work with zero ABI friction.
 
 ## Quick Start
 
 ```powershell
-cd d:\code\agent-practice-swarm\desktop
+cd QCode\desktop
 npm install
 npm start
 ```

@@ -1,6 +1,6 @@
 # AGENTS.md — Q
 
-Repository instructions for coding agents working in **Q** (`agent-practice-swarm`).
+Repository instructions for coding agents working in **Q**.
 This file is automatically discovered and injected into the system prompt by
 `src/runtime/prompt-loader.js` (`loadContextFiles`).
 
@@ -40,4 +40,4 @@ This file is automatically discovered and injected into the system prompt by
 - Use `read` / `write` / `edit` for file operations (`edit` requires exact unique matches).
 - Keep tool errors normalized as `{ content, details, isError: true }` instead of crashing the loop.
 - Never commit `.env` or `.agent-sessions/`.
-- Do not modify `d:\code\agentPractice`.
+- Keep personal data, API keys, and local paths out of tracked files.

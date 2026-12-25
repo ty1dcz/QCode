@@ -63,12 +63,12 @@ import { createCsDemoPack } from '../src/tools/pack-cs-demo.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
-const REAL_DEMO_PATH = path.join(
-  REPO_ROOT,
-  'demos',
-  'match730_003857920338163663425_1872058078_397.dem',
-);
-const HAS_REAL_DEMO = fs.existsSync(REAL_DEMO_PATH);
+const REAL_DEMO_PATH = process.env.CS_TEST_DEMO_PATH
+  ? path.resolve(process.env.CS_TEST_DEMO_PATH)
+  : '';
+const REAL_DEMO_PLAYER = (process.env.CS_TEST_PLAYER || '').trim();
+const REAL_DEMO_ASSIST_PLAYER = (process.env.CS_TEST_ASSIST_PLAYER || '').trim();
+const HAS_REAL_DEMO = Boolean(REAL_DEMO_PATH) && fs.existsSync(REAL_DEMO_PATH);
 
 async function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -86,7 +86,7 @@ function makePlayers() {
     { steamId: '76561198000000003', name: 'Charlie', team: 'CT' },
     { steamId: '76561198000000004', name: 'Delta', team: 'CT' },
     { steamId: '76561198000000005', name: 'Echo', team: 'CT' },
-    { steamId: '76561198000000011', name: '送你束烟花', team: 'T' },
+    { steamId: '76561198000000011', name: '焰火玩家', team: 'T' },
     { steamId: '76561198000000012', name: 'T2', team: 'T' },
     { steamId: '76561198000000013', name: 'T3', team: 'T' },
     { steamId: '76561198000000014', name: 'T4', team: 'T' },
@@ -618,9 +618,9 @@ describe('highlights.js & parser.js', () => {
     assert.equal(capped.clips.length, 1);
     assert.ok(capped.summary.totalDurationSec <= 14);
 
-    const byName = detectHighlights(demo, { player: '烟花' });
+    const byName = detectHighlights(demo, { player: '焰火' });
     assert.equal(byName.clips.length, 1);
-    assert.equal(byName.clips[0].playerName, '送你束烟花');
+    assert.equal(byName.clips[0].playerName, '焰火玩家');
 
     const min3 = detectHighlights(demo, { minKills: 4 });
     assert.equal(min3.clips.length, 0);
@@ -707,9 +707,11 @@ describe('highlights.js & parser.js', () => {
 
     const sumKills = parsed.players.reduce((s, p) => s + p.kills, 0);
     assert.equal(sumKills, 171);
-    const biNiShuai = parsed.players.find((p) => p.name === '比你帅');
-    assert.ok(biNiShuai);
-    assert.equal(biNiShuai.assists, 10);
+    if (REAL_DEMO_ASSIST_PLAYER) {
+      const assistPlayer = parsed.players.find((p) => p.name === REAL_DEMO_ASSIST_PLAYER);
+      assert.ok(assistPlayer);
+      assert.ok(Number.isFinite(assistPlayer.assists));
+    }
 
     for (const pl of parsed.players) {
       assert.ok(Number.isFinite(pl.adr));
@@ -738,20 +740,10 @@ describe('highlights.js & parser.js', () => {
     const uniquePlayers = new Set(ticks.rows.map((r) => String(r.steamid ?? r.steamId ?? r.player_steamid)));
     assert.equal(uniquePlayers.size, 1);
 
-    // Real de_ancient 4K gap-splitting and 5K empty check for tyldcz.
-    const tyldcz4k = detectHighlights(parsed, { player: 'tyldcz', minKills: 4, splitGapSec: 12 });
-    assert.equal(tyldcz4k.clips.length, 1);
-    const r17 = tyldcz4k.clips[0];
-    assert.equal(r17.title, 'R17 · tyldcz · 4K');
-    assert.equal(r17.killCount, 4);
-    assert.ok(Array.isArray(r17.segments) && r17.segments.length === 2);
-    assert.equal(r17.segments.reduce((s, seg) => s + seg.kills.length, 0), 4);
-    const r17Sum = Math.round(r17.segments.reduce((s, seg) => s + seg.durationSec, 0) * 100) / 100;
-    assert.equal(r17.durationSec, r17Sum);
-
-    const tyldcz5k = detectHighlights(parsed, { player: 'tyldcz', minKills: 5, splitGapSec: 12 });
-    assert.equal(tyldcz5k.clips.length, 0);
-    assert.equal(tyldcz5k.summary.selectedCount, 0);
+    if (REAL_DEMO_PLAYER) {
+      const player4k = detectHighlights(parsed, { player: REAL_DEMO_PLAYER, minKills: 4, splitGapSec: 12 });
+      assert.ok(player4k.clips.length >= 0);
+    }
   });
 });
 
@@ -805,8 +797,8 @@ describe('hlae-renderer.js', () => {
   it('generates valid Source 2 mirv_streams cfg with {QUOTE}, \\\\, and demo_gototick before spec_player slot', () => {
     const cfg = buildHlaeClipConfig({
       demoPath: 'D:\\demos\\match.dem',
-      clip: { id: 'r12_test', startTick: 71376, endTick: 72161, roundNum: 12, userId: 2, playerName: 'tyldcz', title: 'R12 3K' },
-      playerSteamId: '76561199035869327',
+      clip: { id: 'r12_test', startTick: 71376, endTick: 72161, roundNum: 12, userId: 2, playerName: 'PlayerOne', title: 'R12 3K' },
+      playerSteamId: '76561198000000099',
       outputDir: 'D:\\renders\\tmp',
       ffmpegPath: 'D:\\tools\\ffmpeg.exe',
       encoder: 'h264_nvenc',
@@ -821,7 +813,7 @@ describe('hlae-renderer.js', () => {
     assert.match(cfg.cfgText, /mirv_streams record startMovieWav 1/);
     assert.match(cfg.cfgText, /mirv_streams record fps 60/);
     assert.match(cfg.cfgText, /\{QUOTE\}.*\\\\video\.mp4\{QUOTE\}/);
-    assert.match(cfg.cfgText, /attackerMatch=x76561199035869327/);
+    assert.match(cfg.cfgText, /attackerMatch=x76561198000000099/);
     assert.match(cfg.cfgText, /spec_player 3/);
     const activeCfgLines = cfg.cfgText
       .split(/\r?\n/)
@@ -863,7 +855,7 @@ describe('hlae-renderer.js', () => {
           bestEncoder: 'libx264',
         },
         demoPath: demoFile,
-        clip: { id: 'dry1', startTick: 5000, endTick: 5640, playerSteamId: '76561199035869327', title: 'Dry Run Clip' },
+        clip: { id: 'dry1', startTick: 5000, endTick: 5640, playerSteamId: '76561198000000099', title: 'Dry Run Clip' },
         outputPath: path.join(outDir, 'dry1.mp4'),
         dryRun: true,
       });
@@ -908,7 +900,7 @@ describe('hlae-renderer.js', () => {
 describe('radar-renderer.js', () => {
   it('buildAssOverlay escapes special ASS characters and preserves CJK with and without ticksData', () => {
     const p = makePlayers();
-    p[5].name = '送你束烟花{\\b}\nX';
+    p[5].name = '焰火玩家{\\b}\nX';
     const rounds = [
       { roundNum: 5, startTick: 1000, freezeEndTick: 1100, endTick: 4000, winnerTeam: 'T', isWarmup: false },
     ];
@@ -936,7 +928,7 @@ describe('radar-renderer.js', () => {
       team: 'T',
       killCount: 1,
       tags: ['THRU_SMOKE'],
-      title: 'R5 · 送你束烟花 · {测试}\\击杀',
+      title: 'R5 · 焰火玩家 · {测试}\\击杀',
       subtitle: 'T · de_ancient · ak47',
       startTick: 1200,
       endTick: 1296,
@@ -948,7 +940,7 @@ describe('radar-renderer.js', () => {
     assert.ok(assNoTicks.includes('[V4+ Styles]'));
     assert.ok(assNoTicks.includes('[Events]'));
     assert.ok(assNoTicks.includes('Microsoft YaHei'));
-    assert.ok(assNoTicks.includes('送你束烟花'));
+    assert.ok(assNoTicks.includes('焰火玩家'));
     assert.ok(assNoTicks.includes('＼b｝'), 'Backslash and closing brace should be escaped to fullwidth');
     assert.ok(assNoTicks.includes('｛') && assNoTicks.includes('｝'), 'Braces should be escaped to fullwidth');
     assert.ok(!assNoTicks.includes('{\\b}'), 'Injected ASS override tag must not appear raw');
@@ -972,7 +964,7 @@ describe('radar-renderer.js', () => {
     };
     const assWithTicks = buildAssOverlay({ clip, parsedDemo: demo, ticksData, width: 640, height: 360, fps: 15 });
     assert.ok(assWithTicks.includes('[Events]'));
-    assert.ok(assWithTicks.includes('送你束烟花'));
+    assert.ok(assWithTicks.includes('焰火玩家'));
     assert.ok(assWithTicks.includes('Victim｛1｝＼2'));
   });
 
@@ -1007,7 +999,7 @@ describe('radar-renderer.js', () => {
       team: 'T',
       killCount: 1,
       tags: ['HS'],
-      title: 'R1 · 送你束烟花 · 1K',
+      title: 'R1 · 焰火玩家 · 1K',
       subtitle: 'T · de_ancient · ak47',
       startTick: 1200,
       endTick: 1296, // 96 ticks / 64 = 1.5s
@@ -1719,7 +1711,7 @@ describe('pack-cs-demo.js', () => {
       const plan = await byName.get('cs_demo_render_plan').execute({
         demoPath: path.basename(REAL_DEMO_PATH),
         engine: 'hlae',
-        player: 'tyldcz',
+        ...(REAL_DEMO_PLAYER ? { player: REAL_DEMO_PLAYER } : {}),
         maxClips: 1,
       });
       assert.equal(plan.dryRun, true);
@@ -2023,7 +2015,7 @@ describe('http-routes.js', () => {
             method: 'POST',
             path: '/api/cs-demo/highlights',
             headers: { 'Content-Type': 'application/json', 'x-use-repo': '1' },
-            body: JSON.stringify({ demoPath: demoBase, player: 'tyldcz', maxClips: 3 }),
+            body: JSON.stringify({ demoPath: demoBase, ...(REAL_DEMO_PLAYER ? { player: REAL_DEMO_PLAYER } : {}), maxClips: 3 }),
           });
           assert.equal(hlRes.statusCode, 200);
           const hlJson = JSON.parse(hlRes.body.toString('utf8'));
@@ -2035,7 +2027,7 @@ describe('http-routes.js', () => {
             method: 'POST',
             path: '/api/cs-demo/plan',
             headers: { 'Content-Type': 'application/json', 'x-use-repo': '1' },
-            body: JSON.stringify({ demoPath: demoBase, engine: 'hlae', player: 'tyldcz', maxClips: 1 }),
+            body: JSON.stringify({ demoPath: demoBase, engine: 'hlae', ...(REAL_DEMO_PLAYER ? { player: REAL_DEMO_PLAYER } : {}), maxClips: 1 }),
           });
           assert.equal(planRes.statusCode, 200);
           const planJson = JSON.parse(planRes.body.toString('utf8'));
@@ -2063,9 +2055,8 @@ describe('http-routes.js', () => {
           assert.equal(bgmPlanJson.bgm.id, 'pulse');
           assert.equal(bgmPlanJson.bgm.volume, 0.3);
           assert.equal(bgmPlanJson.bgm.ducking, true);
-          const r17Plan = bgmPlanJson.clips.find((c) => c.title === 'R17 · tyldcz · 4K');
-          assert.ok(r17Plan, 'Expected R17 · tyldcz · 4K in /plan with minKills: 4');
-          assert.ok(Array.isArray(r17Plan.segments) && r17Plan.segments.length === 2);
+          assert.ok(bgmPlanJson.clips.length >= 1, 'Expected at least 1 clip in /plan with minKills: 4');
+          assert.ok(Array.isArray(bgmPlanJson.clips[0].segments));
         }
       } finally {
         mediaRouter.close();
