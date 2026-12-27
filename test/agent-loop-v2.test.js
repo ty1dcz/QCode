@@ -401,4 +401,66 @@ describe('agentLoop v2 primitives', () => {
     agent.setTools([extraTool]);
     assert.deepEqual(agent.state.tools.map((t) => t.name), ['extra']);
   });
+
+  test('forwards stream_retry and rolls back interrupted thinking when resetThinking is true', async () => {
+    const retryingModel = {
+      model: 'mock-retry-thinking-model',
+      async *stream() {
+        yield { type: 'thinking_delta', delta: 'interrupted attempt thought' };
+        yield {
+          type: 'stream_retry',
+          attempt: 1,
+          maxRetries: 3,
+          reason: 'terminated (UND_ERR_SOCKET: other side closed)',
+          resetThinking: true
+        };
+        yield { type: 'thinking_delta', delta: 'fresh thought' };
+        yield { type: 'text_delta', delta: 'final answer' };
+        yield {
+          type: 'done',
+          message: createAssistantMessage({
+            content: 'final answer',
+            toolCalls: [],
+            usage: null,
+            stopReason: 'stop'
+          })
+        };
+      }
+    };
+
+    const events = [];
+    const thinkingSnapshots = [];
+    const result = await agentLoop(
+      [createUserMessage('answer with thinking')],
+      { messages: [], tools: [] },
+      { model: retryingModel },
+      undefined,
+      (evt) => {
+        events.push(evt);
+        if (evt.type === 'message_update' && evt.assistantMessageEvent?.type === 'thinking_delta') {
+          thinkingSnapshots.push(evt.message?.thinking);
+        }
+      }
+    );
+
+    const retryEvents = events.filter((e) => e.type === 'stream_retry');
+    assert.equal(retryEvents.length, 1);
+    assert.deepEqual(retryEvents[0], {
+      type: 'stream_retry',
+      round: 1,
+      attempt: 1,
+      maxRetries: 3,
+      reason: 'terminated (UND_ERR_SOCKET: other side closed)',
+      resetThinking: true
+    });
+
+    assert.deepEqual(thinkingSnapshots, ['interrupted attempt thought', 'fresh thought']);
+
+    const persistedAssistant = result.messages.find((m) => m.role === 'assistant');
+    assert.ok(persistedAssistant);
+    assert.equal(persistedAssistant.thinking, 'fresh thought');
+    assert.equal(persistedAssistant.content, 'final answer');
+    assert.equal(result.lastAssistantMessage.thinking, 'fresh thought');
+    assert.equal(result.lastAssistantMessage.content, 'final answer');
+  });
 });

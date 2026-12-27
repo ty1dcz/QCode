@@ -462,6 +462,128 @@ describe('ModelClient', () => {
     assert.equal(events.at(-1).message.content, 'clean retry');
   });
 
+  test('retries on UND_ERR_SOCKET: other side closed after thinking_delta and emits stream_retry with resetThinking: true', async (t) => {
+    let calls = 0;
+    const capturedHeaders = [];
+    mockGlobalFetch(t, async (_url, init) => {
+      calls += 1;
+      capturedHeaders.push({ ...(init?.headers || {}) });
+      if (calls === 1) {
+        let step = 0;
+        const failingStream = new ReadableStream({
+          pull(controller) {
+            step += 1;
+            if (step === 1) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"reasoning_content":"first attempt thought"}}]}\n\n'
+              ));
+            } else {
+              controller.error(new TypeError('terminated', {
+                cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+              }));
+            }
+          }
+        });
+        return new Response(failingStream, { status: 200 });
+      }
+      return new Response(
+        makeByteStream([
+          'data: {"choices":[{"delta":{"reasoning_content":"clean thought"}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"final answer"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+    const events = await collectEvents(client.stream({ messages: [{ role: 'user', content: 'think carefully' }] }));
+
+    assert.equal(calls, 2);
+    assert.equal(capturedHeaders[0].Connection, undefined);
+    assert.equal(capturedHeaders[1].Connection, 'close');
+
+    const retryEvents = events.filter((e) => e.type === 'stream_retry');
+    assert.equal(retryEvents.length, 1);
+    assert.equal(retryEvents[0].attempt, 1);
+    assert.equal(retryEvents[0].maxRetries, client.maxRetries);
+    assert.equal(retryEvents[0].resetThinking, true);
+    assert.match(retryEvents[0].reason, /terminated \(UND_ERR_SOCKET: other side closed\)/);
+
+    const retryIdx = events.indexOf(retryEvents[0]);
+    const firstThinkingIdx = events.findIndex((e) => e.type === 'thinking_delta' && e.delta === 'first attempt thought');
+    assert.ok(firstThinkingIdx >= 0 && firstThinkingIdx < retryIdx);
+
+    const done = events.at(-1);
+    assert.equal(done.type, 'done');
+    assert.equal(done.message.thinking, 'clean thought');
+    assert.equal(done.message.content, 'final answer');
+    assert.equal(done.message.stopReason, 'stop');
+  });
+
+  test('retries on UND_ERR_SOCKET: other side closed after toolcall_delta (no text_delta) and succeeds', async (t) => {
+    let calls = 0;
+    const capturedHeaders = [];
+    mockGlobalFetch(t, async (_url, init) => {
+      calls += 1;
+      capturedHeaders.push({ ...(init?.headers || {}) });
+      if (calls === 1) {
+        let step = 0;
+        const failingStream = new ReadableStream({
+          pull(controller) {
+            step += 1;
+            if (step === 1) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_partial","function":{"name":"read_file","arguments":"{\\"path\\":\\"trunc"}}]}}]}\n\n'
+              ));
+            } else {
+              controller.error(new TypeError('terminated', {
+                cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+              }));
+            }
+          }
+        });
+        return new Response(failingStream, { status: 200 });
+      }
+      return new Response(
+        makeByteStream([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_clean","function":{"name":"read_file","arguments":"{\\"path\\":\\"clean.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+          'data: [DONE]\n\n'
+        ]),
+        { status: 200 }
+      );
+    });
+
+    const client = new ModelClient({ apiKey: 'test-key', retryBaseDelayMs: 0 });
+    const events = await collectEvents(client.stream({ messages: [{ role: 'user', content: 'read clean.txt' }] }));
+
+    assert.equal(calls, 2);
+    assert.equal(capturedHeaders[0].Connection, undefined);
+    assert.equal(capturedHeaders[1].Connection, 'close');
+
+    const retryEvents = events.filter((e) => e.type === 'stream_retry');
+    assert.equal(retryEvents.length, 1);
+    assert.equal(retryEvents[0].attempt, 1);
+    assert.equal(retryEvents[0].resetThinking, false);
+    assert.match(retryEvents[0].reason, /terminated \(UND_ERR_SOCKET: other side closed\)/);
+
+    const retryIdx = events.indexOf(retryEvents[0]);
+    const partialTcIdx = events.findIndex((e) => e.type === 'toolcall_delta' && e.id === 'tc_partial');
+    assert.ok(partialTcIdx >= 0 && partialTcIdx < retryIdx);
+
+    const done = events.at(-1);
+    assert.equal(done.type, 'done');
+    assert.equal(done.message.stopReason, 'toolUse');
+    assert.deepEqual(done.message.toolCalls, [
+      {
+        id: 'tc_clean',
+        name: 'read_file',
+        arguments: { path: 'clean.txt' },
+        rawArguments: '{"path":"clean.txt"}'
+      }
+    ]);
+  });
+
   test('does not retry after yielding a text_delta and surfaces enriched cause message', async (t) => {
     let calls = 0;
     mockGlobalFetch(t, async () => {

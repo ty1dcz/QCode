@@ -351,7 +351,7 @@ function sendEvent(response, event) {
  * @returns {{ id: string, action: string } | null}
  */
 function matchSessionAction(pathname) {
-  const match = /^\/api\/sessions\/([^/]+)\/(tree|branch|fork|compact|stats)$/.exec(pathname);
+  const match = /^\/api\/sessions\/([^/]+)\/(tree|branch|fork|compact|stats|title)$/.exec(pathname);
   if (!match) return null;
   return {
     id: safeDecodeIdParam(match[1], 'session id'),
@@ -971,6 +971,8 @@ export function createAppServer({
           mode: result.mode ?? 'project',
           workspaceId: result.workspaceId ?? null,
           workspaceName: result.workspaceName ?? '项目空间',
+          title: result.title ?? '新对话',
+          titleSource: result.titleSource ?? 'auto',
         });
       }
 
@@ -1078,11 +1080,34 @@ export function createAppServer({
         return sendJson(response, 200, { ok: true, deleted: true, id: result.id ?? null, key: result.key ?? null });
       }
 
-      // --- Session Tree / Branch / Fork / Compact / Stats ---
+      // --- Session Tree / Branch / Fork / Compact / Stats / Title ---
       const sessionRoute = matchSessionAction(pathname);
       if (sessionRoute) {
         const { id, action } = sessionRoute;
         const rt = await getRuntime();
+
+        if (action === 'title' && (method === 'PATCH' || method === 'PUT' || method === 'POST')) {
+          if (hasTraversalPattern(rawPath)) {
+            return sendJson(response, 403, { error: 'Forbidden' });
+          }
+          const body = await readJsonBody(request);
+          const rawTitle = typeof body.title === 'string' ? body.title : '';
+          if (!rawTitle.trim()) {
+            return sendJson(response, 400, { error: 'title is required' });
+          }
+          try {
+            const renamed = await rt.renameSession(id, rawTitle);
+            return sendJson(response, 200, renamed);
+          } catch (error) {
+            if (error?.statusCode === 400) {
+              return sendJson(response, 400, {
+                error: error.message || 'Invalid session title',
+                ...(error.code ? { code: error.code } : {}),
+              });
+            }
+            throw error;
+          }
+        }
 
         if (action === 'tree' && method === 'GET') {
           const tree = await rt.getTree(id);

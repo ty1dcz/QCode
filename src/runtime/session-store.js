@@ -153,9 +153,41 @@ export class JsonlSessionStore {
   }
 
   /**
+   * Update a session's title and title source in its JSONL header.
+   * @param {string} sessionId
+   * @param {string} title
+   * @param {{ source?: 'auto' | 'llm' | 'manual', onlyIfAuto?: boolean }} [options]
+   * @returns {Promise<{ updated: boolean, sessionId: string, title?: string, titleSource?: 'auto' | 'llm' | 'manual', reason?: 'not_found' | 'locked' }>}
+   */
+  async updateTitle(sessionId, title, { source = 'manual', onlyIfAuto = false } = {}) {
+    const id = String(sessionId);
+    if (!(await this.exists(id))) {
+      return { updated: false, sessionId: id, reason: 'not_found' };
+    }
+    const tree = await this.load(id);
+    if (onlyIfAuto && tree.getTitleSource() !== 'auto') {
+      return {
+        updated: false,
+        sessionId: id,
+        title: tree.getTitle(),
+        titleSource: tree.getTitleSource(),
+        reason: 'locked'
+      };
+    }
+    const cleanTitle = tree.setTitle(title, source);
+    await this.saveTree(tree);
+    return {
+      updated: true,
+      sessionId: id,
+      title: cleanTitle,
+      titleSource: tree.getTitleSource()
+    };
+  }
+
+  /**
    * @param {number} [limit]
    * @param {{ mode?: 'all' | 'chat' | 'project', workspaceId?: string }} [filter]
-   * @returns {Promise<Array<{ sessionId: string, title: string, updatedAt: string, leafId: string | null, entryCount: number, mode: 'chat' | 'project', workspaceId: string | null, cwd: string }>>}
+   * @returns {Promise<Array<{ sessionId: string, title: string, titleSource: 'auto' | 'llm' | 'manual', updatedAt: string, leafId: string | null, entryCount: number, mode: 'chat' | 'project', workspaceId: string | null, cwd: string }>>}
    */
   async listSessions(limit = 50, filter = {}) {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 200);
@@ -190,6 +222,7 @@ export class JsonlSessionStore {
         sessions.push({
           sessionId: header.id,
           title: tree.getTitle(),
+          titleSource: tree.getTitleSource(),
           updatedAt: info.mtime.toISOString(),
           leafId: tree.getLeafId(),
           entryCount: tree.entries.length,

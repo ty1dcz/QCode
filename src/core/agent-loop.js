@@ -831,7 +831,23 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
           break;
         }
 
-        if (event.type === 'thinking_delta') {
+        if (event.type === 'stream_retry') {
+          if (event.resetThinking) {
+            wrapUpThinking = '';
+            wrapUpFirstThinkingAt = null;
+            wrapUpLastThinkingAt = null;
+            delete wrapUpMessage.thinking;
+          }
+          wrapUpFirstTokenAt = null;
+          safeEmit({
+            type: 'stream_retry',
+            round,
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            reason: event.reason,
+            resetThinking: Boolean(event.resetThinking)
+          });
+        } else if (event.type === 'thinking_delta') {
           if (event.delta) {
             const now = performance.now();
             if (wrapUpFirstThinkingAt === null) {
@@ -1146,7 +1162,23 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
             break;
           }
 
-          if (event.type === 'thinking_delta') {
+          if (event.type === 'stream_retry') {
+            if (event.resetThinking) {
+              accumulatedThinking = '';
+              firstThinkingAt = null;
+              lastThinkingAt = null;
+              delete assistantMessage.thinking;
+            }
+            firstTokenAt = null;
+            safeEmit({
+              type: 'stream_retry',
+              round,
+              attempt: event.attempt,
+              maxRetries: event.maxRetries,
+              reason: event.reason,
+              resetThinking: Boolean(event.resetThinking)
+            });
+          } else if (event.type === 'thinking_delta') {
             if (event.delta) {
               const now = performance.now();
               if (firstThinkingAt === null) {
@@ -1374,7 +1406,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         break;
       }
 
-      if (toolRounds >= maxToolRounds) {
+      if (maxToolRounds > 0 && toolRounds >= maxToolRounds) {
         safeEmit({ type: 'turn_end', round, message: assistantMessage, toolResults: [] });
         limitReached = true;
         limitReason = 'max_rounds';

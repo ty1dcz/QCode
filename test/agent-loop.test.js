@@ -277,6 +277,37 @@ describe('agentLoop', () => {
     assert.equal(events.at(-2).type, 'turn_end');
   });
 
+  test('maxToolRounds: 0 allows unlimited tool rounds until the model stops naturally', async () => {
+    const turns = [];
+    for (let i = 1; i <= 12; i += 1) {
+      turns.push({ toolCalls: [{ id: `c${i}`, name: 'step', arguments: { n: i } }] });
+    }
+    turns.push('completed all 12 rounds');
+    const model = createMockModel(turns);
+
+    const tools = [
+      {
+        name: 'step',
+        description: 'step',
+        parameters: { type: 'object', properties: { n: { type: 'number' } } },
+        async execute(_id, args) {
+          return `step-${args.n}`;
+        }
+      }
+    ];
+
+    const result = await agentLoop(
+      [createUserMessage('run 12 steps')],
+      { messages: [], tools },
+      { model, maxToolRounds: 0 }
+    );
+
+    assert.equal(result.toolRounds, 12);
+    assert.equal(result.limitReached, false);
+    assert.equal(result.aborted, false);
+    assert.equal(result.lastAssistantMessage.content, 'completed all 12 rounds');
+  });
+
   test('steering interrupts mid-tool-batch, skips remaining tools, and injects steering next turn', async () => {
     const steeringQueue = [];
     const executed = [];

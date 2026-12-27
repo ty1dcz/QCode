@@ -4,10 +4,15 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { loadConfig } from '../config.js';
 import { createUserMessage } from '../ai/types.js';
-import { ModelClient } from '../ai/model-client.js';
+import { ModelClient, isLoopbackBaseUrl } from '../ai/model-client.js';
 import { createCompactingTransform } from '../core/context.js';
 import { SessionTree } from './session-tree.js';
 import { createSessionStore, SqliteSessionStore } from './session-store.js';
+import {
+  normalizeManualTitle,
+  extractFirstUserSummaryInput,
+  generateSessionTitle
+} from './session-title.js';
 import { openAppDatabase } from './sqlite-db.js';
 import { createMemoryRepository, createRenderJobStore } from './sqlite-store.js';
 import { createMemoryExtension, formatMemoriesPromptSection } from './memory.js';
@@ -132,6 +137,7 @@ export class AgentRuntime {
    * @param {Array<(api: any) => void>} [options.extensions]
    * @param {boolean} [options.includeLegacyAliases]
    * @param {string} [options.thinkingLevel]
+   * @param {boolean} [options.autoTitle]
    */
   constructor(options = {}) {
     this.config = options.config ? loadConfig(options.config) : loadConfig();
@@ -300,6 +306,14 @@ export class AgentRuntime {
       keepRecent: this.config.keepRecentMessages,
       maxTokens: resolveCompactMaxTokens(this.config.contextWindowTokens, this.config.compactTokenThreshold)
     });
+
+    this._autoTitleEnabled = options.autoTitle !== undefined
+      ? Boolean(options.autoTitle)
+      : (options.model === undefined && String(process.env.AUTO_SESSION_TITLE ?? '1').trim() !== '0');
+    /** @type {Map<string, AbortController>} */
+    this._titleGenInFlight = new Map();
+    /** @type {Set<Promise<void>>} */
+    this._pendingTitleTasks = new Set();
 
     /** @type {Map<string, SessionState>} */
     this._sessions = new Map();
@@ -847,7 +861,7 @@ export class AgentRuntime {
   /**
    * Build display history entries along the active branch of a SessionTree.
    * @param {SessionTree} tree
-   * @returns {{ sessionId: string, history: Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], isError?: boolean, timestamp?: number }>, leafId: string | null }}
+   * @returns {{ sessionId: string, history: Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], isError?: boolean, timestamp?: number }>, leafId: string | null, mode: 'chat' | 'project', workspaceId: string | null, workspaceName: string, title: string, titleSource: 'auto' | 'llm' | 'manual' }}
    */
   _formatHistory(tree) {
     const history = formatSessionHistoryEntries(tree);
@@ -858,7 +872,9 @@ export class AgentRuntime {
       leafId: tree.getLeafId(),
       mode: meta.mode,
       workspaceId: meta.workspaceId,
-      workspaceName: meta.workspaceName
+      workspaceName: meta.workspaceName,
+      title: typeof tree.getTitle === 'function' ? tree.getTitle() : '新对话',
+      titleSource: typeof tree.getTitleSource === 'function' ? tree.getTitleSource() : 'auto'
     };
   }
 
@@ -1363,6 +1379,188 @@ export class AgentRuntime {
   }
 
   /**
+   * Manually rename a session, locking its title against automatic LLM updates.
+   * @param {string} sessionId
+   * @param {string} rawTitle
+   * @returns {Promise<{ ok: true, sessionId: string, title: string, titleSource: 'manual' }>}
+   */
+  async renameSession(sessionId, rawTitle) {
+    await this._ensureInitialized();
+    const id = String(sessionId || '').trim();
+    if (!id) {
+      const err = new Error('sessionId is required.');
+      err.statusCode = 400;
+      err.code = 'INVALID_SESSION_ID';
+      throw err;
+    }
+
+    const cleanTitle = normalizeManualTitle(rawTitle, 60);
+    if (!cleanTitle) {
+      const err = new Error('title must be a non-empty string.');
+      err.statusCode = 400;
+      err.code = 'INVALID_SESSION_TITLE';
+      throw err;
+    }
+
+    this._titleGenInFlight.get(id)?.abort();
+
+    const state = this._sessions.get(id);
+    if (state) {
+      state.tree.setTitle(cleanTitle, 'manual');
+      if (state.persistChain) {
+        await state.persistChain.catch(() => {});
+      }
+    }
+
+    const res = typeof this.sessionStore.updateTitle === 'function'
+      ? await this.sessionStore.updateTitle(id, cleanTitle, { source: 'manual', onlyIfAuto: false })
+      : { updated: false, reason: 'not_found' };
+
+    if (!res?.updated && res?.reason === 'not_found') {
+      const targetState = await this._getSessionState(id);
+      targetState.tree.setTitle(cleanTitle, 'manual');
+      await this.sessionStore.saveTree(targetState.tree);
+    }
+
+    const emitFn = this._activeSessionEmit.get(id);
+    if (typeof emitFn === 'function') {
+      try {
+        emitFn({ type: 'session_title', sessionId: id, title: cleanTitle, titleSource: 'manual' });
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+
+    return { ok: true, sessionId: id, title: cleanTitle, titleSource: 'manual' };
+  }
+
+  /**
+   * Schedule non-blocking LLM session title summarization for sessions whose titleSource is still `'auto'`.
+   * Never throws or disrupts an active turn.
+   * @param {{ sessionId: string, state: SessionState, userText?: string, attachments?: Array<any> }} [params]
+   * @returns {Promise<void> | null}
+   */
+  _scheduleAutoSessionTitle({ sessionId, state, userText = '', attachments = [] } = {}) {
+    if (!this._autoTitleEnabled || this._closed) return null;
+    if (!sessionId || !state || state.abortedByReset) return null;
+    if (this._titleGenInFlight.has(sessionId)) return null;
+    if (state.tree?.getTitleSource?.() !== 'auto') return null;
+    if (!this.model || typeof this.model.stream !== 'function') return null;
+    if (
+      this.model instanceof ModelClient &&
+      !this.model.apiKey &&
+      !isLoopbackBaseUrl(this.model.baseUrl)
+    ) {
+      return null;
+    }
+
+    const fallbackAttachmentNames = Array.isArray(attachments)
+      ? attachments
+          .map((att) => (typeof att === 'string' ? att : att?.name || att?.fileName || ''))
+          .map((name) => String(name || '').trim())
+          .filter(Boolean)
+      : [];
+    const fallbackUserText = typeof userText === 'string' ? userText.trim() : String(userText ?? '').trim();
+
+    const extracted = extractFirstUserSummaryInput(state.tree) || { userText: '', attachmentNames: [] };
+    const extractedText = typeof extracted.userText === 'string' ? extracted.userText.trim() : '';
+    const extractedAttachments = Array.isArray(extracted.attachmentNames)
+      ? extracted.attachmentNames.map((name) => String(name || '').trim()).filter(Boolean)
+      : [];
+
+    const input = (extractedText || extractedAttachments.length > 0)
+      ? { userText: extractedText, attachmentNames: extractedAttachments }
+      : { userText: fallbackUserText, attachmentNames: fallbackAttachmentNames };
+
+    if (!input.userText && input.attachmentNames.length === 0) {
+      return null;
+    }
+
+    const titleController = new AbortController();
+    this._titleGenInFlight.set(sessionId, titleController);
+
+    /** @type {Promise<void>} */
+    let task;
+    task = (async () => {
+      await Promise.resolve();
+      try {
+        if (
+          this._closed ||
+          titleController.signal.aborted ||
+          state.abortedByReset ||
+          state.tree?.getTitleSource?.() !== 'auto'
+        ) {
+          return;
+        }
+
+        const generated = await generateSessionTitle({
+          model: this.model,
+          userText: input.userText,
+          attachmentNames: input.attachmentNames,
+          signal: titleController.signal,
+          timeoutMs: 15000
+        });
+
+        if (
+          !generated ||
+          this._closed ||
+          titleController.signal.aborted ||
+          state.abortedByReset ||
+          state.tree?.getTitleSource?.() !== 'auto'
+        ) {
+          return;
+        }
+
+        if (state.persistChain) {
+          await state.persistChain.catch(() => {});
+        }
+
+        if (
+          this._closed ||
+          titleController.signal.aborted ||
+          state.abortedByReset ||
+          state.tree?.getTitleSource?.() !== 'auto'
+        ) {
+          return;
+        }
+
+        const res = typeof this.sessionStore.updateTitle === 'function'
+          ? await this.sessionStore.updateTitle(sessionId, generated, { source: 'llm', onlyIfAuto: true })
+          : null;
+
+        if (
+          res?.updated &&
+          !this._closed &&
+          !titleController.signal.aborted &&
+          !state.abortedByReset &&
+          state.tree?.getTitleSource?.() === 'auto'
+        ) {
+          const finalTitle = typeof res.title === 'string' && res.title ? res.title : generated;
+          state.tree.setTitle(finalTitle, 'llm');
+          const emitFn = this._activeSessionEmit.get(sessionId);
+          if (typeof emitFn === 'function') {
+            try {
+              emitFn({ type: 'session_title', sessionId, title: finalTitle, titleSource: 'llm' });
+            } catch {
+              // Ignore observer errors.
+            }
+          }
+        }
+      } catch {
+        // Swallow all errors silently — auto-title must never crash a turn.
+      } finally {
+        if (this._titleGenInFlight.get(sessionId) === titleController) {
+          this._titleGenInFlight.delete(sessionId);
+        }
+        this._pendingTitleTasks.delete(task);
+      }
+    })();
+
+    this._pendingTitleTasks.add(task);
+    return task;
+  }
+
+  /**
    * Clear a session from storage and evict its in-memory state.
    * @param {string} sessionId
    * @returns {Promise<{ ok: true }>}
@@ -1372,6 +1570,7 @@ export class AgentRuntime {
     const id = String(sessionId || '').trim();
     if (!id) return { ok: true };
 
+    this._titleGenInFlight.get(id)?.abort();
     this.permissionManager.cancelSessionPending(id);
     this.permissionManager.clearSessionApprovals(id);
     this._sessionTraces.delete(id);
@@ -3296,6 +3495,11 @@ export class AgentRuntime {
     if (this._closed) return;
     this._closed = true;
 
+    for (const controller of this._titleGenInFlight.values()) {
+      controller.abort(new DOMException('Runtime shutting down', 'AbortError'));
+    }
+    this._titleGenInFlight.clear();
+
     this.permissionManager.cancelSessionPending();
     this.automationManager?.stopScheduler?.();
 
@@ -3317,8 +3521,14 @@ export class AgentRuntime {
       if (state.activeRunPromise) pending.push(state.activeRunPromise);
       if (state.persistChain) pending.push(state.persistChain);
     }
+    for (const task of this._pendingTitleTasks) {
+      pending.push(task);
+    }
     if (pending.length > 0) {
       await Promise.allSettled(pending);
+    }
+    if (this._pendingTitleTasks.size > 0) {
+      await Promise.allSettled([...this._pendingTitleTasks]);
     }
     this._sessions.clear();
 

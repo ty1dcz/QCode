@@ -1,4 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import {
+  DEFAULT_SESSION_TITLE,
+  MAX_SESSION_TITLE_LEN,
+  normalizeManualTitle
+} from './session-title.js';
+
+/**
+ * @typedef {'auto' | 'llm' | 'manual'} SessionTitleSource
+ */
 
 /**
  * @typedef {Object} SessionHeader
@@ -10,7 +19,19 @@ import { randomUUID } from 'node:crypto';
  * @property {'chat' | 'project'} mode
  * @property {string | null} workspaceId
  * @property {string} [parentSessionId]
+ * @property {string} [title]
+ * @property {SessionTitleSource} [titleSource]
  */
+
+/**
+ * Normalize a session title source.
+ * @param {any} source
+ * @returns {SessionTitleSource}
+ */
+export function normalizeTitleSource(source) {
+  if (source === 'llm' || source === 'manual') return source;
+  return 'auto';
+}
 
 function normalizeSessionMode(mode) {
   return mode === 'chat' ? 'chat' : 'project';
@@ -220,6 +241,10 @@ export class SessionTree {
       ? ''
       : (rawCwd !== undefined && rawCwd !== null && rawCwd !== '' ? String(rawCwd) : process.cwd());
     const resolvedParentSessionId = header?.parentSessionId ?? parentSessionId;
+    const resolvedTitle = typeof header?.title === 'string'
+      ? normalizeManualTitle(header.title, MAX_SESSION_TITLE_LEN)
+      : '';
+    const resolvedTitleSource = normalizeTitleSource(header?.titleSource);
 
     /** @type {SessionHeader} */
     this.header = {
@@ -230,7 +255,11 @@ export class SessionTree {
       cwd: resolvedCwd,
       mode: resolvedMode,
       workspaceId: resolvedWorkspaceId,
-      ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {})
+      ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
+      ...(resolvedTitleSource === 'llm' || resolvedTitleSource === 'manual'
+        ? { titleSource: resolvedTitleSource }
+        : {})
     };
 
     /** @type {Array<SessionEntry>} */
@@ -695,22 +724,70 @@ export class SessionTree {
   }
 
   /**
-   * Derive a short display title from the first user message.
+   * Return the title source (`'auto' | 'llm' | 'manual'`).
+   * @returns {SessionTitleSource}
+   */
+  getTitleSource() {
+    return normalizeTitleSource(this.header.titleSource);
+  }
+
+  /**
+   * Set an explicit title on the session header.
+   * @param {string} title
+   * @param {SessionTitleSource} [source]
+   * @returns {string}
+   */
+  setTitle(title, source = 'manual') {
+    const cleaned = normalizeManualTitle(title, MAX_SESSION_TITLE_LEN);
+    if (!cleaned) {
+      throw new Error('Session title cannot be empty.');
+    }
+    this.header.title = cleaned;
+    this.header.titleSource = normalizeTitleSource(source);
+    return cleaned;
+  }
+
+  /**
+   * Return the explicit header title when set, otherwise derive a short display title
+   * from the first user message.
    * @returns {string}
    */
   getTitle() {
+    if (typeof this.header.title === 'string') {
+      const explicit = this.header.title.trim();
+      if (explicit && explicit !== DEFAULT_SESSION_TITLE) {
+        return explicit;
+      }
+    }
+    const extractUserText = (content) => {
+      if (typeof content === 'string') return singleLineTruncate(content, MAX_SESSION_TITLE_LEN);
+      if (Array.isArray(content)) {
+        const joined = content
+          .map((part) => {
+            if (typeof part === 'string') return part;
+            if (part && typeof part === 'object' && typeof part.text === 'string') return part.text;
+            return '';
+          })
+          .filter(Boolean)
+          .join(' ');
+        return singleLineTruncate(joined, MAX_SESSION_TITLE_LEN);
+      }
+      return singleLineTruncate(content, MAX_SESSION_TITLE_LEN);
+    };
     const branch = this.getBranch();
     for (const entry of branch) {
       if (entry.type === 'message' && entry.message?.role === 'user' && entry.message.content) {
-        return singleLineTruncate(entry.message.content, 60) || '新对话';
+        const derived = extractUserText(entry.message.content);
+        if (derived) return derived;
       }
     }
     for (const entry of this.entries) {
       if (entry.type === 'message' && entry.message?.role === 'user' && entry.message.content) {
-        return singleLineTruncate(entry.message.content, 60) || '新对话';
+        const derived = extractUserText(entry.message.content);
+        if (derived) return derived;
       }
     }
-    return '新对话';
+    return DEFAULT_SESSION_TITLE;
   }
 
   /**
@@ -734,6 +811,13 @@ export class SessionTree {
    * @returns {SessionTree}
    */
   fork(entryId, newSessionId = randomUUID()) {
+    const preservedTitle =
+      typeof this.header.title === 'string' &&
+      this.header.title.trim() &&
+      (this.header.titleSource === 'llm' || this.header.titleSource === 'manual')
+        ? { title: this.header.title.trim(), titleSource: this.header.titleSource }
+        : {};
+
     if (entryId === null) {
       return new SessionTree({
         header: {
@@ -744,7 +828,8 @@ export class SessionTree {
           cwd: this.header.cwd,
           mode: this.header.mode,
           workspaceId: this.header.workspaceId,
-          parentSessionId: this.header.id
+          parentSessionId: this.header.id,
+          ...preservedTitle
         }
       });
     }
@@ -785,7 +870,8 @@ export class SessionTree {
         cwd: this.header.cwd,
         mode: this.header.mode,
         workspaceId: this.header.workspaceId,
-        parentSessionId: this.header.id
+        parentSessionId: this.header.id,
+        ...preservedTitle
       },
       entries: remapped,
       leafId: newLeafId

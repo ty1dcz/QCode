@@ -1240,7 +1240,7 @@ describe('v1.0.2 UI E2E', () => {
     assertCleanPage(ctx);
   });
 
-  it('validates maxToolRounds (10-200) and persists runtime settings including deferredToolsEnabled across reload', async (t) => {
+  it('validates maxToolRounds (0 or 10-1000) and persists runtime settings including deferredToolsEnabled across reload', async (t) => {
     if (!CHROME_PATH) {
       t.skip('No local Chrome binary found on this machine');
       return;
@@ -1269,17 +1269,29 @@ describe('v1.0.2 UI E2E', () => {
     await saveBtn.click();
     await card.locator('.runtime-settings-feedback.is-error').waitFor({ state: 'visible', timeout: 5_000 });
     assert.ok(
-      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–200'),
-      'Expected 10–200 range validation error for value 5'
+      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–1000'),
+      'Expected 10–1000 range validation error for value 5'
     );
 
-    // Out-of-range high value (250)
-    await roundsInput.fill('250');
+    // Out-of-range high value (1500)
+    await roundsInput.fill('1500');
     await saveBtn.click();
     await card.locator('.runtime-settings-feedback.is-error').waitFor({ state: 'visible', timeout: 5_000 });
     assert.ok(
-      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–200'),
-      'Expected 10–200 range validation error for value 250'
+      (await card.locator('.runtime-settings-feedback.is-error').innerText()).includes('10–1000'),
+      'Expected 10–1000 range validation error for value 1500'
+    );
+
+    // Valid unlimited value (0) saves cleanly
+    await roundsInput.fill('0');
+    await saveBtn.click();
+    await ctx.page.waitForFunction(
+      () => {
+        const fb = document.querySelector('#settings-body .runtime-settings-card .runtime-settings-feedback');
+        return Boolean(fb && !fb.classList.contains('is-error') && fb.textContent?.includes('不限'));
+      },
+      null,
+      { timeout: 5_000 }
     );
 
     // Valid value (42) saves cleanly

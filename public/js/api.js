@@ -219,6 +219,13 @@ export function compactSession(sessionId, opts = {}) {
   });
 }
 
+export function renameSession(sessionId, title) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/title`, {
+    method: 'PATCH',
+    body: { title },
+  });
+}
+
 export function queueChat(sessionId, message, attachments, mode = 'auto') {
   const body = { sessionId, message, mode };
   if (Array.isArray(attachments) && attachments.length > 0) {

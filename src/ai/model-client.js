@@ -806,7 +806,7 @@ async function readErrorMessage(response) {
   }
 }
 
-function isLoopbackBaseUrl(rawUrl) {
+export function isLoopbackBaseUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || ''));
     const host = parsed.hostname.toLowerCase();
@@ -1084,16 +1084,21 @@ export class ModelClient {
         const { controller: attemptController, detach } = linkAbortController(signal);
         let shouldRetry = false;
         let retryDelayMs = 0;
+        let retryReason = '';
+        let retryResetThinking = false;
 
         try {
           let response;
           for (let stripAttempt = 0; stripAttempt < 5; stripAttempt += 1) {
             serializedBody = JSON.stringify(requestBody);
             requestChars = serializedBody.length;
+            const requestHeaders = transientAttempt > 0
+              ? { ...headers, Connection: 'close' }
+              : { ...headers };
             try {
               response = await this.fetchImpl(url, {
                 method: 'POST',
-                headers: { ...headers },
+                headers: requestHeaders,
                 signal: attemptController.signal,
                 body: serializedBody
               });
@@ -1105,6 +1110,7 @@ export class ModelClient {
               if (isTransientModelError(err) && transientAttempt < this.maxRetries) {
                 shouldRetry = true;
                 retryDelayMs = this._getRetryDelayMs(transientAttempt);
+                retryReason = formatModelNetworkError(err);
                 break;
               }
               throw new Error(formatModelNetworkError(err), { cause: err });
@@ -1162,6 +1168,7 @@ export class ModelClient {
             if (isTransientModelError(null, response.status) && transientAttempt < this.maxRetries) {
               shouldRetry = true;
               retryDelayMs = this._getRetryDelayMs(transientAttempt, getHeaderCaseInsensitive(response?.headers, 'retry-after'));
+              retryReason = errorText || `HTTP ${response.status}`;
               break;
             }
 
@@ -1356,7 +1363,8 @@ export class ModelClient {
             };
 
             let streamDone = false;
-            let yieldedDelta = false;
+            let yieldedTextDelta = false;
+            let yieldedThinkingDelta = false;
             /** @type {any} */
             let streamError = null;
             try {
@@ -1379,13 +1387,10 @@ export class ModelClient {
                 buffer = events.pop() || '';
                 for (const rawEvent of events) {
                   for (const evt of parseEventBlock(rawEvent)) {
-                    if (
-                      evt.type === 'thinking_delta'
-                      || evt.type === 'text_delta'
-                      || evt.type === 'toolcall_delta'
-                      || evt.type === 'toolcall_done'
-                    ) {
-                      yieldedDelta = true;
+                    if (evt.type === 'text_delta' && evt.delta) {
+                      yieldedTextDelta = true;
+                    } else if (evt.type === 'thinking_delta' && evt.delta) {
+                      yieldedThinkingDelta = true;
                     }
                     yield evt;
                   }
@@ -1396,13 +1401,10 @@ export class ModelClient {
 
               if (!streamError && !completedResponsesEvent && buffer.trim()) {
                 for (const evt of parseEventBlock(buffer)) {
-                  if (
-                    evt.type === 'thinking_delta'
-                    || evt.type === 'text_delta'
-                    || evt.type === 'toolcall_delta'
-                    || evt.type === 'toolcall_done'
-                  ) {
-                    yieldedDelta = true;
+                  if (evt.type === 'text_delta' && evt.delta) {
+                    yieldedTextDelta = true;
+                  } else if (evt.type === 'thinking_delta' && evt.delta) {
+                    yieldedThinkingDelta = true;
                   }
                   yield evt;
                 }
@@ -1422,9 +1424,11 @@ export class ModelClient {
               if (isAbortError(streamError, signal)) {
                 throw streamError?.name === 'AbortError' ? streamError : createAbortError();
               }
-              if (!yieldedDelta && isTransientModelError(streamError) && transientAttempt < this.maxRetries) {
+              if (!yieldedTextDelta && isTransientModelError(streamError) && transientAttempt < this.maxRetries) {
                 shouldRetry = true;
                 retryDelayMs = this._getRetryDelayMs(transientAttempt);
+                retryReason = formatModelNetworkError(streamError);
+                retryResetThinking = yieldedThinkingDelta;
               } else {
                 throw new Error(formatModelNetworkError(streamError), { cause: streamError });
               }
@@ -1476,6 +1480,13 @@ export class ModelClient {
 
         if (shouldRetry) {
           transientAttempt += 1;
+          yield {
+            type: 'stream_retry',
+            attempt: transientAttempt,
+            maxRetries: this.maxRetries,
+            reason: retryReason || 'transient stream error',
+            resetThinking: retryResetThinking
+          };
           await sleepWithSignal(retryDelayMs, signal);
           continue;
         }

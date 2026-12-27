@@ -129,6 +129,7 @@ function formatTooltip(value, maxLength = 140) {
 }
 
 function formatMetricDuration(ms) {
+  if (ms === null || ms === undefined || ms === '') return null;
   const value = Number(ms);
   if (!Number.isFinite(value) || value < 0) return null;
   if (value < 1000) return `${Math.round(value)}ms`;
@@ -1232,6 +1233,27 @@ export function initChat({
           : (this.startedAt !== null ? Math.max(0, this.finishedAt - this.startedAt) : null);
         const durText = measured !== null && measured >= 100 ? formatMetricDuration(measured) : null;
         this.label.textContent = durText ? `Thought · ${durText}` : 'Thought';
+      },
+      rollbackTo(len = 0) {
+        const safeLen = Math.max(0, Math.min(this.text.length, Number(len) || 0));
+        this.text = this.text.slice(0, safeLen);
+        this.body.textContent = this.text;
+        if (safeLen === 0) {
+          this.startedAt = null;
+          this.finishedAt = null;
+          this.isLive = false;
+          this.wrapper.hidden = true;
+          this.wrapper.classList.remove('is-live');
+          this.label.textContent = 'Thought';
+        } else {
+          this.isLive = false;
+          this.wrapper.classList.remove('is-live');
+          const measured = (this.finishedAt !== null && this.startedAt !== null)
+            ? Math.max(0, this.finishedAt - this.startedAt)
+            : null;
+          const durText = measured !== null && measured >= 100 ? formatMetricDuration(measured) : null;
+          this.label.textContent = durText ? `Thought · ${durText}` : 'Thought';
+        }
       }
     };
   }
@@ -2632,6 +2654,7 @@ export function initChat({
       runCacheHit: false,
       currentAssistantRenderedMetrics: false,
       lastToolRounds: 0,
+      turnThinkingCheckpoint: 0,
       subagentCards: new Map(),
       ensureFreshAssistant() {
         if (this.renderer.hasContent()) {
@@ -2643,6 +2666,7 @@ export function initChat({
           this.turnFirstTokenAt = null;
           this.turnOutputChars = 0;
           this.currentAssistantRenderedMetrics = false;
+          this.turnThinkingCheckpoint = 0;
         }
       }
     };
@@ -2721,8 +2745,14 @@ export function initChat({
       case 'message_start':
         if (data.role === 'assistant') {
           s.ensureFreshAssistant();
+          s.turnThinkingCheckpoint = s.assistantMsg.thinking.text.length;
           const id = data.entryId || data.message?.entryId || data.message?.id;
           if (id) s.assistantMsg.actions.setEntryId(id);
+        }
+        break;
+      case 'stream_retry':
+        if (data.resetThinking) {
+          s.assistantMsg.thinking.rollbackTo(s.turnThinkingCheckpoint);
         }
         break;
       case 'message_update': {

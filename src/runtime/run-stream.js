@@ -358,7 +358,8 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
       const runModel = {
         stream: async function* (opts = {}) {
           const candidates = resolveModelCandidates();
-          let emittedAnyDelta = false;
+          let emittedTextDelta = false;
+          let emittedThinkingDelta = false;
           let lastError;
           for (let i = 0; i < candidates.length; i += 1) {
             const candidate = candidates[i];
@@ -380,24 +381,35 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
                 promptCacheKey: opts?.promptCacheKey ?? promptCacheKey
               });
               for await (const ev of stream) {
-                if (
-                  ((ev?.type === 'text_delta' || ev?.type === 'thinking_delta') && ev.delta) ||
-                  ev?.type === 'toolcall_delta'
-                ) {
-                  emittedAnyDelta = true;
+                if (ev?.type === 'text_delta' && ev.delta) {
+                  emittedTextDelta = true;
+                } else if (ev?.type === 'thinking_delta' && ev.delta) {
+                  emittedThinkingDelta = true;
+                } else if (ev?.type === 'stream_retry' && ev.resetThinking) {
+                  emittedThinkingDelta = false;
                 }
                 yield ev;
               }
               return;
             } catch (err) {
               if (
-                emittedAnyDelta ||
+                emittedTextDelta ||
                 isAbortError(err) ||
                 opts?.signal?.aborted ||
                 !isRetryableModelError(err) ||
                 i >= candidates.length - 1
               ) {
                 throw err;
+              }
+              if (emittedThinkingDelta) {
+                yield {
+                  type: 'stream_retry',
+                  attempt: i + 1,
+                  maxRetries: candidates.length - 1,
+                  reason: redactSecrets(formatRuntimeErrorMessage(err)),
+                  resetThinking: true
+                };
+                emittedThinkingDelta = false;
               }
               lastError = err;
             }
@@ -426,6 +438,9 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
       let expectedCallIds = new Set();
       /** @type {Array<any>} */
       let pendingToolResults = [];
+      let autoTitleTriggered = false;
+      /** @type {Promise<void> | null} */
+      let autoTitlePromise = null;
 
       const sanitizeMessageAttachments = (msg) => {
         if (msg?.role === 'user' && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
@@ -492,6 +507,15 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
           .catch((err) => {
             persistError = persistError || err;
           });
+        if (!autoTitleTriggered && msg?.role === 'user' && typeof runtime._scheduleAutoSessionTitle === 'function') {
+          autoTitleTriggered = true;
+          autoTitlePromise = runtime._scheduleAutoSessionTitle({
+            sessionId: state.sessionId,
+            state,
+            userText: effectiveText,
+            attachments: rawAttachments
+          });
+        }
       };
 
       // Defer persisting assistant messages that carry toolCalls until matching toolResults arrive,
@@ -559,6 +583,18 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
             type: 'message_update',
             role: event.role,
             assistantMessageEvent: event.assistantMessageEvent
+          });
+          return;
+        }
+
+        if (event.type === 'stream_retry') {
+          emit({
+            type: 'stream_retry',
+            round: event.round,
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            reason: redactSecrets(String(event.reason || '')),
+            resetThinking: Boolean(event.resetThinking)
           });
           return;
         }
@@ -809,6 +845,18 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
         }
       }
       emit({ type: 'agent_end', sessionId: state.sessionId, leafId, aborted: loopResult.aborted });
+
+      if (autoTitlePromise && !loopResult.aborted && !controller.signal.aborted && !state.abortedByReset) {
+        let titleWaitTimer = null;
+        await Promise.race([
+          autoTitlePromise,
+          new Promise((resolve) => {
+            titleWaitTimer = setTimeout(resolve, 1500);
+            titleWaitTimer.unref?.();
+          })
+        ]).catch(() => {});
+        if (titleWaitTimer) clearTimeout(titleWaitTimer);
+      }
 
       const donePayload = {
         answer,

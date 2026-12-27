@@ -12,8 +12,9 @@ export const META_PERMISSION_MODE_KEY = 'permission_mode';
 export const META_WEB_SEARCH_CONFIG_KEY = 'web_search_config';
 export const META_CDP_CONFIG_KEY = 'cdp_config';
 export const META_RUNTIME_SETTINGS_KEY = 'runtime_settings';
+export const DEFAULT_MAX_TOOL_ROUNDS = 0;
 export const MIN_MAX_TOOL_ROUNDS = 10;
-export const MAX_MAX_TOOL_ROUNDS = 200;
+export const MAX_MAX_TOOL_ROUNDS = 1000;
 export const MAX_EXEC_POLICY_RULES = 50;
 const MAX_EXEC_POLICY_PREFIX_ITEMS = 12;
 const MAX_EXEC_POLICY_REASON_LEN = 200;
@@ -105,10 +106,16 @@ export function normalizeThinkingLevel(value, fallback = 'off') {
   return VALID_THINKING_LEVELS.has(normalized) ? normalized : fallback;
 }
 
-export function clampMaxToolRounds(raw, fallback = 60) {
+export function clampMaxToolRounds(raw, fallback = DEFAULT_MAX_TOOL_ROUNDS) {
   const num = Number(raw);
-  if (!Number.isFinite(num)) return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(Number(fallback) || 60)));
-  return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(num)));
+  if (!Number.isFinite(num)) {
+    const fb = Number(fallback);
+    if (!Number.isFinite(fb) || fb <= 0) return 0;
+    return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, Math.round(fb)));
+  }
+  const rounded = Math.round(num);
+  if (rounded <= 0) return 0;
+  return Math.max(MIN_MAX_TOOL_ROUNDS, Math.min(MAX_MAX_TOOL_ROUNDS, rounded));
 }
 
 export function isLoopbackUrl(rawUrl) {
@@ -454,14 +461,14 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
       typeof patch.maxToolRounds === 'boolean' ||
       Array.isArray(patch.maxToolRounds)
     ) {
-      const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
+      const err = new Error(`maxToolRounds must be 0 (unlimited) or an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
       err.statusCode = 400;
       err.code = 'INVALID_MAX_TOOL_ROUNDS';
       throw err;
     }
     const n = Number(patch.maxToolRounds);
-    if (!Number.isFinite(n)) {
-      const err = new Error(`maxToolRounds must be an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
+    if (!Number.isFinite(n) || n < 0) {
+      const err = new Error(`maxToolRounds must be 0 (unlimited) or an integer between ${MIN_MAX_TOOL_ROUNDS} and ${MAX_MAX_TOOL_ROUNDS}.`);
       err.statusCode = 400;
       err.code = 'INVALID_MAX_TOOL_ROUNDS';
       throw err;

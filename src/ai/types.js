@@ -153,6 +153,7 @@
  *   | { type: 'thinking_delta', delta: string }
  *   | { type: 'toolcall_delta', index: number, id?: string, name?: string, argumentsDelta?: string }
  *   | { type: 'toolcall_done', index: number, toolCall: ToolCall }
+ *   | { type: 'stream_retry', attempt: number, maxRetries: number, reason: string, resetThinking?: boolean }
  *   | { type: 'error', message: string, code?: string }
  *   | { type: 'done', message: AssistantAgentMessage, responseId?: string }} ModelStreamEvent
  */

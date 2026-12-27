@@ -84,7 +84,7 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
     }
   });
 
-  it('validates, clamps (10..200), persists across reopen, and applies live maxToolRounds / deferredToolsEnabled settings', async () => {
+  it('validates, clamps (0 or 10..1000), persists across reopen, and applies live maxToolRounds / deferredToolsEnabled settings', async () => {
     const dir = await makeTempDir();
     const cfg = buildTempConfig(dir);
 
@@ -94,18 +94,18 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
     const baseUrl1 = await startTempServer(app1);
     cleanups.push(() => app1.close());
 
-    // Initial defaults + /api/health exposure
+    // Initial defaults + /api/health exposure (0 = unlimited)
     const initial = await fetchJson(`${baseUrl1}/api/runtime/settings`);
     assert.equal(initial.status, 200);
-    assert.equal(initial.body.maxToolRounds, 60);
+    assert.equal(initial.body.maxToolRounds, 0);
     assert.equal(initial.body.deferredToolsEnabled, true);
 
     const health1 = await fetchJson(`${baseUrl1}/api/health`);
     assert.equal(health1.status, 200);
-    assert.equal(health1.body.maxToolRounds, 60);
+    assert.equal(health1.body.maxToolRounds, 0);
     assert.equal(health1.body.deferredToolsEnabled, true);
 
-    // Clamping lower bound (5 -> 10) and upper bound (999 -> 200)
+    // Clamping lower bound (5 -> 10), upper bound (2500 -> 1000), and explicit unlimited (0 -> 0)
     const low = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -119,14 +119,31 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
     const high = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ maxToolRounds: 999 }),
+      body: JSON.stringify({ maxToolRounds: 2500 }),
     });
     assert.equal(high.status, 200);
     assert.equal(high.body.ok, true);
-    assert.equal(high.body.maxToolRounds, 200);
-    assert.equal(rt1.config.maxToolRounds, 200);
+    assert.equal(high.body.maxToolRounds, 1000);
+    assert.equal(rt1.config.maxToolRounds, 1000);
 
-    // Invalid types return 400
+    const unlimited = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxToolRounds: 0 }),
+    });
+    assert.equal(unlimited.status, 200);
+    assert.equal(unlimited.body.ok, true);
+    assert.equal(unlimited.body.maxToolRounds, 0);
+    assert.equal(rt1.config.maxToolRounds, 0);
+
+    // Negative and invalid types return 400
+    const negativeRounds = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxToolRounds: -1 }),
+    });
+    assert.equal(negativeRounds.status, 400);
+
     const badRounds = await fetchJson(`${baseUrl1}/api/runtime/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -270,7 +270,9 @@ function extractSessionMeta(historyPayload, sessions, sessionId) {
   };
 }
 
-function inferSessionTitle(history, sessions, sessionId) {
+function inferSessionTitle(history, sessions, sessionId, historyPayload = null) {
+  const payloadTitle = typeof historyPayload?.title === 'string' ? historyPayload.title.trim() : '';
+  if (payloadTitle && payloadTitle !== '新对话') return payloadTitle;
   const found = Array.isArray(sessions) ? sessions.find((s) => s && (s.sessionId || s.id) === sessionId) : null;
   if (found?.title) return found.title;
   if (Array.isArray(history)) {
@@ -765,6 +767,7 @@ function boot() {
   sidebar = initSidebar({
     onSelectSession: (id) => sessionController.loadSession(id),
     onNewSession: (opts) => sessionController.handleNewSession(opts),
+    onRenameSession: (sid, title) => sessionController.handleRenameSession(sid, title),
     onOpenFile: (path, line) => {
       setState({ rightOpen: true });
       inspector.setTab('preview');
@@ -966,10 +969,76 @@ function boot() {
 
   subscribe('sessionTitle', (title) => {
     const label = String(title || '新对话');
-    if (titleEl) titleEl.textContent = label;
+    if (titleEl) {
+      titleEl.textContent = label;
+      titleEl.title = `${label}（双击重命名）`;
+    }
     document.title = label && label !== '新对话'
       ? `${label} — Q`
       : 'Q';
+  });
+
+  let cancelTopbarTitleEdit = null;
+  if (titleEl) {
+    const initialTitleLabel = String(getState('sessionTitle') || titleEl.textContent || '新对话');
+    titleEl.title = `${initialTitleLabel}（双击重命名）`;
+    titleEl.addEventListener('dblclick', (event) => {
+      if (cancelTopbarTitleEdit) return;
+      const targetSessionId = getState('sessionId');
+      if (!targetSessionId) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const currentLabel = String(getState('sessionTitle') || titleEl.textContent || '新对话');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'topbar-title-input';
+      input.maxLength = 60;
+      input.value = currentLabel;
+      input.setAttribute('aria-label', '重命名当前会话');
+
+      titleEl.hidden = true;
+      titleEl.after(input);
+      input.focus();
+      input.select();
+
+      let committed = false;
+      const finish = async (save) => {
+        if (committed) return;
+        committed = true;
+        cancelTopbarTitleEdit = null;
+        const nextTitle = input.value.trim();
+        input.remove();
+        titleEl.hidden = false;
+        if (save && nextTitle && nextTitle !== currentLabel) {
+          await sessionController.handleRenameSession(targetSessionId, nextTitle);
+        }
+      };
+
+      cancelTopbarTitleEdit = () => {
+        void finish(false);
+      };
+
+      input.addEventListener('keydown', (ev) => {
+        if (ev.isComposing) return;
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void finish(true);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          void finish(false);
+        }
+      });
+      input.addEventListener('blur', () => {
+        void finish(true);
+      });
+    });
+  }
+
+  subscribe('sessionId', () => {
+    cancelTopbarTitleEdit?.();
   });
 
   subscribe('git', () => {
@@ -1238,7 +1307,7 @@ function boot() {
       patch.cdpStatus = normalizeCdpStatus(cdpRes.value);
     }
 
-    patch.sessionTitle = inferSessionTitle(history, sessions, sessionId);
+    patch.sessionTitle = inferSessionTitle(history, sessions, sessionId, historyPayload);
     setState(patch);
 
     if (history.length > 0) {

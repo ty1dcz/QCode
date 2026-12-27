@@ -256,6 +256,10 @@ export function initSessionController({
     const stats = statsRes.status === 'fulfilled' ? statsRes.value : null;
     const workData = workRes.status === 'fulfilled' ? workRes.value : null;
     const permData = permRes.status === 'fulfilled' ? permRes.value : null;
+    const payloadTitle = typeof historyPayload?.title === 'string' ? historyPayload.title.trim() : '';
+    const resolvedTitle = (payloadTitle && payloadTitle !== '新对话')
+      ? payloadTitle
+      : inferSessionTitle(history, getState('sessions'), nextSessionId, historyPayload);
 
     setState({
       history,
@@ -266,7 +270,7 @@ export function initSessionController({
       sessionMode: sessionMeta.mode,
       sessionWorkspaceId: sessionMeta.workspaceId,
       sessionWorkspaceName: sessionMeta.workspaceName,
-      sessionTitle: inferSessionTitle(history, getState('sessions'), nextSessionId),
+      sessionTitle: resolvedTitle,
       ...(permData?.mode ? { permissionMode: permData.mode } : {}),
       workMode: workData?.workMode || 'build',
       sessionTodos: Array.isArray(workData?.todos) ? workData.todos : [],
@@ -479,6 +483,45 @@ export function initSessionController({
     }
   }
 
+  async function handleRenameSession(sessionId, rawTitle) {
+    if (!sessionId) return null;
+    const trimmed = String(rawTitle ?? '').trim();
+    if (!trimmed) return null;
+    try {
+      const res = await api.renameSession(sessionId, trimmed);
+      const nextTitle = (typeof res?.title === 'string' && res.title.trim()) ? res.title.trim() : trimmed;
+      const nextTitleSource = res?.titleSource || 'manual';
+      const targetId = String(sessionId);
+      const currentSessions = getState('sessions');
+      const patch = {};
+      if (Array.isArray(currentSessions)) {
+        let changed = false;
+        const nextSessions = currentSessions.map((item) => {
+          if (!item || String(item.sessionId || item.id) !== targetId) return item;
+          changed = true;
+          return {
+            ...item,
+            title: nextTitle,
+            titleSource: nextTitleSource,
+          };
+        });
+        if (changed) {
+          patch.sessions = nextSessions;
+        }
+      }
+      if (targetId === String(getState('sessionId'))) {
+        patch.sessionTitle = nextTitle;
+      }
+      if (Object.keys(patch).length > 0) {
+        setState(patch);
+      }
+      return res;
+    } catch (err) {
+      showToast(`重命名失败：${err?.message || '未知错误'}`, 'error');
+      return null;
+    }
+  }
+
   async function handleFork(entryId) {
     const { sidebar, inspector } = getModules();
     const sessionId = getState('sessionId');
@@ -656,6 +699,41 @@ export function initSessionController({
         if (getState('rightOpen') && getState('rightTab') === 'context') {
           inspector?.refreshContextBreakdown?.();
         }
+        break;
+      }
+      case 'session_title': {
+        if (event.title) {
+          const targetId = event.sessionId ? String(event.sessionId) : String(getState('sessionId') || '');
+          const currentSessions = getState('sessions');
+          const patch = {};
+          if (Array.isArray(currentSessions) && targetId) {
+            let changed = false;
+            const nextSessions = currentSessions.map((item) => {
+              if (!item || String(item.sessionId || item.id) !== targetId) return item;
+              changed = true;
+              return {
+                ...item,
+                title: event.title,
+                ...(event.titleSource ? { titleSource: event.titleSource } : {}),
+              };
+            });
+            if (changed) {
+              patch.sessions = nextSessions;
+            }
+          }
+          if (!event.sessionId || String(event.sessionId) === String(getState('sessionId'))) {
+            patch.sessionTitle = event.title;
+          }
+          if (Object.keys(patch).length > 0) {
+            setState(patch);
+          }
+        }
+        break;
+      }
+      case 'stream_retry': {
+        const attempt = Number(event.attempt) || 1;
+        const maxRetries = Number(event.maxRetries) || 3;
+        composer?.setStatus(`连接中断，正在自动重试 (${attempt}/${maxRetries})…`);
         break;
       }
       case 'error':
@@ -844,9 +922,11 @@ export function initSessionController({
       ? { role: 'user', content: text, attachments: safeAttachments }
       : { role: 'user', content: text };
     const fallbackTitle = text || safeAttachments[0]?.name || '新对话';
+    const currentTitle = String(getState('sessionTitle') || '').trim();
+    const shouldInferFallbackTitle = prevHistory.length === 0 && (!currentTitle || currentTitle === '新对话');
     setState({
       history: [...prevHistory, userItem],
-      sessionTitle: prevHistory.length === 0
+      sessionTitle: shouldInferFallbackTitle
         ? inferSessionTitle([{ role: 'user', content: fallbackTitle }], [], sessionId)
         : getState('sessionTitle'),
     });
@@ -973,6 +1053,7 @@ export function initSessionController({
     handleCompactSession,
     handleBranch,
     handleFork,
+    handleRenameSession,
     handleRollbackCheckpoint,
     handleRevertCheckpointHunk,
     handleQueue,

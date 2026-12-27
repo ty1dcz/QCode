@@ -2,14 +2,19 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SessionTree } from './session-tree.js';
+import { SessionTree, normalizeTitleSource } from './session-tree.js';
+import {
+  DEFAULT_SESSION_TITLE,
+  MAX_SESSION_TITLE_LEN,
+  normalizeManualTitle
+} from './session-title.js';
 import {
   escapeLikePattern,
   extractEntrySearchText,
   openAppDatabase
 } from './sqlite-db.js';
 
-const DEFAULT_TITLE = '新对话';
+const DEFAULT_TITLE = DEFAULT_SESSION_TITLE;
 const INTERRUPTED_MESSAGE = '服务重启导致渲染中断，可重试继续';
 const MAX_MEMORY_CONTENT_CHARS = 8000;
 const MAX_MEMORY_KEY_CHARS = 120;
@@ -316,7 +321,7 @@ export class SqliteSessionStore {
     const id = String(sessionId);
     const { db } = this._ensureDb();
     const sessionRow = db
-      .prepare('SELECT id, created_at, cwd, parent_session_id, leaf_id, mode, workspace_id FROM sessions WHERE id = ?')
+      .prepare('SELECT id, created_at, cwd, parent_session_id, title, title_source, leaf_id, mode, workspace_id FROM sessions WHERE id = ?')
       .get(id);
 
     if (!sessionRow) {
@@ -330,6 +335,12 @@ export class SqliteSessionStore {
     const mode = normalizeSessionMode(sessionRow.mode);
     const workspaceId = normalizeWorkspaceId(sessionRow.workspace_id, mode);
     const cwd = mode === 'chat' ? '' : (sessionRow.cwd || this.cwd);
+    const titleSource = normalizeTitleSource(sessionRow.title_source);
+    const storedTitle = typeof sessionRow.title === 'string' ? sessionRow.title.trim() : '';
+    const hasExplicitTitle =
+      (titleSource === 'llm' || titleSource === 'manual') &&
+      Boolean(storedTitle) &&
+      storedTitle !== DEFAULT_TITLE;
 
     const header = {
       type: 'session',
@@ -339,7 +350,8 @@ export class SqliteSessionStore {
       cwd,
       mode,
       workspaceId,
-      ...(sessionRow.parent_session_id ? { parentSessionId: sessionRow.parent_session_id } : {})
+      ...(sessionRow.parent_session_id ? { parentSessionId: sessionRow.parent_session_id } : {}),
+      ...(hasExplicitTitle ? { title: storedTitle, titleSource } : {})
     };
 
     const lines = [JSON.stringify(header), ...entryRows.map((row) => row.payload_json)];
@@ -361,7 +373,11 @@ export class SqliteSessionStore {
     const header = tree.getHeader();
     const sessionId = String(header.id);
     const now = new Date().toISOString();
-    const title = tree.getTitle() || DEFAULT_TITLE;
+    const derivedTitle = tree.getTitle() || DEFAULT_TITLE;
+    const incomingTitleSource = normalizeTitleSource(header.titleSource);
+    const incomingHeaderTitle = typeof header.title === 'string'
+      ? normalizeManualTitle(header.title, MAX_SESSION_TITLE_LEN)
+      : '';
     const leafId = tree.getLeafId() ?? null;
     const entries = Array.isArray(tree.entries) ? tree.entries : [];
 
@@ -370,15 +386,35 @@ export class SqliteSessionStore {
     const cwd = mode === 'chat' ? '' : (header.cwd || this.cwd);
 
     runInTransaction(db, () => {
+      const existingRow = db
+        .prepare('SELECT title, title_source FROM sessions WHERE id = ?')
+        .get(sessionId);
+      const existingTitleSource = normalizeTitleSource(existingRow?.title_source);
+      const existingTitle = typeof existingRow?.title === 'string' ? existingRow.title.trim() : '';
+
+      let title = derivedTitle;
+      let titleSource = 'auto';
+      if ((incomingTitleSource === 'llm' || incomingTitleSource === 'manual') && incomingHeaderTitle) {
+        title = incomingHeaderTitle;
+        titleSource = incomingTitleSource;
+      } else if (
+        (existingTitleSource === 'llm' || existingTitleSource === 'manual') &&
+        existingTitle
+      ) {
+        title = existingTitle;
+        titleSource = existingTitleSource;
+      }
+
       db.prepare(`
-        INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, leaf_id, entry_count, mode, workspace_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, title_source, leaf_id, entry_count, mode, workspace_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           created_at = excluded.created_at,
           updated_at = excluded.updated_at,
           cwd = excluded.cwd,
           parent_session_id = excluded.parent_session_id,
           title = excluded.title,
+          title_source = excluded.title_source,
           leaf_id = excluded.leaf_id,
           entry_count = excluded.entry_count,
           mode = excluded.mode,
@@ -390,6 +426,7 @@ export class SqliteSessionStore {
         cwd,
         header.parentSessionId ?? null,
         title,
+        titleSource,
         leafId,
         entries.length,
         mode,
@@ -450,7 +487,7 @@ export class SqliteSessionStore {
 
     runInTransaction(db, () => {
       let existing = db
-        .prepare('SELECT id, title, leaf_id FROM sessions WHERE id = ?')
+        .prepare('SELECT id, title, title_source, leaf_id FROM sessions WHERE id = ?')
         .get(id);
 
       if (!existing) {
@@ -458,21 +495,31 @@ export class SqliteSessionStore {
         const mode = normalizeSessionMode(header.mode);
         const workspaceId = normalizeWorkspaceId(header.workspaceId, mode);
         const cwd = mode === 'chat' ? '' : (header.cwd || this.cwd);
+        const headerTitleSource = normalizeTitleSource(header.titleSource);
+        const headerTitle = typeof header.title === 'string'
+          ? normalizeManualTitle(header.title, MAX_SESSION_TITLE_LEN)
+          : '';
+        const hasExplicitHeaderTitle =
+          (headerTitleSource === 'llm' || headerTitleSource === 'manual') && Boolean(headerTitle);
+        const initialTitle = hasExplicitHeaderTitle ? headerTitle : DEFAULT_TITLE;
+        const initialTitleSource = hasExplicitHeaderTitle ? headerTitleSource : 'auto';
+
         db.prepare(`
-          INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, leaf_id, entry_count, mode, workspace_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+          INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, title_source, leaf_id, entry_count, mode, workspace_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         `).run(
           id,
           header.createdAt || now,
           now,
           cwd,
           header.parentSessionId ?? null,
-          DEFAULT_TITLE,
+          initialTitle,
+          initialTitleSource,
           null,
           mode,
           workspaceId
         );
-        existing = { id, title: DEFAULT_TITLE, leaf_id: null };
+        existing = { id, title: initialTitle, title_source: initialTitleSource, leaf_id: null };
       }
 
       const seqRow = db
@@ -509,24 +556,72 @@ export class SqliteSessionStore {
         .get(id);
       const entryCount = Number(countRow?.cnt) || 0;
       const nextLeafId = entry.type === 'label' ? (existing.leaf_id ?? null) : entryId;
+      const existingTitleSource = normalizeTitleSource(existing.title_source);
       let nextTitle = existing.title || DEFAULT_TITLE;
-      if (!nextTitle || nextTitle === DEFAULT_TITLE) {
+      if (existingTitleSource === 'auto' && (!nextTitle || nextTitle === DEFAULT_TITLE)) {
         const derived = deriveTitleFromEntry(entry);
         if (derived) nextTitle = derived;
       }
 
       db.prepare(`
         UPDATE sessions
-        SET updated_at = ?, leaf_id = ?, entry_count = ?, title = ?
+        SET updated_at = ?, leaf_id = ?, entry_count = ?, title = ?, title_source = ?
         WHERE id = ?
-      `).run(now, nextLeafId, entryCount, nextTitle, id);
+      `).run(now, nextLeafId, entryCount, nextTitle, existingTitleSource, id);
+    });
+  }
+
+  /**
+   * Update a session's title and title source without changing `updated_at`.
+   * @param {string} sessionId
+   * @param {string} title
+   * @param {{ source?: 'auto' | 'llm' | 'manual', onlyIfAuto?: boolean }} [options]
+   * @returns {Promise<{ updated: boolean, sessionId: string, title?: string, titleSource?: 'auto' | 'llm' | 'manual', reason?: 'not_found' | 'locked' }>}
+   */
+  async updateTitle(sessionId, title, { source = 'manual', onlyIfAuto = false } = {}) {
+    const cleanTitle = normalizeManualTitle(title, MAX_SESSION_TITLE_LEN);
+    if (!cleanTitle) {
+      throw new Error('Session title cannot be empty.');
+    }
+    const safeSource = normalizeTitleSource(source);
+    const id = String(sessionId);
+    const { db } = this._ensureDb();
+
+    return runInTransaction(db, () => {
+      const row = db
+        .prepare('SELECT id, title, title_source FROM sessions WHERE id = ?')
+        .get(id);
+      if (!row) {
+        return { updated: false, sessionId: id, reason: 'not_found' };
+      }
+      const currentSource = normalizeTitleSource(row.title_source);
+      if (onlyIfAuto && currentSource !== 'auto') {
+        return {
+          updated: false,
+          sessionId: id,
+          title: row.title || DEFAULT_TITLE,
+          titleSource: currentSource,
+          reason: 'locked'
+        };
+      }
+      db.prepare('UPDATE sessions SET title = ?, title_source = ? WHERE id = ?').run(
+        cleanTitle,
+        safeSource,
+        id
+      );
+      return {
+        updated: true,
+        sessionId: id,
+        title: cleanTitle,
+        titleSource: safeSource
+      };
     });
   }
 
   /**
    * @param {number} [limit]
    * @param {{ mode?: 'all' | 'chat' | 'project', workspaceId?: string }} [filter]
-   * @returns {Promise<Array<{ sessionId: string, title: string, updatedAt: string, leafId: string | null, entryCount: number, mode: 'chat' | 'project', workspaceId: string | null, cwd: string }>>}
+   * @returns {Promise<Array<{ sessionId: string, title: string, titleSource: 'auto' | 'llm' | 'manual', updatedAt: string, leafId: string | null, entryCount: number, mode: 'chat' | 'project', workspaceId: string | null, cwd: string }>>}
    */
   async listSessions(limit = 50, filter = {}) {
     const { db } = this._ensureDb();
@@ -547,7 +642,7 @@ export class SqliteSessionStore {
     }
 
     let sql = `
-      SELECT id, title, updated_at, leaf_id, entry_count, mode, workspace_id, cwd
+      SELECT id, title, title_source, updated_at, leaf_id, entry_count, mode, workspace_id, cwd
       FROM sessions
     `;
     if (where.length > 0) {
@@ -564,6 +659,7 @@ export class SqliteSessionStore {
       return {
         sessionId: row.id,
         title: row.title || DEFAULT_TITLE,
+        titleSource: normalizeTitleSource(row.title_source),
         updatedAt: row.updated_at,
         leafId: row.leaf_id ?? null,
         entryCount: Number(row.entry_count) || 0,

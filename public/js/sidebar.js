@@ -277,6 +277,14 @@ const ICONS = {
       ],
       13
     ),
+  pencil: () =>
+    createSvgIcon(
+      [
+        { d: 'M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z' },
+        { d: 'm15 5 4 4' },
+      ],
+      13
+    ),
   fork: () =>
     createSvgIcon(
       [
@@ -567,7 +575,8 @@ function appendHighlightedSnippet(container, text, query) {
  * Initialize Activity Bar and all 5 Left Dock panels.
  * @param {object} [callbacks]
  * @param {(sessionId: string, title?: string) => void | Promise<void>} [callbacks.onSelectSession]
- * @param {() => void | Promise<void>} [callbacks.onNewSession]
+ * @param {(opts?: object) => void | Promise<void>} [callbacks.onNewSession]
+ * @param {(sessionId: string, title: string) => any | Promise<any>} [callbacks.onRenameSession]
  * @param {(path: string, line?: number) => void | Promise<void>} [callbacks.onOpenFile]
  * @param {(path: string) => void | Promise<void>} [callbacks.onOpenDiff]
  * @param {(skill: object) => void | Promise<void>} [callbacks.onOpenSkill]
@@ -577,6 +586,7 @@ function appendHighlightedSnippet(container, text, query) {
 export function initSidebar({
   onSelectSession,
   onNewSession,
+  onRenameSession,
   onOpenFile,
   onOpenDiff,
   onOpenSkill,
@@ -607,6 +617,7 @@ export function initSidebar({
   let sessionSearchAbort = null;
   let confirmingDeleteId = null;
   let confirmingDeleteTimer = null;
+  let editingSessionId = null;
 
   let memoryOpen = false;
   let memoryLoaded = false;
@@ -806,6 +817,7 @@ export function initSidebar({
   newChatBtn.title = '新建独立聊天（不绑定项目，记录永久保留）';
   newChatBtn.append(ICONS.plus(), el('span', '', '聊天'));
   newChatBtn.addEventListener('click', () => {
+    editingSessionId = null;
     onNewSession?.({ mode: 'chat' });
   });
 
@@ -814,6 +826,7 @@ export function initSidebar({
   newProjectBtn.title = '在当前项目空间新建对话（含文件/终端/Git 工具）';
   newProjectBtn.append(ICONS.plus(), el('span', '', '项目对话'));
   newProjectBtn.addEventListener('click', () => {
+    editingSessionId = null;
     onNewSession?.({ mode: 'project' });
   });
 
@@ -1200,6 +1213,7 @@ export function initSidebar({
     const sid = session?.sessionId;
     if (!sid) return null;
     const isActive = sid === activeId;
+    const isEditing = editingSessionId === sid;
     const titleText = session?.title || '新对话';
     const entryCount =
       typeof session?.entryCount === 'number'
@@ -1208,21 +1222,87 @@ export function initSidebar({
           ? session.messageCount
           : null;
 
-    const row = el('div', `session-item${isActive ? ' is-active' : ''}`);
+    const row = el('div', `session-item${isActive ? ' is-active' : ''}${isEditing ? ' is-editing' : ''}`);
     row.dataset.sessionId = sid;
 
-    const mainBtn = el('button', 'session-item-main');
-    mainBtn.type = 'button';
-    mainBtn.title = titleText;
-    mainBtn.addEventListener('click', () => {
+    const startInlineRename = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       clearDeleteConfirm();
-      onSelectSession?.(sid, titleText);
-    });
+      editingSessionId = sid;
+      renderSessions(getState('sessions'));
+    };
+
+    const mainEl = isEditing
+      ? el('div', 'session-item-main is-editing')
+      : el('button', 'session-item-main');
+    if (!isEditing) {
+      mainEl.type = 'button';
+      mainEl.title = `${titleText}（双击重命名）`;
+      mainEl.addEventListener('click', () => {
+        clearDeleteConfirm();
+        editingSessionId = null;
+        onSelectSession?.(sid, titleText);
+      });
+      mainEl.addEventListener('dblclick', startInlineRename);
+    }
 
     const titleRow = el('div', 'session-item-title-row');
     const dot = el('span', 'session-item-dot');
-    const titleSpan = el('span', 'session-item-title', titleText);
-    titleRow.append(dot, titleSpan);
+    if (isEditing) {
+      const input = el('input', 'session-title-input');
+      input.type = 'text';
+      input.maxLength = 60;
+      input.value = titleText;
+      input.setAttribute('aria-label', '重命名会话');
+
+      let committed = false;
+      const finishEdit = async (save) => {
+        if (committed) return;
+        committed = true;
+        const nextTitle = input.value.trim();
+        editingSessionId = null;
+        if (save && nextTitle && nextTitle !== titleText) {
+          input.disabled = true;
+          try {
+            await onRenameSession?.(sid, nextTitle);
+          } finally {
+            renderSessions(getState('sessions'));
+          }
+        } else {
+          renderSessions(getState('sessions'));
+        }
+      };
+
+      input.addEventListener('click', (e) => e.stopPropagation());
+      input.addEventListener('dblclick', (e) => e.stopPropagation());
+      input.addEventListener('keydown', (e) => {
+        if (e.isComposing) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          void finishEdit(true);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          void finishEdit(false);
+        }
+      });
+      input.addEventListener('blur', () => {
+        void finishEdit(true);
+      });
+
+      titleRow.append(dot, input);
+      queueMicrotask(() => {
+        if (input.isConnected) {
+          input.focus();
+          input.select();
+        }
+      });
+    } else {
+      const titleSpan = el('span', 'session-item-title', titleText);
+      titleRow.append(dot, titleSpan);
+    }
 
     const metaRow = el('div', 'session-item-meta');
     const timeText = formatSessionTimestamp(session?.updatedAt || session?.createdAt, bucketLabel);
@@ -1236,9 +1316,16 @@ export function initSidebar({
       metaRow.appendChild(el('span', 'session-entry-badge tabular-nums', `${entryCount}`));
     }
 
-    mainBtn.append(titleRow, metaRow);
+    mainEl.append(titleRow, metaRow);
 
     const actions = el('div', 'session-item-actions');
+
+    const renameBtn = el('button', 'row-action-btn');
+    renameBtn.type = 'button';
+    renameBtn.title = '重命名会话';
+    renameBtn.setAttribute('aria-label', `重命名会话 ${titleText}`);
+    renameBtn.appendChild(ICONS.pencil());
+    renameBtn.addEventListener('click', startInlineRename);
 
     const canFork = Boolean(session?.leafId);
     const forkBtn = el('button', 'row-action-btn');
@@ -1270,6 +1357,7 @@ export function initSidebar({
     delBtn.appendChild(ICONS.trash());
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      editingSessionId = null;
       if (confirmingDeleteId !== sid) {
         clearDeleteConfirm();
         confirmingDeleteId = sid;
@@ -1304,8 +1392,8 @@ export function initSidebar({
       }
     });
 
-    actions.append(forkBtn, delBtn);
-    row.append(mainBtn, actions);
+    actions.append(renameBtn, forkBtn, delBtn);
+    row.append(mainEl, actions);
     return row;
   }
 
@@ -1338,6 +1426,10 @@ export function initSidebar({
         : filterMode === 'project'
           ? textFiltered.filter((s) => isSessionInActiveProject(s, wsInfo))
           : textFiltered;
+
+    if (editingSessionId && !filtered.some((s) => s?.sessionId === editingSessionId)) {
+      editingSessionId = null;
+    }
 
     if (!filtered.length) {
       let msg = '暂无历史会话，点击上方新建聊天或项目对话';
@@ -1466,6 +1558,7 @@ export function initSidebar({
           itemBtn.title = `${titleText}`;
           itemBtn.addEventListener('click', () => {
             clearDeleteConfirm();
+            editingSessionId = null;
             onSelectSession?.(sid, titleText);
           });
 
@@ -2410,6 +2503,10 @@ export function initSidebar({
     if (getState('leftOpen')) {
       ensureViewLoaded(getState('activeView'));
     }
+  });
+
+  subscribe(['sessionId', 'sessionFilterMode'], () => {
+    editingSessionId = null;
   });
 
   subscribe(['sessions', 'sessionId', 'sessionFilterMode'], () => {

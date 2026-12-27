@@ -364,13 +364,13 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   }
 
   let runtimeSettings = {
-    maxToolRounds: 60,
+    maxToolRounds: 0,
     deferredToolsEnabled: true,
     apiProtocol: 'chat_completions',
     execPolicyRules: [],
   };
   let runtimeDraft = {
-    maxToolRounds: '60',
+    maxToolRounds: '0',
     deferredToolsEnabled: true,
     apiProtocol: 'chat_completions',
   };
@@ -389,7 +389,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   function syncRuntimeDraft(data) {
     if (!data || typeof data !== 'object') return;
     const maxRounds = Number(data.maxToolRounds);
-    const normalizedRounds = Number.isFinite(maxRounds) ? Math.round(maxRounds) : 60;
+    const normalizedRounds = Number.isFinite(maxRounds) && maxRounds >= 0 ? Math.round(maxRounds) : 0;
     const deferred = data.deferredToolsEnabled !== false;
     const apiProtocol = data.apiProtocol !== undefined
       ? normalizeApiProtocol(data.apiProtocol)
@@ -1576,16 +1576,16 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
     const roundsRow = createEl('div', 'runtime-settings-row');
     const roundsLabel = createEl('label', 'runtime-settings-field');
-    roundsLabel.appendChild(createEl('span', '', '单轮最大工具轮数'));
+    roundsLabel.appendChild(createEl('span', '', '单轮最大工具轮数（0 为不限）'));
     const roundsInputGroup = createEl('div', 'runtime-settings-input-group');
     const roundsInput = createEl('input', 'runtime-settings-number');
     roundsInput.type = 'number';
-    roundsInput.min = '10';
-    roundsInput.max = '200';
+    roundsInput.min = '0';
+    roundsInput.max = '1000';
     roundsInput.step = '1';
     roundsInput.disabled = runtimeBusy;
     roundsInput.value = String(runtimeDraft.maxToolRounds);
-    roundsInput.setAttribute('aria-label', '单轮最大工具轮数 (10-200)');
+    roundsInput.setAttribute('aria-label', '单轮最大工具轮数 (0 为不限，或 10-1000)');
     roundsInput.addEventListener('input', () => {
       runtimeDraft.maxToolRounds = roundsInput.value;
       runtimeDraftDirty = true;
@@ -1596,8 +1596,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     saveRoundsBtn.disabled = runtimeBusy;
     saveRoundsBtn.addEventListener('click', async () => {
       const parsed = Number(runtimeDraft.maxToolRounds);
-      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 10 || parsed > 200) {
-        runtimeMessage = '请输入 10–200 之间的整数轮数。';
+      if (
+        !Number.isFinite(parsed) ||
+        !Number.isInteger(parsed) ||
+        (parsed !== 0 && (parsed < 10 || parsed > 1000))
+      ) {
+        runtimeMessage = '请输入 0（不限轮数）或 10–1000 之间的整数轮数。';
         runtimeMessageIsError = true;
         renderSettings();
         return;
@@ -1615,7 +1619,9 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           apiProtocol: runtimeSettings.apiProtocol,
           execPolicyRules: runtimeSettings.execPolicyRules,
         });
-        runtimeMessage = `已保存：单轮最大工具轮数 ${runtimeSettings.maxToolRounds}`;
+        runtimeMessage = runtimeSettings.maxToolRounds === 0
+          ? '已保存：单轮最大工具轮数 不限'
+          : `已保存：单轮最大工具轮数 ${runtimeSettings.maxToolRounds}`;
         runtimeMessageIsError = false;
         showToast(runtimeMessage, 'success', 1800);
       } catch (err) {

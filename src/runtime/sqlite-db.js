@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   cwd TEXT NOT NULL,
   parent_session_id TEXT,
   title TEXT NOT NULL DEFAULT '新对话',
+  title_source TEXT NOT NULL DEFAULT 'auto',
   leaf_id TEXT,
   entry_count INTEGER NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'project',
@@ -317,6 +318,9 @@ export function openAppDatabase({ dbPath, workspaceRoot = process.cwd() } = {}) 
   }
   if (!sessionColumns.has('workspace_id')) {
     db.exec('ALTER TABLE sessions ADD COLUMN workspace_id TEXT;');
+  }
+  if (!sessionColumns.has('title_source')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'auto';");
   }
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_sessions_mode_ws ON sessions (mode, workspace_id, updated_at DESC);'
