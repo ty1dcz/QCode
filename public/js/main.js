@@ -331,10 +331,10 @@ function formatHelpMarkdown() {
     '| `/tools` | 打开左侧工具、技能与上下文面板 |',
     '| `/skills` | 打开右侧上下文与技能详情面板 |',
     '| `/terminal` | 切换底部集成终端 |',
-    '| `/settings` | 打开设置与运行环境面板 |',
+    '| `/settings [tab]` | 打开设置面板（支持 `general`/`runtime`/`mcp`/`cdp`/`search`/`automation`/`usage`/`updates`/`shortcuts` 直达） |',
     '| `/help` | 显示当前帮助信息 |',
     '',
-    '常用快捷键：`Ctrl+K` 命令面板 · `Ctrl+N` 新建对话 · `Ctrl+B` 左侧栏 · `Ctrl+J` 终端 · `Ctrl+I` 检视器 · `Esc` 关闭浮层',
+    '常用快捷键：`Ctrl+K` 命令面板 · `Ctrl+,` 设置 · `Ctrl+N` 新建对话 · `Ctrl+B` 左侧栏 · `Ctrl+J` 终端 · `Ctrl+I` 检视器 · `Esc` 关闭浮层',
   ].join('\n');
 }
 
@@ -633,7 +633,7 @@ function boot() {
       if (getState('paletteOpen')) overlays?.closePalette?.({ restoreFocus: false });
       if (getState('settingsOpen')) overlays?.closeSettings?.();
     },
-    onOpenCdpModal: () => settingsModals?.openCdpModal(),
+    onOpenCdpModal: () => overlays?.openSettings({ tab: 'cdp' }),
     onRollbackCheckpoint: (checkpointId) => sessionController.handleRollbackCheckpoint(checkpointId),
     onRevertCheckpointHunk: (params) => sessionController.handleRevertCheckpointHunk(params),
   });
@@ -800,6 +800,13 @@ function boot() {
   terminal = initTerminal();
 
   overlays = initOverlays({
+    settingsPanels: {
+      mcp: agentModals.mountMcpPanel,
+      cdp: settingsModals.mountCdpPanel,
+      search: settingsModals.mountSearchConfigPanel,
+      automation: settingsModals.mountAutomationPanel,
+      usage: settingsModals.mountUsagePanel,
+    },
     actions: {
       newChat: () => sessionController.handleNewSession(),
       compact: () => sessionController.handleCompactSession(),
@@ -841,6 +848,8 @@ function boot() {
         terminal.runCommand('npm.cmd test');
       },
       openSettings: () => overlays.openSettings(),
+      openRuntimeSettings: () => overlays.openSettings({ tab: 'runtime' }),
+      openShortcuts: () => overlays.openSettings({ tab: 'shortcuts' }),
       switchPermissionMode: () => agentModals.cyclePermissionMode(),
       setPermissionMode: (mode) => agentModals.changePermissionMode(mode),
       toggleWorkMode: () => agentModals.toggleWorkMode(),
@@ -854,11 +863,11 @@ function boot() {
           }
         },
       }).openWorktreeModal(),
-      openMcpServers: () => agentModals.openMcpModal(),
-      openCdp: () => settingsModals.openCdpModal(),
-      openUsage: () => settingsModals.openUsageModal(),
-      openSearchConfig: () => settingsModals.openSearchConfigModal(),
-      openAutomation: () => settingsModals.openAutomationModal(),
+      openMcpServers: () => overlays.openSettings({ tab: 'mcp' }),
+      openCdp: () => overlays.openSettings({ tab: 'cdp' }),
+      openUsage: () => overlays.openSettings({ tab: 'usage' }),
+      openSearchConfig: () => overlays.openSettings({ tab: 'search' }),
+      openAutomation: () => overlays.openSettings({ tab: 'automation' }),
       openModelConfig: () => {
         setTimeout(() => modelPopover.open({ expandConfig: true }), 0);
       },
@@ -882,6 +891,12 @@ function boot() {
     onBeforeOpenPalette: () => {
       workspacePopover?.close();
       agentModals?.closePermissionPopover();
+    },
+    onBeforeOpenSettings: () => {
+      workspacePopover?.close();
+      modelPopover?.close();
+      agentModals?.closePermissionPopover();
+      agentModals?.closeAgentModal();
     },
   });
 
@@ -1156,6 +1171,10 @@ function boot() {
     if (key === 'k' && !event.shiftKey) {
       event.preventDefault();
       overlays.togglePalette();
+    } else if (key === ',' && !event.shiftKey) {
+      event.preventDefault();
+      if (getState('settingsOpen')) overlays.closeSettings();
+      else overlays.openSettings();
     } else if (key === 'n' && !event.shiftKey) {
       event.preventDefault();
       sessionController.handleNewSession();

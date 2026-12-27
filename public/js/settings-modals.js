@@ -43,19 +43,19 @@ export function initSettingsModals({
     return wrap;
   }
 
-  function openUsageModal() {
+  function mountUsagePanel(container, { isActive = null } = {}) {
+    let destroyed = false;
     let days = 30;
     let currentSessionOnly = false;
     let usageData = null;
     let metaData = null;
     let selectedModel = getState('health')?.model || '';
     let requestSeq = 0;
+    const isAlive = () => !destroyed && (typeof isActive === 'function' ? Boolean(isActive()) : container.isConnected);
 
-    const modal = openAgentModal({
-      id: 'usage-modal-overlay',
-      title: '用量与模型配置',
-      type: 'usage',
-    });
+    const panel = document.createElement('div');
+    panel.className = 'settings-mounted-panel';
+    panel.dataset.panel = 'usage';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'agent-modal-toolbar';
@@ -208,10 +208,48 @@ export function initSettingsModals({
     thinkLabel.append(thinkCheck, thinkText);
     checksRow.append(visionLabel, thinkLabel);
 
+    const ctxField = makeModalField('上下文窗口 (Tokens)', ctxInput);
+    const ctxPresetRow = document.createElement('div');
+    ctxPresetRow.className = 'ctx-preset-row';
+    const CTX_PRESETS = [
+      { label: '128k', value: 128000 },
+      { label: '200k', value: 200000 },
+      { label: '512k', value: 512000 },
+      { label: '1M', value: 1048576 },
+    ];
+    const ctxPresetBtns = [];
+    const syncCtxPresetActive = () => {
+      const raw = ctxInput.value.trim();
+      const curVal = raw ? Number(raw) : NaN;
+      for (const { btn, value } of ctxPresetBtns) {
+        const active = Number.isFinite(curVal) && curVal === value;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+    };
+    for (const preset of CTX_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ctx-preset-btn';
+      btn.textContent = preset.label;
+      btn.title = `${preset.value.toLocaleString('en-US')} tokens`;
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        ctxInput.value = String(preset.value);
+        syncCtxPresetActive();
+      });
+      ctxPresetBtns.push({ btn, value: preset.value });
+      ctxPresetRow.appendChild(btn);
+    }
+    ctxField.appendChild(ctxPresetRow);
+    ctxInput.addEventListener('input', syncCtxPresetActive);
+    ctxInput.addEventListener('change', syncCtxPresetActive);
+
     editorGrid.append(
       makeModalField('选择已知模型', modelPickList),
       makeModalField('模型 ID *', modelInput),
-      makeModalField('上下文窗口 (Tokens)', ctxInput),
+      ctxField,
       makeModalField('输入单价 ($/1M)', inPriceInput),
       makeModalField('输出单价 ($/1M)', outPriceInput),
       makeModalField('缓存单价 ($/1M)', cachedPriceInput),
@@ -223,11 +261,12 @@ export function initSettingsModals({
     const saveMetaBtn = document.createElement('button');
     saveMetaBtn.type = 'submit';
     saveMetaBtn.className = 'inline-card-btn is-primary';
-    saveMetaBtn.textContent = '保存';
+    saveMetaBtn.textContent = '保存配置';
     editorActions.appendChild(saveMetaBtn);
 
     editorForm.append(editorHead, editorGrid, checksRow, editorActions);
-    modal.body.append(toolbar, summaryGrid, bySourceSection, byModelSection, byDaySection, editorForm);
+    panel.append(toolbar, summaryGrid, bySourceSection, byModelSection, byDaySection, editorForm);
+    container.appendChild(panel);
 
     const findMetaForModel = (name) => {
       const target = String(name || '').trim().toLowerCase();
@@ -281,6 +320,7 @@ export function initSettingsModals({
       const info = findMetaForModel(modelName);
       if (!info) return;
       ctxInput.value = info.contextWindowTokens != null ? String(info.contextWindowTokens) : '';
+      syncCtxPresetActive();
       visionCheck.checked = Boolean(info.supportsVision);
       thinkCheck.checked = Boolean(info.supportsThinking);
       inPriceInput.value = info.inputPricePer1M != null ? String(info.inputPricePer1M) : '';
@@ -297,6 +337,26 @@ export function initSettingsModals({
         editorStatusPill.className = 'agent-status-pill';
         editorStatusPill.textContent = '默认配置';
       }
+    };
+
+    const syncByModelRowSelection = () => {
+      const target = String(selectedModel || '').trim().toLowerCase();
+      for (const tr of byModelContainer.querySelectorAll('tbody tr[data-model]')) {
+        const rowModel = String(tr.dataset.model || '').trim().toLowerCase();
+        tr.classList.toggle('is-selected', Boolean(target && rowModel === target));
+      }
+    };
+
+    const selectModelRow = (modelName) => {
+      const nextModel = String(modelName || '').trim();
+      if (!nextModel) return;
+      selectedModel = nextModel;
+      modelInput.value = selectedModel;
+      populateModelSelect();
+      modelPickList.value = selectedModel;
+      hydrateEditorFields(selectedModel);
+      syncByModelRowSelection();
+      editorForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     };
 
     const populateModelSelect = () => {
@@ -319,7 +379,7 @@ export function initSettingsModals({
     };
 
     const renderUsage = () => {
-      if (!modal.isOpen()) return;
+      if (!isAlive()) return;
       const totals = usageData?.totals || {
         calls: 0,
         promptTokens: 0,
@@ -336,13 +396,23 @@ export function initSettingsModals({
         ? `部分估算 · ${Number(totals.unpricedCalls || 0)} 次调用未配置单价`
         : '';
 
+      const hasPricedCost =
+        totals.estimatedCostUsd !== null &&
+        totals.estimatedCostUsd !== undefined &&
+        Number.isFinite(Number(totals.estimatedCostUsd));
+
+      const cacheHitNote =
+        Number(totals.promptTokens) > 0 && Number(totals.cachedTokens) > 0
+          ? `命中率 ${Math.min(100, (Number(totals.cachedTokens) / Number(totals.promptTokens)) * 100).toFixed(1)}%`
+          : '';
+
       summaryGrid.textContent = '';
       const cards = [
         { label: '总调用', value: String(totals.calls || 0) },
         { label: '输入 Tokens', value: formatCompactInt(totals.promptTokens), title: `${Number(totals.promptTokens || 0).toLocaleString('en-US')} tokens` },
         { label: '输出 Tokens', value: formatCompactInt(totals.completionTokens), title: `${Number(totals.completionTokens || 0).toLocaleString('en-US')} tokens` },
-        { label: '缓存命中', value: formatCompactInt(totals.cachedTokens), title: `${Number(totals.cachedTokens || 0).toLocaleString('en-US')} tokens` },
-        { label: '估算费用 (USD)', value: formatUsd(totals.estimatedCostUsd), note: partialPricingNote },
+        { label: '缓存命中', value: formatCompactInt(totals.cachedTokens), title: `${Number(totals.cachedTokens || 0).toLocaleString('en-US')} tokens`, note: cacheHitNote },
+        { label: '估算费用 (USD)', value: formatUsd(totals.estimatedCostUsd), note: partialPricingNote, isCost: true },
       ];
       for (const c of cards) {
         const card = document.createElement('div');
@@ -351,7 +421,7 @@ export function initSettingsModals({
         lbl.className = 'usage-stat-label';
         lbl.textContent = c.label;
         const val = document.createElement('span');
-        val.className = 'usage-stat-value tabular-nums';
+        val.className = `usage-stat-value tabular-nums${c.isCost === true && hasPricedCost ? ' is-priced' : ''}`;
         val.textContent = c.value;
         if (c.title) val.title = c.title;
         card.append(lbl, val);
@@ -446,8 +516,25 @@ export function initSettingsModals({
         }
         thead.appendChild(hr);
         const tbody = document.createElement('tbody');
+        const activeModelKey = String(selectedModel || '').trim().toLowerCase();
         for (const row of byModel) {
+          if (!row) continue;
+          const rowModel = String(row.model || '').trim();
           const tr = document.createElement('tr');
+          const isSelected = Boolean(rowModel && activeModelKey && rowModel.toLowerCase() === activeModelKey);
+          tr.className = isSelected ? 'is-clickable is-selected' : 'is-clickable';
+          tr.dataset.model = rowModel;
+          tr.tabIndex = 0;
+          tr.title = '点击编辑该模型的上下文窗口与单价';
+          if (rowModel) {
+            tr.addEventListener('click', () => selectModelRow(rowModel));
+            tr.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectModelRow(rowModel);
+              }
+            });
+          }
           const tdModel = document.createElement('td');
           tdModel.className = 'is-model';
           tdModel.textContent = row.model || 'unknown';
@@ -512,7 +599,7 @@ export function initSettingsModals({
     };
 
     const loadAll = async () => {
-      if (!modal.isOpen()) return;
+      if (!isAlive()) return;
       const reqId = ++requestSeq;
       refreshBtn.disabled = true;
       try {
@@ -521,7 +608,7 @@ export function initSettingsModals({
           api.getUsage({ days, sessionId }),
           api.getModelsMeta(),
         ]);
-        if (reqId !== requestSeq || !modal.isOpen()) return;
+        if (reqId !== requestSeq || !isAlive()) return;
         if (uRes.status === 'fulfilled' && uRes.value) {
           usageData = uRes.value;
         } else if (uRes.status === 'rejected') {
@@ -545,11 +632,13 @@ export function initSettingsModals({
       selectedModel = modelPickList.value;
       modelInput.value = selectedModel;
       hydrateEditorFields(selectedModel);
+      syncByModelRowSelection();
     });
 
     modelInput.addEventListener('change', () => {
       selectedModel = modelInput.value.trim();
       if (selectedModel) hydrateEditorFields(selectedModel);
+      syncByModelRowSelection();
     });
 
     daysSelect.addEventListener('change', () => {
@@ -635,32 +724,57 @@ export function initSettingsModals({
 
     populateModelSelect();
     void loadAll();
+    return {
+      destroy() {
+        destroyed = true;
+      },
+    };
   }
 
-  function openSearchConfigModal() {
+  function openUsageModal() {
+    let mounted = null;
+    const modal = openAgentModal({
+      id: 'usage-modal-overlay',
+      title: '用量与模型配置',
+      type: 'usage',
+      onCleanup: () => mounted?.destroy?.(),
+    });
+    mounted = mountUsagePanel(modal.body, { isActive: modal.isOpen });
+  }
+
+  function mountSearchConfigPanel(container, { isActive = null } = {}) {
+    let destroyed = false;
     let config = null;
     let configLoaded = false;
+    let loadSeq = 0;
+    let isDirty = false;
     const clearFlags = {
       tavily: false,
       brave: false,
       serper: false,
     };
+    const isAlive = () => !destroyed && (typeof isActive === 'function' ? Boolean(isActive()) : container.isConnected);
 
-    const modal = openAgentModal({
-      id: 'search-config-modal-overlay',
-      title: '联网搜索配置',
-      type: 'search-config',
-    });
+    const panel = document.createElement('div');
+    panel.className = 'settings-mounted-panel';
+    panel.dataset.panel = 'search';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'agent-modal-toolbar';
     const metaEl = document.createElement('span');
     metaEl.className = 'agent-modal-meta';
     metaEl.textContent = '正在读取搜索配置…';
+    const toolbarGroup = document.createElement('div');
+    toolbarGroup.className = 'agent-toolbar-group';
     const resolvedPill = document.createElement('span');
     resolvedPill.className = 'agent-status-pill';
     resolvedPill.textContent = '生效：—';
-    toolbar.append(metaEl, resolvedPill);
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'ghost-button small-button';
+    refreshBtn.textContent = '刷新';
+    toolbarGroup.append(resolvedPill, refreshBtn);
+    toolbar.append(metaEl, toolbarGroup);
 
     const form = document.createElement('form');
     form.className = 'agent-form-card';
@@ -714,10 +828,31 @@ export function initSettingsModals({
       input.className = 'model-custom-input';
       input.placeholder = '输入 API Key（不会回显已保存密钥）';
 
+      const eyeBtn = document.createElement('button');
+      eyeBtn.type = 'button';
+      eyeBtn.className = 'inline-card-btn search-key-eye-btn';
+      eyeBtn.textContent = '显示';
+      eyeBtn.setAttribute('aria-pressed', 'false');
+      eyeBtn.setAttribute('aria-label', `显示或隐藏 ${label}`);
+
       const clearBtn = document.createElement('button');
       clearBtn.type = 'button';
       clearBtn.className = 'inline-card-btn is-danger';
       clearBtn.textContent = '清除';
+
+      const resetVisibility = () => {
+        input.type = 'password';
+        eyeBtn.textContent = '显示';
+        eyeBtn.setAttribute('aria-pressed', 'false');
+      };
+
+      eyeBtn.addEventListener('click', () => {
+        if (input.disabled) return;
+        const revealing = input.type === 'password';
+        input.type = revealing ? 'text' : 'password';
+        eyeBtn.textContent = revealing ? '隐藏' : '显示';
+        eyeBtn.setAttribute('aria-pressed', revealing ? 'true' : 'false');
+      });
 
       const sync = () => {
         const hasSaved = Boolean(hasKeyGetter());
@@ -728,9 +863,12 @@ export function initSettingsModals({
           input.value = '';
           input.disabled = true;
           input.placeholder = '保存后将清除已保存 Key';
+          resetVisibility();
+          eyeBtn.disabled = true;
           clearBtn.textContent = '取消';
         } else {
           input.disabled = false;
+          eyeBtn.disabled = false;
           pill.className = hasSaved ? 'agent-status-pill is-ok' : 'agent-status-pill';
           pill.textContent = hasSaved ? '已配置' : '未配置';
           input.placeholder = hasSaved ? '留空保持已保存密钥不变' : '输入 API Key（不回显）';
@@ -742,13 +880,19 @@ export function initSettingsModals({
       clearBtn.addEventListener('click', () => {
         clearFlags[keyId] = !clearFlags[keyId];
         sync();
+        syncDirtyState();
       });
 
-      controls.append(input, clearBtn);
+      input.addEventListener('input', () => {
+        syncDirtyState();
+      });
+
+      controls.append(input, eyeBtn, clearBtn);
       row.append(head, controls);
-      return { row, input, sync };
+      return { row, input, sync, resetVisibility };
     };
 
+    let syncDirtyState = () => {};
     const tavilyRow = makeKeyRow('tavily', 'Tavily API Key', () => config?.hasTavilyApiKey);
     const braveRow = makeKeyRow('brave', 'Brave Search API Key', () => config?.hasBraveApiKey);
     const serperRow = makeKeyRow('serper', 'Serper API Key', () => config?.hasSerperApiKey);
@@ -760,12 +904,37 @@ export function initSettingsModals({
 
     const actions = document.createElement('div');
     actions.className = 'model-conn-actions';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'inline-card-btn';
+    resetBtn.textContent = '重置';
+    resetBtn.hidden = true;
     const saveBtn = document.createElement('button');
     saveBtn.type = 'submit';
     saveBtn.className = 'inline-card-btn is-primary';
     saveBtn.textContent = '保存';
     saveBtn.disabled = true;
-    actions.appendChild(saveBtn);
+    actions.append(resetBtn, saveBtn);
+
+    syncDirtyState = () => {
+      if (!configLoaded || !config) {
+        isDirty = false;
+      } else {
+        const savedProvider = config.provider || 'auto';
+        const savedSearx = config.searxngUrl || '';
+        isDirty =
+          providerSelect.value !== savedProvider ||
+          searxInput.value !== savedSearx ||
+          tavilyRow.input.value !== '' ||
+          braveRow.input.value !== '' ||
+          serperRow.input.value !== '' ||
+          Boolean(clearFlags.tavily || clearFlags.brave || clearFlags.serper);
+      }
+      resetBtn.hidden = !(configLoaded && isDirty);
+    };
+
+    providerSelect.addEventListener('change', syncDirtyState);
+    searxInput.addEventListener('input', syncDirtyState);
 
     form.append(
       makeModalField('搜索提供方 (Provider)', providerSelect, true),
@@ -775,7 +944,8 @@ export function initSettingsModals({
       makeModalField('SearXNG Base URL', searxInput, true),
       actions
     );
-    modal.body.append(toolbar, form);
+    panel.append(toolbar, form);
+    container.appendChild(panel);
 
     const applyConfig = (data) => {
       config = data || {};
@@ -790,6 +960,9 @@ export function initSettingsModals({
       tavilyRow.input.value = '';
       braveRow.input.value = '';
       serperRow.input.value = '';
+      tavilyRow.resetVisibility();
+      braveRow.resetVisibility();
+      serperRow.resetVisibility();
       tavilyRow.sync();
       braveRow.sync();
       serperRow.sync();
@@ -797,27 +970,62 @@ export function initSettingsModals({
       resolvedPill.className = 'agent-status-pill is-ok';
       resolvedPill.textContent = `当前生效：${resolved}`;
       metaEl.textContent = '密钥仅写入服务端存储，前端永不回显明文 Key。';
+      syncDirtyState();
     };
 
+    resetBtn.addEventListener('click', () => {
+      if (configLoaded && config) {
+        applyConfig(config);
+      }
+    });
+
     const loadConfig = async () => {
+      const seq = ++loadSeq;
+      refreshBtn.disabled = true;
       saveBtn.disabled = true;
       try {
         const res = await api.getSearchConfig();
-        if (!modal.isOpen()) return;
+        if (!isAlive() || seq !== loadSeq) return;
         applyConfig(res);
       } catch (err) {
-        if (!modal.isOpen()) return;
+        if (!isAlive() || seq !== loadSeq) return;
         metaEl.textContent = `加载失败：${err?.message || '未知错误'}`;
-        saveBtn.disabled = true;
+        saveBtn.disabled = !configLoaded;
+        syncDirtyState();
+      } finally {
+        if (seq === loadSeq && isAlive()) {
+          refreshBtn.disabled = false;
+        }
       }
     };
+
+    refreshBtn.addEventListener('click', () => void loadConfig());
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!configLoaded) return;
+      const providerVal = providerSelect.value || 'auto';
+      const searxVal = searxInput.value.trim();
+      if (providerVal === 'searxng') {
+        let validSearxUrl = false;
+        if (/^https?:\/\//i.test(searxVal)) {
+          try {
+            const parsed = new URL(searxVal);
+            validSearxUrl = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+          } catch {
+            validSearxUrl = false;
+          }
+        }
+        if (!validSearxUrl) {
+          showToast('选择 SearXNG 时请填写有效的 http(s) Base URL', 'warning');
+          searxInput.focus();
+          return;
+        }
+      }
+
       const payload = {
-        provider: providerSelect.value || 'auto',
-        searxngUrl: searxInput.value.trim(),
+        provider: providerVal,
+        searxngUrl: searxVal,
       };
       if (clearFlags.tavily) payload.clearTavilyApiKey = true;
       else if (tavilyRow.input.value.trim()) payload.tavilyApiKey = tavilyRow.input.value.trim();
@@ -829,6 +1037,7 @@ export function initSettingsModals({
       else if (serperRow.input.value.trim()) payload.serperApiKey = serperRow.input.value.trim();
 
       saveBtn.disabled = true;
+      resetBtn.disabled = true;
       try {
         const updated = await api.saveSearchConfig(payload);
         if (updated) {
@@ -847,18 +1056,42 @@ export function initSettingsModals({
       } catch (err) {
         showToast(`保存失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        saveBtn.disabled = !configLoaded;
+        if (isAlive()) {
+          saveBtn.disabled = !configLoaded;
+          resetBtn.disabled = false;
+        }
       }
     });
 
     void loadConfig();
+    return {
+      destroy() {
+        destroyed = true;
+      },
+    };
   }
 
-  function openAutomationModal() {
+  function openSearchConfigModal() {
+    let mounted = null;
+    const modal = openAgentModal({
+      id: 'search-config-modal-overlay',
+      title: '联网搜索配置',
+      type: 'search-config',
+      onCleanup: () => mounted?.destroy?.(),
+    });
+    mounted = mountSearchConfigPanel(modal.body, { isActive: modal.isOpen });
+  }
+
+  function mountAutomationPanel(container, { isActive = null } = {}) {
+    let destroyed = false;
     let hooks = [];
     let tasks = [];
     let fallbackChain = [];
+    let savedFallbackChain = [];
     let chainDirty = false;
+    let editingHookId = null;
+    let editingTaskId = null;
+    let editingTaskWorkspaceId = null;
     let profiles = [];
     let lspStatus = { available: {}, running: {} };
     let lspLoaded = false;
@@ -866,12 +1099,11 @@ export function initSettingsModals({
     let optionalCaps = {};
     const confirmHookDel = new Set();
     const confirmTaskDel = new Set();
+    const isAlive = () => !destroyed && (typeof isActive === 'function' ? Boolean(isActive()) : container.isConnected);
 
-    const modal = openAgentModal({
-      id: 'automation-modal-overlay',
-      title: '自动化与故障转移',
-      type: 'automation',
-    });
+    const panel = document.createElement('div');
+    panel.className = 'settings-mounted-panel';
+    panel.dataset.panel = 'automation';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'agent-modal-toolbar';
@@ -898,6 +1130,12 @@ export function initSettingsModals({
 
     const hookForm = document.createElement('form');
     hookForm.className = 'agent-form-card';
+    const hookFormHead = document.createElement('div');
+    hookFormHead.className = 'agent-section-head';
+    const hookFormTitle = document.createElement('div');
+    hookFormTitle.className = 'settings-section-title';
+    hookFormTitle.textContent = '添加改后 Hook';
+    hookFormHead.appendChild(hookFormTitle);
     const hookGrid = document.createElement('div');
     hookGrid.className = 'agent-form-grid';
     const hookNameInput = document.createElement('input');
@@ -930,12 +1168,20 @@ export function initSettingsModals({
     const hookEnableText = document.createElement('span');
     hookEnableText.textContent = '保存后启用';
     hookEnableLabel.append(hookEnableCheck, hookEnableText);
+    const hookBtnGroup = document.createElement('div');
+    hookBtnGroup.className = 'model-conn-actions';
+    const cancelHookEditBtn = document.createElement('button');
+    cancelHookEditBtn.type = 'button';
+    cancelHookEditBtn.className = 'inline-card-btn';
+    cancelHookEditBtn.textContent = '取消编辑';
+    cancelHookEditBtn.hidden = true;
     const addHookBtn = document.createElement('button');
     addHookBtn.type = 'submit';
     addHookBtn.className = 'inline-card-btn is-primary';
     addHookBtn.textContent = '添加 Hook';
-    hookActions.append(hookEnableLabel, addHookBtn);
-    hookForm.append(hookGrid, hookActions);
+    hookBtnGroup.append(cancelHookEditBtn, addHookBtn);
+    hookActions.append(hookEnableLabel, hookBtnGroup);
+    hookForm.append(hookFormHead, hookGrid, hookActions);
     hooksSection.append(hooksHead, hooksListEl, hookForm);
 
     // Section 2: Scheduled Tasks
@@ -952,6 +1198,12 @@ export function initSettingsModals({
 
     const taskForm = document.createElement('form');
     taskForm.className = 'agent-form-card';
+    const taskFormHead = document.createElement('div');
+    taskFormHead.className = 'agent-section-head';
+    const taskFormTitle = document.createElement('div');
+    taskFormTitle.className = 'settings-section-title';
+    taskFormTitle.textContent = '添加定时任务';
+    taskFormHead.appendChild(taskFormTitle);
     const taskGrid = document.createElement('div');
     taskGrid.className = 'agent-form-grid';
     const taskNameInput = document.createElement('input');
@@ -991,12 +1243,20 @@ export function initSettingsModals({
     const taskEnableText = document.createElement('span');
     taskEnableText.textContent = '创建后启用定时触发';
     taskEnableLabel.append(taskEnableCheck, taskEnableText);
+    const taskBtnGroup = document.createElement('div');
+    taskBtnGroup.className = 'model-conn-actions';
+    const cancelTaskEditBtn = document.createElement('button');
+    cancelTaskEditBtn.type = 'button';
+    cancelTaskEditBtn.className = 'inline-card-btn';
+    cancelTaskEditBtn.textContent = '取消编辑';
+    cancelTaskEditBtn.hidden = true;
     const addTaskBtn = document.createElement('button');
     addTaskBtn.type = 'submit';
     addTaskBtn.className = 'inline-card-btn is-primary';
     addTaskBtn.textContent = '添加任务';
-    taskActions.append(taskEnableLabel, addTaskBtn);
-    taskForm.append(taskGrid, taskActions);
+    taskBtnGroup.append(cancelTaskEditBtn, addTaskBtn);
+    taskActions.append(taskEnableLabel, taskBtnGroup);
+    taskForm.append(taskFormHead, taskGrid, taskActions);
     tasksSection.append(tasksHead, tasksListEl, taskForm);
 
     // Section 3: Model Fallback Chain
@@ -1009,11 +1269,23 @@ export function initSettingsModals({
     const chainTitle = document.createElement('div');
     chainTitle.className = 'settings-section-title';
     chainTitle.textContent = '模型故障转移链（按顺序重试，最多 5 个）';
+    const chainActions = document.createElement('div');
+    chainActions.className = 'automation-chain-actions';
+    const chainDirtyPill = document.createElement('span');
+    chainDirtyPill.className = 'agent-status-pill is-warn';
+    chainDirtyPill.textContent = '未保存';
+    chainDirtyPill.hidden = true;
+    const resetChainBtn = document.createElement('button');
+    resetChainBtn.type = 'button';
+    resetChainBtn.className = 'inline-card-btn';
+    resetChainBtn.textContent = '重置';
+    resetChainBtn.hidden = true;
     const saveChainBtn = document.createElement('button');
     saveChainBtn.type = 'button';
     saveChainBtn.className = 'inline-card-btn is-primary';
     saveChainBtn.textContent = '保存转移链';
-    chainHead.append(chainTitle, saveChainBtn);
+    chainActions.append(chainDirtyPill, resetChainBtn, saveChainBtn);
+    chainHead.append(chainTitle, chainActions);
 
     const chainListEl = document.createElement('div');
     chainListEl.className = 'automation-chain-list';
@@ -1030,12 +1302,64 @@ export function initSettingsModals({
     chainSection.appendChild(chainCard);
 
     // Bottom Capability Chips
+    const capsCard = document.createElement('div');
+    capsCard.className = 'agent-form-card automation-caps-card';
+    const capsTitle = document.createElement('div');
+    capsTitle.className = 'settings-section-title';
+    capsTitle.textContent = '可选运行能力';
     const capsRow = document.createElement('div');
     capsRow.className = 'automation-caps-row';
+    capsCard.append(capsTitle, capsRow);
 
-    modal.body.append(toolbar, hooksSection, tasksSection, chainSection, capsRow);
+    panel.append(toolbar, hooksSection, tasksSection, chainSection, capsCard);
+    container.appendChild(panel);
 
-    const renderHooks = () => {
+    const computeChainDirty = () => {
+      if (fallbackChain.length !== savedFallbackChain.length) return true;
+      for (let i = 0; i < fallbackChain.length; i += 1) {
+        if (fallbackChain[i] !== savedFallbackChain[i]) return true;
+      }
+      return false;
+    };
+
+    const syncChainDirtyUi = () => {
+      chainDirty = computeChainDirty();
+      chainDirtyPill.hidden = !chainDirty;
+      resetChainBtn.hidden = !chainDirty;
+    };
+
+    let renderHooks = () => {};
+    let renderTasks = () => {};
+
+    const resetHookForm = () => {
+      editingHookId = null;
+      hookFormTitle.textContent = '添加改后 Hook';
+      hookNameInput.value = '';
+      hookTimeoutInput.value = '10000';
+      hookCmdInput.value = '';
+      hookEnableCheck.checked = false;
+      cancelHookEditBtn.hidden = true;
+      addHookBtn.textContent = '添加 Hook';
+      if (isAlive()) renderHooks();
+    };
+    cancelHookEditBtn.addEventListener('click', resetHookForm);
+
+    const resetTaskForm = () => {
+      editingTaskId = null;
+      editingTaskWorkspaceId = null;
+      taskFormTitle.textContent = '添加定时任务';
+      taskNameInput.value = '';
+      taskIntervalInput.value = '60';
+      taskModeSelect.value = 'chat';
+      taskPromptInput.value = '';
+      taskEnableCheck.checked = false;
+      cancelTaskEditBtn.hidden = true;
+      addTaskBtn.textContent = '添加任务';
+      if (isAlive()) renderTasks();
+    };
+    cancelTaskEditBtn.addEventListener('click', resetTaskForm);
+
+    renderHooks = () => {
       hooksListEl.textContent = '';
       if (!hooks.length) {
         const empty = document.createElement('div');
@@ -1046,7 +1370,7 @@ export function initSettingsModals({
       }
       for (const h of hooks) {
         const card = document.createElement('div');
-        card.className = 'agent-modal-card';
+        card.className = `agent-modal-card${editingHookId && editingHookId === h.id ? ' is-editing' : ''}`;
         const head = document.createElement('div');
         head.className = 'agent-modal-card-head';
         const main = document.createElement('div');
@@ -1070,6 +1394,23 @@ export function initSettingsModals({
 
         const actions = document.createElement('div');
         actions.className = 'agent-modal-card-actions';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'inline-card-btn';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+          editingHookId = h.id || null;
+          hookFormTitle.textContent = `编辑 Hook · ${h.name || h.id}`;
+          hookNameInput.value = h.name || '';
+          hookTimeoutInput.value = String(Number(h.timeoutMs) || 10000);
+          hookCmdInput.value = h.command || '';
+          hookEnableCheck.checked = Boolean(h.enabled);
+          cancelHookEditBtn.hidden = false;
+          addHookBtn.textContent = '保存 Hook';
+          renderHooks();
+          hookForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          hookCmdInput.focus();
+        });
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
         toggleBtn.className = 'inline-card-btn';
@@ -1078,6 +1419,9 @@ export function initSettingsModals({
           toggleBtn.disabled = true;
           try {
             await api.saveAutomationHook({ ...h, enabled: !h.enabled });
+            if (editingHookId && editingHookId === h.id) {
+              hookEnableCheck.checked = !h.enabled;
+            }
             await loadAll({ preserveChain: true });
           } catch (err) {
             toggleBtn.disabled = false;
@@ -1093,7 +1437,7 @@ export function initSettingsModals({
             confirmHookDel.add(h.id);
             renderHooks();
             setTimeout(() => {
-              if (confirmHookDel.delete(h.id) && modal.isOpen()) renderHooks();
+              if (confirmHookDel.delete(h.id) && isAlive()) renderHooks();
             }, 4000);
             return;
           }
@@ -1101,6 +1445,9 @@ export function initSettingsModals({
           delBtn.disabled = true;
           try {
             await api.deleteAutomationHook(h.id);
+            if (editingHookId && editingHookId === h.id) {
+              resetHookForm();
+            }
             showToast('已删除 Hook', 'info', 1600);
             await loadAll({ preserveChain: true });
           } catch (err) {
@@ -1108,14 +1455,14 @@ export function initSettingsModals({
             showToast(`删除 Hook 失败：${err?.message || '未知错误'}`, 'error');
           }
         });
-        actions.append(toggleBtn, delBtn);
+        actions.append(editBtn, toggleBtn, delBtn);
         head.append(main, actions);
         card.appendChild(head);
         hooksListEl.appendChild(card);
       }
     };
 
-    const renderTasks = () => {
+    renderTasks = () => {
       tasksListEl.textContent = '';
       if (!tasks.length) {
         const empty = document.createElement('div');
@@ -1126,7 +1473,7 @@ export function initSettingsModals({
       }
       for (const t of tasks) {
         const card = document.createElement('div');
-        card.className = 'agent-modal-card';
+        card.className = `agent-modal-card${editingTaskId && editingTaskId === t.id ? ' is-editing' : ''}`;
         const head = document.createElement('div');
         head.className = 'agent-modal-card-head';
         const main = document.createElement('div');
@@ -1164,6 +1511,25 @@ export function initSettingsModals({
 
         const actions = document.createElement('div');
         actions.className = 'agent-modal-card-actions';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'inline-card-btn';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+          editingTaskId = t.id || null;
+          editingTaskWorkspaceId = t.workspaceId || null;
+          taskFormTitle.textContent = `编辑定时任务 · ${t.name || t.id}`;
+          taskNameInput.value = t.name || '';
+          taskIntervalInput.value = String(Number(t.intervalMinutes) || 60);
+          taskModeSelect.value = t.sessionMode === 'project' ? 'project' : 'chat';
+          taskPromptInput.value = t.prompt || '';
+          taskEnableCheck.checked = Boolean(t.enabled);
+          cancelTaskEditBtn.hidden = false;
+          addTaskBtn.textContent = '保存任务';
+          renderTasks();
+          taskForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          taskNameInput.focus();
+        });
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
         toggleBtn.className = 'inline-card-btn';
@@ -1172,6 +1538,9 @@ export function initSettingsModals({
           toggleBtn.disabled = true;
           try {
             await api.saveAutomationTask({ ...t, enabled: !t.enabled });
+            if (editingTaskId && editingTaskId === t.id) {
+              taskEnableCheck.checked = !t.enabled;
+            }
             await loadAll({ preserveChain: true });
           } catch (err) {
             toggleBtn.disabled = false;
@@ -1205,7 +1574,7 @@ export function initSettingsModals({
             confirmTaskDel.add(t.id);
             renderTasks();
             setTimeout(() => {
-              if (confirmTaskDel.delete(t.id) && modal.isOpen()) renderTasks();
+              if (confirmTaskDel.delete(t.id) && isAlive()) renderTasks();
             }, 4000);
             return;
           }
@@ -1213,6 +1582,9 @@ export function initSettingsModals({
           delBtn.disabled = true;
           try {
             await api.deleteAutomationTask(t.id);
+            if (editingTaskId && editingTaskId === t.id) {
+              resetTaskForm();
+            }
             showToast('已删除定时任务', 'info', 1600);
             await loadAll({ preserveChain: true });
           } catch (err) {
@@ -1220,7 +1592,7 @@ export function initSettingsModals({
             showToast(`删除任务失败：${err?.message || '未知错误'}`, 'error');
           }
         });
-        actions.append(toggleBtn, runBtn, delBtn);
+        actions.append(editBtn, toggleBtn, runBtn, delBtn);
         head.append(main, actions);
         card.appendChild(head);
         tasksListEl.appendChild(card);
@@ -1228,6 +1600,7 @@ export function initSettingsModals({
     };
 
     const renderChain = () => {
+      syncChainDirtyUi();
       const profileMap = new Map(profiles.filter(Boolean).map((p) => [p.id, p]));
       chainListEl.textContent = '';
       if (!fallbackChain.length) {
@@ -1263,7 +1636,6 @@ export function initSettingsModals({
             const copy = [...fallbackChain];
             [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
             fallbackChain = copy;
-            chainDirty = true;
             renderChain();
           });
           const downBtn = document.createElement('button');
@@ -1275,7 +1647,6 @@ export function initSettingsModals({
             const copy = [...fallbackChain];
             [copy[idx], copy[idx + 1]] = [copy[idx + 1], copy[idx]];
             fallbackChain = copy;
-            chainDirty = true;
             renderChain();
           });
           const rmBtn = document.createElement('button');
@@ -1284,7 +1655,6 @@ export function initSettingsModals({
           rmBtn.textContent = '×';
           rmBtn.addEventListener('click', () => {
             fallbackChain = fallbackChain.filter((id) => id !== pid);
-            chainDirty = true;
             renderChain();
           });
           actions.append(upBtn, downBtn, rmBtn);
@@ -1316,10 +1686,6 @@ export function initSettingsModals({
 
     const renderCaps = () => {
       capsRow.textContent = '';
-      const lbl = document.createElement('span');
-      lbl.className = 'automation-caps-label';
-      lbl.textContent = '可选能力：';
-      capsRow.appendChild(lbl);
 
       const health = getState('health') || {};
       const lspAvail = lspStatus?.available || health.lspAvailable || {};
@@ -1341,18 +1707,21 @@ export function initSettingsModals({
 
     const loadAll = async ({ preserveChain = false } = {}) => {
       const seq = ++loadSeq;
+      refreshBtn.disabled = true;
       try {
         const [autoRes, lspRes, modelsRes] = await Promise.allSettled([
           api.getAutomation(),
           api.getLspStatus(),
           api.getModels(),
         ]);
-        if (seq !== loadSeq || !modal.isOpen()) return;
+        if (seq !== loadSeq || !isAlive()) return;
         if (autoRes.status === 'fulfilled' && autoRes.value) {
           hooks = Array.isArray(autoRes.value.hooks) ? autoRes.value.hooks : [];
           tasks = Array.isArray(autoRes.value.tasks) ? autoRes.value.tasks : [];
+          const serverChain = Array.isArray(autoRes.value.fallbackChain) ? [...autoRes.value.fallbackChain] : [];
+          savedFallbackChain = [...serverChain];
           if (!preserveChain && !chainDirty) {
-            fallbackChain = Array.isArray(autoRes.value.fallbackChain) ? [...autoRes.value.fallbackChain] : [];
+            fallbackChain = [...serverChain];
           }
           optionalCaps = autoRes.value.optionalCapabilities || {};
           metaEl.textContent = `${hooks.length} 个 Hook · ${tasks.length} 个定时任务 · ${fallbackChain.length} 个备用配置`;
@@ -1371,8 +1740,12 @@ export function initSettingsModals({
         renderChain();
         renderCaps();
       } catch (err) {
-        if (seq !== loadSeq || !modal.isOpen()) return;
+        if (seq !== loadSeq || !isAlive()) return;
         metaEl.textContent = `加载失败：${err?.message || '未知错误'}`;
+      } finally {
+        if (seq === loadSeq && isAlive()) {
+          refreshBtn.disabled = false;
+        }
       }
     };
 
@@ -1380,22 +1753,23 @@ export function initSettingsModals({
       e.preventDefault();
       const command = hookCmdInput.value.trim();
       if (!command) return;
+      const wasEditing = Boolean(editingHookId);
       addHookBtn.disabled = true;
       try {
         await api.saveAutomationHook({
+          ...(editingHookId ? { id: editingHookId } : {}),
           name: hookNameInput.value.trim() || undefined,
           command,
           timeoutMs: Number(hookTimeoutInput.value) || 10000,
           enabled: hookEnableCheck.checked,
         });
-        hookNameInput.value = '';
-        hookCmdInput.value = '';
-        showToast('已添加改后 Hook', 'success', 1800);
+        resetHookForm();
+        showToast(wasEditing ? '已更新改后 Hook' : '已添加改后 Hook', 'success', 1800);
         await loadAll({ preserveChain: true });
       } catch (err) {
-        showToast(`添加 Hook 失败：${err?.message || '未知错误'}`, 'error');
+        showToast(`${wasEditing ? '更新' : '添加'} Hook 失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        addHookBtn.disabled = false;
+        if (isAlive()) addHookBtn.disabled = false;
       }
     });
 
@@ -1403,10 +1777,12 @@ export function initSettingsModals({
       e.preventDefault();
       const prompt = taskPromptInput.value.trim();
       if (!prompt) return;
+      const wasEditing = Boolean(editingTaskId);
       addTaskBtn.disabled = true;
       try {
         const sessionMode = taskModeSelect.value === 'project' ? 'project' : 'chat';
         const taskPayload = {
+          ...(editingTaskId ? { id: editingTaskId } : {}),
           name: taskNameInput.value.trim() || undefined,
           prompt,
           intervalMinutes: Number(taskIntervalInput.value) || 60,
@@ -1414,17 +1790,16 @@ export function initSettingsModals({
           enabled: taskEnableCheck.checked,
         };
         if (sessionMode === 'project') {
-          taskPayload.workspaceId = getState('health')?.activeWorkspaceId || 'app_root';
+          taskPayload.workspaceId = editingTaskWorkspaceId || getState('health')?.activeWorkspaceId || 'app_root';
         }
         await api.saveAutomationTask(taskPayload);
-        taskNameInput.value = '';
-        taskPromptInput.value = '';
-        showToast('已添加定时任务', 'success', 1800);
+        resetTaskForm();
+        showToast(wasEditing ? '已更新定时任务' : '已添加定时任务', 'success', 1800);
         await loadAll({ preserveChain: true });
       } catch (err) {
-        showToast(`添加任务失败：${err?.message || '未知错误'}`, 'error');
+        showToast(`${wasEditing ? '更新' : '添加'}任务失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        addTaskBtn.disabled = false;
+        if (isAlive()) addTaskBtn.disabled = false;
       }
     });
 
@@ -1432,23 +1807,34 @@ export function initSettingsModals({
       const pid = chainSelect.value;
       if (!pid || fallbackChain.includes(pid) || fallbackChain.length >= 5) return;
       fallbackChain = [...fallbackChain, pid];
-      chainDirty = true;
+      renderChain();
+    });
+
+    resetChainBtn.addEventListener('click', () => {
+      fallbackChain = [...savedFallbackChain];
+      chainDirty = false;
       renderChain();
     });
 
     saveChainBtn.addEventListener('click', async () => {
       saveChainBtn.disabled = true;
+      resetChainBtn.disabled = true;
       try {
         const res = await api.setModelFallback(fallbackChain);
         if (Array.isArray(res?.fallbackChain)) fallbackChain = [...res.fallbackChain];
         else if (Array.isArray(res?.profileIds)) fallbackChain = [...res.profileIds];
+        savedFallbackChain = [...fallbackChain];
         chainDirty = false;
         renderChain();
+        metaEl.textContent = `${hooks.length} 个 Hook · ${tasks.length} 个定时任务 · ${fallbackChain.length} 个备用配置`;
         showToast('已保存模型故障转移链', 'success', 1800);
       } catch (err) {
         showToast(`保存转移链失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        saveChainBtn.disabled = false;
+        if (isAlive()) {
+          saveChainBtn.disabled = false;
+          resetChainBtn.disabled = false;
+        }
       }
     });
 
@@ -1458,6 +1844,22 @@ export function initSettingsModals({
     renderChain();
     renderCaps();
     void loadAll();
+    return {
+      destroy() {
+        destroyed = true;
+      },
+    };
+  }
+
+  function openAutomationModal() {
+    let mounted = null;
+    const modal = openAgentModal({
+      id: 'automation-modal-overlay',
+      title: '自动化与故障转移',
+      type: 'automation',
+      onCleanup: () => mounted?.destroy?.(),
+    });
+    mounted = mountAutomationPanel(modal.body, { isActive: modal.isOpen });
   }
 
   async function copyPlainText(text) {
@@ -1501,7 +1903,8 @@ export function initSettingsModals({
     }
   }
 
-  function openCdpModal() {
+  function mountCdpPanel(container, { isActive = null } = {}) {
+    let destroyed = false;
     const LAUNCH_COMMANDS = [
       {
         browser: 'Chrome',
@@ -1517,12 +1920,11 @@ export function initSettingsModals({
     let endpointDirty = false;
     let busy = false;
     let requestSeq = 0;
+    const isAlive = () => !destroyed && (typeof isActive === 'function' ? Boolean(isActive()) : container.isConnected);
 
-    const modal = openAgentModal({
-      id: 'cdp-modal-overlay',
-      title: 'CDP 浏览器',
-      type: 'cdp',
-    });
+    const panel = document.createElement('div');
+    panel.className = 'settings-mounted-panel';
+    panel.dataset.panel = 'cdp';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'agent-modal-toolbar';
@@ -1582,16 +1984,31 @@ export function initSettingsModals({
     endpointRow.append(endpointInput, connectBtn, disconnectBtn, refreshBtn);
     endpointLabel.append(endpointLabelText, endpointRow);
 
-    const allowCheckLabel = document.createElement('label');
-    allowCheckLabel.className = 'agent-inline-check';
+    const allowToggleRow = document.createElement('div');
+    allowToggleRow.className = 'cdp-toggle-row';
+
+    const allowInfo = document.createElement('div');
+    allowInfo.className = 'settings-row-info';
+    const allowLabel = document.createElement('span');
+    allowLabel.className = 'settings-row-label';
+    allowLabel.textContent = '在聊天模式中允许使用 CDP 工具';
+    const allowDesc = document.createElement('span');
+    allowDesc.className = 'settings-row-desc';
+    allowDesc.textContent = '开启后，聊天会话也可直接读取或操作已连接的浏览器标签页';
+    allowInfo.append(allowLabel, allowDesc);
+
+    const allowSwitchWrap = document.createElement('label');
+    allowSwitchWrap.className = 'cdp-switch-wrap';
     const allowCheck = document.createElement('input');
     allowCheck.type = 'checkbox';
+    allowCheck.className = 'settings-switch-input';
     allowCheck.checked = currentStatus.allowInChat;
-    const allowCheckText = document.createElement('span');
-    allowCheckText.textContent = '在聊天模式中允许使用 CDP 工具';
-    allowCheckLabel.append(allowCheck, allowCheckText);
+    allowCheck.setAttribute('aria-label', '在聊天模式中允许使用 CDP 工具');
+    allowSwitchWrap.appendChild(allowCheck);
 
-    form.append(endpointLabel, allowCheckLabel);
+    allowToggleRow.append(allowInfo, allowSwitchWrap);
+
+    form.append(endpointLabel, allowToggleRow);
 
     const launchBox = document.createElement('div');
     launchBox.className = 'agent-form-card';
@@ -1654,7 +2071,8 @@ export function initSettingsModals({
     const tabsContainer = document.createElement('div');
     tabsSection.append(tabsHead, tabsContainer);
 
-    modal.body.append(toolbar, errorEl, form, launchBox, tabsSection);
+    panel.append(toolbar, errorEl, form, launchBox, tabsSection);
+    container.appendChild(panel);
 
     const setBusy = (nextBusy) => {
       busy = nextBusy;
@@ -1774,7 +2192,7 @@ export function initSettingsModals({
               const reqId = ++requestSeq;
               try {
                 const res = await api.selectCdpTab(tabIndex);
-                if (!modal.isOpen() || reqId !== requestSeq) return;
+                if (!isAlive() || reqId !== requestSeq) return;
                 errorEl.hidden = true;
                 errorEl.textContent = '';
                 if (res && typeof res === 'object' && (Array.isArray(res.tabs) || (res.status && typeof res.status === 'object'))) {
@@ -1784,12 +2202,12 @@ export function initSettingsModals({
                 showToast(`已切换当前标签页：${tabLabel}`, 'success', 1800);
                 await loadStatus();
               } catch (err) {
-                if (!modal.isOpen() || reqId !== requestSeq) return;
+                if (!isAlive() || reqId !== requestSeq) return;
                 errorEl.hidden = false;
                 errorEl.textContent = `切换标签页失败：${err?.message || '未知错误'}`;
                 showToast(`切换标签页失败：${err?.message || '未知错误'}`, 'error');
               } finally {
-                if (modal.isOpen() && reqId === requestSeq) {
+                if (isAlive() && reqId === requestSeq) {
                   setBusy(false);
                 }
               }
@@ -1820,14 +2238,14 @@ export function initSettingsModals({
       if (!silent) setBusy(true);
       try {
         const payload = await api.getCdpStatus();
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         renderStatus(normalizeCdpStatus(payload));
       } catch (err) {
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         errorEl.hidden = false;
         errorEl.textContent = `获取 CDP 状态失败：${err?.message || '未知错误'}`;
       } finally {
-        if (modal.isOpen() && reqId === requestSeq) {
+        if (isAlive() && reqId === requestSeq) {
           setBusy(false);
         }
       }
@@ -1841,18 +2259,18 @@ export function initSettingsModals({
       const reqId = ++requestSeq;
       try {
         const res = await api.connectCdp(endpoint);
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         endpointDirty = false;
         renderStatus(normalizeCdpStatus(res), { syncInput: true });
         await refreshRuntimeAfterCdpChange();
         showToast('已连接 CDP 浏览器', 'success', 2000);
       } catch (err) {
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         errorEl.hidden = false;
         errorEl.textContent = `连接失败：${err?.message || '未知错误'}`;
         showToast(`连接 CDP 失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        if (modal.isOpen() && reqId === requestSeq) {
+        if (isAlive() && reqId === requestSeq) {
           setBusy(false);
         }
       }
@@ -1864,17 +2282,17 @@ export function initSettingsModals({
       const reqId = ++requestSeq;
       try {
         const res = await api.disconnectCdp();
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         renderStatus(normalizeCdpStatus(res));
         await refreshRuntimeAfterCdpChange();
         showToast('已断开 CDP 浏览器', 'info', 1800);
       } catch (err) {
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         errorEl.hidden = false;
         errorEl.textContent = `断开失败：${err?.message || '未知错误'}`;
         showToast(`断开 CDP 失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        if (modal.isOpen() && reqId === requestSeq) {
+        if (isAlive() && reqId === requestSeq) {
           setBusy(false);
         }
       }
@@ -1891,7 +2309,7 @@ export function initSettingsModals({
       const reqId = ++requestSeq;
       try {
         const res = await api.saveCdpConfig({ allowInChat: nextVal });
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         const normalized = normalizeCdpStatus(res);
         if (res && typeof res === 'object' && res.allowInChat === undefined && res.config?.allowInChat === undefined && res.status?.allowInChat === undefined) {
           normalized.allowInChat = nextVal;
@@ -1900,13 +2318,13 @@ export function initSettingsModals({
         await refreshRuntimeAfterCdpChange();
         showToast(nextVal ? '已允许在聊天模式使用 CDP 工具' : '已在聊天模式禁用 CDP 工具', 'success', 2000);
       } catch (err) {
-        if (!modal.isOpen() || reqId !== requestSeq) return;
+        if (!isAlive() || reqId !== requestSeq) return;
         allowCheck.checked = prevVal;
         errorEl.hidden = false;
         errorEl.textContent = `保存配置失败：${err?.message || '未知错误'}`;
         showToast(`保存 CDP 配置失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        if (modal.isOpen() && reqId === requestSeq) {
+        if (isAlive() && reqId === requestSeq) {
           setBusy(false);
         }
       }
@@ -1914,9 +2332,29 @@ export function initSettingsModals({
 
     renderStatus(currentStatus, { syncInput: true });
     void loadStatus();
+    return {
+      destroy() {
+        destroyed = true;
+      },
+    };
+  }
+
+  function openCdpModal() {
+    let mounted = null;
+    const modal = openAgentModal({
+      id: 'cdp-modal-overlay',
+      title: 'CDP 浏览器',
+      type: 'cdp',
+      onCleanup: () => mounted?.destroy?.(),
+    });
+    mounted = mountCdpPanel(modal.body, { isActive: modal.isOpen });
   }
 
   return {
+    mountUsagePanel,
+    mountSearchConfigPanel,
+    mountAutomationPanel,
+    mountCdpPanel,
     openUsageModal,
     openSearchConfigModal,
     openAutomationModal,

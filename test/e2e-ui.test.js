@@ -162,6 +162,7 @@ function assertCleanPage(ctx) {
 async function openSettingsModal(page) {
   await page.click('#open-settings');
   await page.waitForSelector('#settings-overlay:not([hidden])', { state: 'visible', timeout: 5_000 });
+  await page.waitForSelector('#settings-body[data-active-tab="general"]', { state: 'visible', timeout: 5_000 });
   await page.waitForFunction(
     () => {
       const body = document.getElementById('settings-body');
@@ -170,6 +171,13 @@ async function openSettingsModal(page) {
     null,
     { timeout: 5_000 }
   );
+}
+
+async function selectSettingsTab(page, tabId) {
+  const navItem = page.locator(`#settings-nav [data-settings-tab="${tabId}"]`);
+  await navItem.waitFor({ state: 'visible', timeout: 5_000 });
+  await navItem.click();
+  await page.waitForSelector(`#settings-body[data-active-tab="${tabId}"]`, { state: 'visible', timeout: 5_000 });
 }
 
 async function readSettingsToolCount(page) {
@@ -487,15 +495,36 @@ describe('E2E UI regression (headless Chrome)', () => {
     assert.ok(settingsText.includes('128k (128,000 tokens)'), `Expected 128k context window in Settings, got: ${settingsText}`);
     assert.ok(settingsText.includes('联网搜索提供方'), 'Settings must show 联网搜索提供方 row');
 
-    // Open MCP 服务器管理 modal from Settings
-    await ctx.page.locator('#settings-body button', { hasText: 'MCP 服务器管理' }).click();
-    const mcpOverlay = ctx.page.locator('#mcp-modal-overlay');
-    await mcpOverlay.waitFor({ state: 'visible', timeout: 5_000 });
-    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
+    // Verify left sidebar #settings-nav renders all peer category tabs
+    const expectedNavTabs = [
+      ['general', '常规与环境'],
+      ['runtime', '权限与策略'],
+      ['mcp', 'MCP 服务器'],
+      ['cdp', 'CDP 浏览器'],
+      ['search', '联网搜索'],
+      ['automation', '自动化与 Hooks'],
+      ['usage', '用量与模型'],
+      ['updates', '软件更新'],
+      ['shortcuts', '快捷键'],
+    ];
+    const navItems = ctx.page.locator('#settings-nav button.settings-nav-item[data-settings-tab]');
+    assert.equal(await navItems.count(), expectedNavTabs.length, `Expected ${expectedNavTabs.length} peer tabs in #settings-nav`);
+    for (const [tabId, label] of expectedNavTabs) {
+      const item = ctx.page.locator(`#settings-nav button.settings-nav-item[data-settings-tab="${tabId}"]`);
+      assert.equal(await item.isVisible(), true, `Expected Settings nav tab "${tabId}" to be visible`);
+      const itemText = (await item.innerText()).trim();
+      assert.ok(itemText.includes(label), `Expected Settings nav tab "${tabId}" to contain "${label}", got: ${itemText}`);
+    }
 
-    const transportSelect = mcpOverlay.locator('select.agent-select');
-    const cmdField = mcpOverlay.locator('label.agent-form-field', { hasText: '命令 *' });
-    const urlField = mcpOverlay.locator('label.agent-form-field', { hasText: 'URL *' });
+    // Switch to MCP 服务器 tab inside unified Settings dialog (keeps #settings-overlay visible)
+    await selectSettingsTab(ctx.page, 'mcp');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true, 'Settings overlay must stay visible on MCP tab');
+    const mcpPanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="mcp"]');
+    await mcpPanel.waitFor({ state: 'visible', timeout: 5_000 });
+
+    const transportSelect = mcpPanel.locator('select.agent-select');
+    const cmdField = mcpPanel.locator('label.agent-form-field', { hasText: '命令 *' });
+    const urlField = mcpPanel.locator('label.agent-form-field', { hasText: 'URL *' });
 
     // Default stdio
     assert.equal(await transportSelect.inputValue(), 'stdio');
@@ -512,9 +541,50 @@ describe('E2E UI regression (headless Chrome)', () => {
     assert.equal(await cmdField.isVisible(), true);
     assert.equal(await urlField.isHidden(), true);
 
-    // Escape closes cleanly
+    // Seamlessly switch back to 常规与环境 tab without closing Settings
+    await selectSettingsTab(ctx.page, 'general');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true, 'Settings overlay must stay visible when returning to general');
+    assert.ok(
+      (await ctx.page.locator('#settings-body').innerText()).includes('SQLite'),
+      'Returning to general tab must display SQLite overview'
+    );
+
+    // Verify sidebar quick-filter search matches by keyword, clears on first Escape, and Enter jumps to tab
+    const searchInput = ctx.page.locator('#settings-search-input');
+    await searchInput.fill('execpolicy');
+    await ctx.page.waitForFunction(
+      () => {
+        const items = Array.from(document.querySelectorAll('#settings-nav button.settings-nav-item'));
+        const visible = items.filter((el) => !el.hidden).map((el) => el.dataset.settingsTab);
+        return visible.length === 1 && visible[0] === 'runtime';
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    // First Escape while filter has text clears the filter without closing Settings
+    await searchInput.press('Escape');
+    assert.equal(await searchInput.inputValue(), '');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+    assert.equal(
+      await ctx.page.locator('#settings-nav button.settings-nav-item:not([hidden])').count(),
+      expectedNavTabs.length
+    );
+
+    // Filter + Enter jumps directly to the matching tab
+    await searchInput.fill('快捷键');
+    await searchInput.press('Enter');
+    await ctx.page.waitForSelector('#settings-body[data-active-tab="shortcuts"]', { state: 'visible', timeout: 5_000 });
+    assert.ok((await ctx.page.locator('#settings-body').innerText()).includes('Ctrl + ,'));
+
+    // Escape closes Settings overlay cleanly, and Ctrl+, toggles Settings back open and closed
     await ctx.page.keyboard.press('Escape');
-    await mcpOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
+
+    await ctx.page.keyboard.press('Control+,');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await searchInput.inputValue(), '');
+    await ctx.page.keyboard.press('Control+,');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
     assertCleanPage(ctx);
   });
 
@@ -529,23 +599,23 @@ describe('E2E UI regression (headless Chrome)', () => {
     await waitForAppReady(ctx.page);
     assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/128k');
 
-    // Override model meta via Usage modal UI
+    // Override model meta via embedded Usage tab inside Settings
     await openSettingsModal(ctx.page);
-    await ctx.page.locator('#settings-body button', { hasText: '用量与费用' }).click();
-    const usageOverlay = ctx.page.locator('#usage-modal-overlay');
-    await usageOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+    await selectSettingsTab(ctx.page, 'usage');
+    const usagePanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="usage"]');
+    await usagePanel.waitFor({ state: 'visible', timeout: 5_000 });
     await ctx.page.waitForFunction(
       () => {
-        const el = document.querySelector('#usage-modal-overlay .agent-modal-meta');
-        return el && !el.textContent?.includes('正在加载');
+        const el = document.querySelector('#settings-body .agent-modal-meta');
+        return Boolean(el && !el.textContent?.includes('正在加载'));
       },
       null,
       { timeout: 5_000 }
     );
 
-    const ctxInput = usageOverlay.locator('label.agent-form-field', { hasText: '上下文窗口 (Tokens)' }).locator('input');
+    const ctxInput = usagePanel.locator('label.agent-form-field', { hasText: '上下文窗口 (Tokens)' }).locator('input');
     await ctxInput.fill('200000');
-    await usageOverlay.locator('button[type="submit"]', { hasText: '保存' }).click();
+    await usagePanel.locator('button[type="submit"]', { hasText: '保存' }).click();
 
     await ctx.page.waitForFunction(
       () => document.getElementById('context-usage-label')?.textContent?.trim() === '0%/200k',
@@ -553,11 +623,14 @@ describe('E2E UI regression (headless Chrome)', () => {
       { timeout: 5_000 }
     );
 
-    await ctx.page.keyboard.press('Escape');
-    await usageOverlay.waitFor({ state: 'detached', timeout: 5_000 });
-
-    // Settings reflects updated dynamic context window
-    await openSettingsModal(ctx.page);
+    // Switch directly back to general tab in-place and confirm updated dynamic context window
+    await selectSettingsTab(ctx.page, 'general');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+    await ctx.page.waitForFunction(
+      () => document.getElementById('settings-body')?.textContent?.includes('200k (200,000 tokens)'),
+      null,
+      { timeout: 5_000 }
+    );
     const settingsText = await ctx.page.locator('#settings-body').innerText();
     assert.ok(settingsText.includes('200k (200,000 tokens)'), `Expected updated 200k in Settings, got: ${settingsText}`);
     await ctx.page.keyboard.press('Escape');
@@ -592,6 +665,29 @@ describe('E2E UI regression (headless Chrome)', () => {
     await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
     await waitForAppReady(ctx.page);
 
+    const checkSettingsTab = async (tabId, expectedTitle, expectedTexts) => {
+      await selectSettingsTab(ctx.page, tabId);
+      const panel = ctx.page.locator(`#settings-body .settings-mounted-panel[data-panel="${tabId}"]`);
+      await panel.waitFor({ state: 'visible', timeout: 5_000 });
+      await ctx.page.waitForFunction(
+        () => {
+          const el = document.querySelector('#settings-body .agent-modal-meta');
+          return Boolean(el && !el.textContent?.includes('正在加载') && !el.textContent?.includes('正在读取'));
+        },
+        null,
+        { timeout: 5_000 }
+      );
+      const titleText = (await ctx.page.locator('#settings-pane-title').innerText()).trim();
+      const bodyText = await ctx.page.locator('#settings-body').innerText();
+      const combinedText = `${titleText}\n${bodyText}`;
+      assert.ok(titleText.includes(expectedTitle), `Expected #settings-pane-title to include "${expectedTitle}", got: ${titleText}`);
+      for (const snippet of expectedTexts) {
+        assert.ok(combinedText.includes(snippet), `Expected "${snippet}" in Settings tab "${tabId}", got:\n${combinedText}`);
+      }
+      assert.ok(!combinedText.includes('加载失败'), `Settings tab "${tabId}" reported load failure:\n${combinedText}`);
+      assert.ok(!combinedText.includes('纯聊天'), `Settings tab "${tabId}" contains stale text "纯聊天"`);
+    };
+
     const checkModal = async (overlaySelector, expectedTexts, openFn) => {
       await openFn();
       const overlay = ctx.page.locator(overlaySelector);
@@ -615,23 +711,18 @@ describe('E2E UI regression (headless Chrome)', () => {
       await overlay.waitFor({ state: 'detached', timeout: 5_000 });
     };
 
-    // 1. Usage modal via Settings
-    await checkModal('#usage-modal-overlay', ['用量与模型配置', '按模型统计', '按日趋势'], async () => {
-      await openSettingsModal(ctx.page);
-      await ctx.page.locator('#settings-body button', { hasText: '用量与费用' }).click();
-    });
+    // 1-3. Usage, Search Config, and Automation tabs inside unified Settings dialog
+    await openSettingsModal(ctx.page);
+    await checkSettingsTab('usage', '用量与模型配置', ['按模型统计', '按日趋势']);
+    await checkSettingsTab('search', '联网搜索配置', ['搜索提供方', 'Tavily API Key', 'SearXNG Base URL']);
+    await checkSettingsTab('automation', '自动化与故障转移', ['改后 Hooks', '定时任务', '模型故障转移链']);
 
-    // 2. Search Config modal via Settings
-    await checkModal('#search-config-modal-overlay', ['联网搜索配置', '搜索提供方', 'Tavily API Key', 'SearXNG Base URL'], async () => {
-      await openSettingsModal(ctx.page);
-      await ctx.page.locator('#settings-body button', { hasText: '联网搜索配置' }).click();
-    });
-
-    // 3. Automation modal via Settings
-    await checkModal('#automation-modal-overlay', ['自动化与故障转移', '改后 Hooks', '定时任务', '模型故障转移链'], async () => {
-      await openSettingsModal(ctx.page);
-      await ctx.page.locator('#settings-body button', { hasText: '自动化 / Hooks' }).click();
-    });
+    // Verify returning to general tab works before closing Settings on Escape
+    await selectSettingsTab(ctx.page, 'general');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+    assert.ok((await ctx.page.locator('#settings-body').innerText()).includes('SQLite'));
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
 
     // 4. Processes modal via topbar chip (project mode)
     await ctx.page.click('.session-create-btn.is-project');
@@ -645,10 +736,39 @@ describe('E2E UI regression (headless Chrome)', () => {
       await ctx.page.click('#topbar-checkpoints-chip');
     });
 
-    // 6. CDP Browser modal via topbar chip
-    await checkModal('#cdp-modal-overlay', ['CDP', '127.0.0.1:9222', '在聊天模式中允许使用 CDP 工具'], async () => {
-      await ctx.page.click('#topbar-cdp-chip');
-    });
+    // 6. CDP Browser tab via topbar chip (opens unified Settings directly on cdp tab)
+    await ctx.page.click('#topbar-cdp-chip');
+    await ctx.page.waitForSelector('#settings-overlay:not([hidden])', { state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForSelector('#settings-body[data-active-tab="cdp"]', { state: 'visible', timeout: 5_000 });
+    await ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="cdp"]').waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => {
+        const body = document.getElementById('settings-body');
+        const refreshBtn = Array.from(body?.querySelectorAll('button') || [])
+          .find((btn) => btn.textContent?.trim() === '刷新');
+        return Boolean(body && body.textContent?.includes('127.0.0.1:9222') && refreshBtn && !refreshBtn.disabled);
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    const cdpTitle = (await ctx.page.locator('#settings-pane-title').innerText()).trim();
+    const cdpText = `${cdpTitle}\n${await ctx.page.locator('#settings-body').innerText()}`;
+    for (const snippet of ['CDP', '127.0.0.1:9222', '在聊天模式中允许使用 CDP 工具']) {
+      assert.ok(cdpText.includes(snippet), `Expected "${snippet}" in Settings CDP tab, got:\n${cdpText}`);
+    }
+    assert.ok(!cdpText.includes('加载失败'), `Settings CDP tab reported load failure:\n${cdpText}`);
+    assert.ok(!cdpText.includes('纯聊天'), 'Settings CDP tab contains stale text "纯聊天"');
+
+    // Switching back to general tab works from CDP tab, and Escape hides Settings
+    await selectSettingsTab(ctx.page, 'general');
+    assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+    await ctx.page.waitForFunction(
+      () => document.getElementById('settings-body')?.textContent?.includes('SQLite'),
+      null,
+      { timeout: 5_000 }
+    );
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
 
     assertCleanPage(ctx);
   });
@@ -973,30 +1093,31 @@ describe('E2E UI regression (headless Chrome)', () => {
       await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
       await waitForAppReady(ctx.page);
 
-      // Capture baseline tool count in Settings
+      // Capture baseline tool count on general tab in Settings
       await openSettingsModal(ctx.page);
       const beforeToolCount = await readSettingsToolCount(ctx.page);
 
-      // Navigate to MCP 服务器管理 modal
-      await ctx.page.locator('#settings-body button', { hasText: 'MCP 服务器管理' }).click();
-      const mcpOverlay = ctx.page.locator('#mcp-modal-overlay');
-      await mcpOverlay.waitFor({ state: 'visible', timeout: 5_000 });
+      // Switch to MCP 服务器 tab inside unified Settings dialog
+      await selectSettingsTab(ctx.page, 'mcp');
+      assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+      const mcpPanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="mcp"]');
+      await mcpPanel.waitFor({ state: 'visible', timeout: 5_000 });
 
       // Configure remote HTTP MCP server
-      await mcpOverlay.locator('select.agent-select').selectOption('http');
-      await mcpOverlay.locator('label.agent-form-field', { hasText: '名称 *' }).locator('input').fill('E2E Mock HTTP');
-      await mcpOverlay.locator('label.agent-form-field', { hasText: 'URL *' }).locator('input').fill(mockMcp.url);
-      await mcpOverlay.locator('button[type="submit"]', { hasText: '保存' }).click();
+      await mcpPanel.locator('select.agent-select').selectOption('http');
+      await mcpPanel.locator('label.agent-form-field', { hasText: '名称 *' }).locator('input').fill('E2E Mock HTTP');
+      await mcpPanel.locator('label.agent-form-field', { hasText: 'URL *' }).locator('input').fill(mockMcp.url);
+      await mcpPanel.locator('button[type="submit"]', { hasText: '保存' }).click();
 
-      const serverCard = mcpOverlay.locator('.agent-modal-card', { hasText: 'E2E Mock HTTP' });
+      const serverCard = mcpPanel.locator('.agent-modal-card', { hasText: 'E2E Mock HTTP' });
       await serverCard.waitFor({ state: 'visible', timeout: 5_000 });
       assert.ok((await serverCard.innerText()).includes('未连接'));
 
-      // Connect and verify 已连接 + 1 工具
+      // Connect and verify 已连接 + 1 工具 + sidebar badge shows 1
       await serverCard.locator('button', { hasText: '连接' }).click();
       await ctx.page.waitForFunction(
         () => {
-          const cards = Array.from(document.querySelectorAll('#mcp-modal-overlay .agent-modal-card'));
+          const cards = Array.from(document.querySelectorAll('#settings-body .agent-modal-card'));
           const target = cards.find((c) => c.textContent?.includes('E2E Mock HTTP'));
           return Boolean(target && target.textContent?.includes('已连接') && target.textContent?.includes('1 工具'));
         },
@@ -1009,16 +1130,40 @@ describe('E2E UI regression (headless Chrome)', () => {
       assert.ok(mockMcp.seenMethods.includes('initialize'), 'Mock MCP server should receive initialize');
       assert.ok(mockMcp.seenMethods.includes('tools/list'), 'Mock MCP server should receive tools/list');
 
-      // Close MCP modal and verify Settings tool count increased by 1
-      await ctx.page.keyboard.press('Escape');
-      await mcpOverlay.waitFor({ state: 'detached', timeout: 5_000 });
+      await ctx.page.waitForFunction(
+        () => {
+          const mcpNav = document.querySelector('#settings-nav [data-settings-tab="mcp"]');
+          return Boolean(mcpNav && mcpNav.innerText?.includes('1'));
+        },
+        null,
+        { timeout: 5_000 }
+      );
+      const mcpNavText = (await ctx.page.locator('#settings-nav [data-settings-tab="mcp"]').innerText()).trim();
+      assert.ok(mcpNavText.includes('1'), `Expected MCP sidebar badge to show "1", got: ${mcpNavText}`);
 
-      await openSettingsModal(ctx.page);
+      // Switch directly back to general tab and verify Settings tool count increased by 1
+      await selectSettingsTab(ctx.page, 'general');
+      assert.equal(await ctx.page.locator('#settings-overlay').isVisible(), true);
+      await ctx.page.waitForFunction(
+        (expectedCount) => {
+          const body = document.getElementById('settings-body');
+          return Boolean(
+            body &&
+            body.textContent?.includes(`${expectedCount} 个`) &&
+            body.textContent?.includes('已连接 1 · 1 个工具')
+          );
+        },
+        beforeToolCount + 1,
+        { timeout: 5_000 }
+      );
       const afterToolCount = await readSettingsToolCount(ctx.page);
       assert.equal(afterToolCount, beforeToolCount + 1, `Expected tool count to increase from ${beforeToolCount} to ${beforeToolCount + 1}, got ${afterToolCount}`);
 
       const settingsText = await ctx.page.locator('#settings-body').innerText();
       assert.ok(settingsText.includes('已连接 1 · 1 个工具'), `Expected MCP summary pill in Settings, got: ${settingsText}`);
+
+      await ctx.page.keyboard.press('Escape');
+      await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
 
       assertCleanPage(ctx);
     } finally {
@@ -1254,6 +1399,7 @@ describe('v1.0.2 UI E2E', () => {
     await waitForAppReady(ctx.page);
 
     await openSettingsModal(ctx.page);
+    await selectSettingsTab(ctx.page, 'runtime');
 
     const card = ctx.page.locator('#settings-body .runtime-settings-card');
     await card.waitFor({ state: 'visible', timeout: 5_000 });
@@ -1322,6 +1468,7 @@ describe('v1.0.2 UI E2E', () => {
     await ctx.page.reload({ waitUntil: 'networkidle' });
     await waitForAppReady(ctx.page);
     await openSettingsModal(ctx.page);
+    await selectSettingsTab(ctx.page, 'runtime');
 
     const reloadedCard = ctx.page.locator('#settings-body .runtime-settings-card');
     await reloadedCard.waitFor({ state: 'visible', timeout: 5_000 });
@@ -1468,6 +1615,7 @@ describe('v1.0.4 & P1 UI E2E', () => {
     await waitForAppReady(ctx.page);
 
     await openSettingsModal(ctx.page);
+    await selectSettingsTab(ctx.page, 'runtime');
 
     const protocolSelect = ctx.page.locator('#runtime-api-protocol-select');
     await protocolSelect.waitFor({ state: 'visible', timeout: 5_000 });
@@ -1518,6 +1666,7 @@ describe('v1.0.4 & P1 UI E2E', () => {
     await ctx.page.reload({ waitUntil: 'networkidle' });
     await waitForAppReady(ctx.page);
     await openSettingsModal(ctx.page);
+    await selectSettingsTab(ctx.page, 'runtime');
 
     await ctx.page.waitForFunction(
       () => {
@@ -1548,6 +1697,7 @@ describe('v1.0.4 & P1 UI E2E', () => {
     await ctx.page.reload({ waitUntil: 'networkidle' });
     await waitForAppReady(ctx.page);
     await openSettingsModal(ctx.page);
+    await selectSettingsTab(ctx.page, 'runtime');
 
     await ctx.page.locator('#settings-body .exec-policy-empty').waitFor({ state: 'visible', timeout: 5_000 });
     assert.equal(await ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item').count(), 0);
@@ -1895,7 +2045,7 @@ describe('v1.0.4 & P1 UI E2E', () => {
     await ctx.page.evaluate(() => window.__emitUpdaterState({ status: 'not-available', availableVersion: '' }));
     await settingsBadge.waitFor({ state: 'hidden', timeout: 5_000 });
     assert.equal(await sidebarBadge.isHidden(), true);
-    assert.equal(await ctx.page.locator('#open-settings').getAttribute('title'), '设置与运行环境');
+    assert.equal(await ctx.page.locator('#open-settings').getAttribute('title'), '设置与运行环境 (Ctrl+,)');
 
     assertCleanPage(ctx);
   });
@@ -1977,6 +2127,164 @@ describe('v1.0.4 & P1 UI E2E', () => {
     await ctx.page.reload({ waitUntil: 'networkidle' });
     await waitForReadyStatus(ctx.page);
     assert.equal((await ctx.page.locator('#context-usage-label').innerText()).trim(), '0%/512k');
+
+    assertCleanPage(ctx);
+  });
+
+  it('supports /help & /settings [tab] slash commands, MCP lossless edit, Automation in-place edit, Usage presets, Search reset, ExecPolicy dedup, and modal focus trap', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // 1. Slash command /help renders markdown help (verifying leading-slash dispatch fix)
+    const composerInput = ctx.page.locator('#input');
+    await composerInput.fill('/help');
+    await composerInput.press('Enter');
+    await ctx.page.waitForFunction(
+      () => {
+        const text = document.getElementById('messages')?.innerText || '';
+        return text.includes('可用斜杠命令') && text.includes('Ctrl+,');
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // 2. Slash command /settings mcp opens unified Settings directly on MCP tab
+    await composerInput.fill('/settings mcp');
+    await composerInput.press('Enter');
+    await ctx.page.waitForSelector('#settings-overlay:not([hidden])', { state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForSelector('#settings-body[data-active-tab="mcp"]', { state: 'visible', timeout: 5_000 });
+
+    // 3. MCP lossless args with spaces + locked ID during edit
+    const mcpPanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="mcp"]');
+    await mcpPanel.waitFor({ state: 'visible', timeout: 5_000 });
+    const mcpIdInput = mcpPanel.locator('label.agent-form-field', { hasText: 'ID（可选）' }).locator('input');
+    const mcpNameInput = mcpPanel.locator('label.agent-form-field', { hasText: '名称 *' }).locator('input');
+    const mcpCmdInput = mcpPanel.locator('label.agent-form-field', { hasText: '命令 *' }).locator('input');
+    const mcpArgsInput = mcpPanel.locator('label.agent-form-field', { hasText: '参数（args）' }).locator('textarea');
+
+    await mcpIdInput.fill('fs-spaced');
+    await mcpNameInput.fill('Spaced Server');
+    await mcpCmdInput.fill('node');
+    await mcpArgsInput.fill('-y "C:\\My Folder\\server.js"');
+    await mcpPanel.locator('button[type="submit"]').click();
+
+    const mcpCard = mcpPanel.locator('.agent-modal-card', { hasText: 'Spaced Server' });
+    await mcpCard.waitFor({ state: 'visible', timeout: 5_000 });
+    await mcpCard.locator('button', { hasText: '编辑' }).click();
+
+    assert.equal(await mcpCard.evaluate((el) => el.classList.contains('is-editing')), true);
+    assert.equal(await mcpIdInput.evaluate((el) => el.readOnly), true, 'Expected MCP ID input to be readOnly while editing');
+    const editedArgs = await mcpArgsInput.inputValue();
+    assert.ok(editedArgs.includes('"C:\\My Folder\\server.js"') || editedArgs.includes('"C:\\\\My Folder\\\\server.js"'), `Expected quoted path in args, got: ${editedArgs}`);
+
+    await mcpNameInput.fill('Spaced Server Updated');
+    await mcpPanel.locator('button[type="submit"]', { hasText: '保存修改' }).click();
+    await mcpPanel.locator('.agent-modal-card', { hasText: 'Spaced Server Updated' }).waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await mcpPanel.locator('.agent-modal-card').count(), 1, 'Editing existing MCP server must update in place without duplicating');
+    assert.equal(await mcpIdInput.evaluate((el) => el.readOnly), false, 'Expected MCP ID input to unlock after save');
+
+    // 4. Automation in-place editing for Post-Edit Hooks & Scheduled Tasks
+    await selectSettingsTab(ctx.page, 'automation');
+    const autoPanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="automation"]');
+    await autoPanel.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => !document.querySelector('#settings-body .agent-modal-meta')?.textContent?.includes('正在加载'),
+      null,
+      { timeout: 5_000 }
+    );
+
+    const hookForm = autoPanel.locator('form.agent-form-card').first();
+    await hookForm.locator('label.agent-form-field', { hasText: 'Hook 名称' }).locator('input').fill('Lint Hook');
+    await hookForm.locator('label.agent-form-field', { hasText: '命令 *' }).locator('input').fill('echo lint-v1');
+    await hookForm.locator('button[type="submit"]').click();
+
+    const hookCard = autoPanel.locator('.agent-modal-card', { hasText: 'Lint Hook' });
+    await hookCard.waitFor({ state: 'visible', timeout: 5_000 });
+    await hookCard.locator('button', { hasText: '编辑' }).click();
+    assert.equal(await hookCard.evaluate((el) => el.classList.contains('is-editing')), true);
+    await hookForm.locator('label.agent-form-field', { hasText: '命令 *' }).locator('input').fill('echo lint-v2');
+    await hookForm.locator('button[type="submit"]', { hasText: '保存 Hook' }).click();
+    await autoPanel.locator('.agent-modal-card', { hasText: 'echo lint-v2' }).waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await autoPanel.locator('.agent-section-box').first().locator('.agent-modal-card').count(), 1, 'Editing Hook must update in place');
+
+    // 5. Usage Context Window preset pills (1M -> 1048576)
+    await selectSettingsTab(ctx.page, 'usage');
+    const usagePanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="usage"]');
+    await usagePanel.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => !document.querySelector('#settings-body .agent-modal-meta')?.textContent?.includes('正在加载'),
+      null,
+      { timeout: 5_000 }
+    );
+    const preset1M = usagePanel.locator('.ctx-preset-btn', { hasText: '1M' });
+    await preset1M.click();
+    const ctxInput = usagePanel.locator('label.agent-form-field', { hasText: '上下文窗口 (Tokens)' }).locator('input');
+    assert.equal(await ctxInput.inputValue(), '1048576');
+    assert.equal(await preset1M.evaluate((el) => el.classList.contains('is-active')), true);
+
+    // 6. Search Config dirty reset & refresh button
+    await selectSettingsTab(ctx.page, 'search');
+    const searchPanel = ctx.page.locator('#settings-body .settings-mounted-panel[data-panel="search"]');
+    await searchPanel.waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.waitForFunction(
+      () => !document.querySelector('#settings-body .agent-modal-meta')?.textContent?.includes('正在读取'),
+      null,
+      { timeout: 5_000 }
+    );
+    const searchResetBtn = searchPanel.locator('button', { hasText: '重置' });
+    assert.equal(await searchResetBtn.isHidden(), true);
+    const searxInput = searchPanel.locator('label.agent-form-field', { hasText: 'SearXNG Base URL' }).locator('input');
+    await searxInput.fill('https://searx.local');
+    await searchResetBtn.waitFor({ state: 'visible', timeout: 5_000 });
+    await searchResetBtn.click();
+    assert.equal(await searxInput.inputValue(), '');
+    assert.equal(await searchResetBtn.isHidden(), true);
+
+    // 7. ExecPolicy duplicate rule prevention
+    await selectSettingsTab(ctx.page, 'runtime');
+    const policyForm = ctx.page.locator('#settings-body .exec-policy-form');
+    await policyForm.waitFor({ state: 'visible', timeout: 5_000 });
+    await policyForm.locator('.exec-policy-select').selectOption('allow');
+    await policyForm.locator('.exec-policy-prefix-input').fill('npm test');
+    await policyForm.locator('.exec-policy-add-btn').click();
+    await ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await policyForm.locator('.exec-policy-select').selectOption('allow');
+    await policyForm.locator('.exec-policy-prefix-input').fill('npm   test');
+    await policyForm.locator('.exec-policy-add-btn').click();
+    await ctx.page.waitForFunction(
+      () => {
+        const fb = document.querySelector('#settings-body .exec-policy-feedback.is-error');
+        return Boolean(fb && fb.textContent?.includes('已存在'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    assert.equal(await ctx.page.locator('#settings-body .exec-policy-list .exec-policy-item').count(), 1);
+
+    // 8. Modal focus trap keeps Tab inside .settings-dialog
+    await ctx.page.locator('#close-settings').focus();
+    await ctx.page.keyboard.press('Tab');
+    const focusInsideSettings = await ctx.page.evaluate(() => {
+      const dialog = document.querySelector('#settings-overlay .settings-dialog');
+      return Boolean(dialog && dialog.contains(document.activeElement));
+    });
+    assert.equal(focusInsideSettings, true, 'Tab from last focusable element must wrap inside Settings dialog');
+
+    // Close and verify Chinese alias slash command /settings 自动化
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
+    await composerInput.fill('/settings 自动化');
+    await composerInput.press('Enter');
+    await ctx.page.waitForSelector('#settings-body[data-active-tab="automation"]', { state: 'visible', timeout: 5_000 });
+    await ctx.page.keyboard.press('Escape');
+    await ctx.page.locator('#settings-overlay').waitFor({ state: 'hidden', timeout: 5_000 });
 
     assertCleanPage(ctx);
   });

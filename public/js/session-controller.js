@@ -981,9 +981,77 @@ export function initSessionController({
     }
   }
 
+  const SETTINGS_TAB_ALIASES = Object.freeze({
+    general: 'general',
+    常规: 'general',
+    环境: 'general',
+    外观: 'general',
+    theme: 'general',
+    主题: 'general',
+    runtime: 'runtime',
+    permission: 'runtime',
+    permissions: 'runtime',
+    policy: 'runtime',
+    execpolicy: 'runtime',
+    权限: 'runtime',
+    策略: 'runtime',
+    mcp: 'mcp',
+    server: 'mcp',
+    servers: 'mcp',
+    服务器: 'mcp',
+    cdp: 'cdp',
+    browser: 'cdp',
+    chrome: 'cdp',
+    edge: 'cdp',
+    浏览器: 'cdp',
+    search: 'search',
+    web: 'search',
+    搜索: 'search',
+    联网: 'search',
+    联网搜索: 'search',
+    automation: 'automation',
+    hooks: 'automation',
+    hook: 'automation',
+    cron: 'automation',
+    task: 'automation',
+    tasks: 'automation',
+    fallback: 'automation',
+    自动化: 'automation',
+    定时: 'automation',
+    故障转移: 'automation',
+    usage: 'usage',
+    cost: 'usage',
+    model: 'usage',
+    models: 'usage',
+    token: 'usage',
+    tokens: 'usage',
+    用量: 'usage',
+    费用: 'usage',
+    模型: 'usage',
+    updates: 'updates',
+    update: 'updates',
+    version: 'updates',
+    更新: 'updates',
+    软件更新: 'updates',
+    shortcuts: 'shortcuts',
+    shortcut: 'shortcuts',
+    keys: 'shortcuts',
+    keyboard: 'shortcuts',
+    快捷键: 'shortcuts',
+  });
+
+  function resolveSettingsTabAlias(rawArgs) {
+    const rawArg = String(rawArgs ?? '').trim().toLowerCase();
+    if (!rawArg) return '';
+    if (SETTINGS_TAB_ALIASES[rawArg]) return SETTINGS_TAB_ALIASES[rawArg];
+    const firstToken = rawArg.split(/\s+/)[0] || '';
+    return (firstToken && SETTINGS_TAB_ALIASES[firstToken]) || '';
+  }
+
   function handleSlashCommand(rawCmd, args = '') {
     const { chat, sidebar, inspector, terminal, overlays } = getModules();
-    const cmd = String(rawCmd ?? '').trim().toLowerCase();
+    const raw = String(rawCmd ?? '').trim().toLowerCase();
+    const cmd = raw ? (raw.startsWith('/') ? raw : `/${raw}`) : '';
     switch (cmd) {
       case '/new':
         handleNewSession();
@@ -1019,9 +1087,11 @@ export function initSessionController({
       case '/terminal':
         terminal?.toggle();
         return true;
-      case '/settings':
-        overlays?.openSettings();
+      case '/settings': {
+        const tab = resolveSettingsTabAlias(args);
+        overlays?.openSettings(tab ? { tab } : undefined);
         return true;
+      }
       case '/demo':
         openInspectorTab('cs-demo');
         ensureCsDemoMounted();
@@ -1038,7 +1108,6 @@ export function initSessionController({
         return true;
       }
       default:
-        if (args) return false;
         return false;
     }
   }

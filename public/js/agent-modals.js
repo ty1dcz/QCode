@@ -474,10 +474,24 @@ export function initAgentModals({
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.className = 'icon-btn';
+    closeBtn.className = 'icon-btn modal-close-btn';
     closeBtn.title = '关闭 (Esc)';
     closeBtn.setAttribute('aria-label', `关闭${title}`);
-    closeBtn.textContent = '×';
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const closeSvg = document.createElementNS(svgNS, 'svg');
+    closeSvg.setAttribute('viewBox', '0 0 24 24');
+    closeSvg.setAttribute('width', '16');
+    closeSvg.setAttribute('height', '16');
+    closeSvg.setAttribute('fill', 'none');
+    closeSvg.setAttribute('stroke', 'currentColor');
+    closeSvg.setAttribute('stroke-width', '1.7');
+    closeSvg.setAttribute('stroke-linecap', 'round');
+    closeSvg.setAttribute('stroke-linejoin', 'round');
+    closeSvg.setAttribute('aria-hidden', 'true');
+    const closePath = document.createElementNS(svgNS, 'path');
+    closePath.setAttribute('d', 'M18 6 6 18M6 6l12 12');
+    closeSvg.appendChild(closePath);
+    closeBtn.appendChild(closeSvg);
     closeBtn.addEventListener('click', () => closeAgentModal());
 
     header.append(titleElNode, closeBtn);
@@ -1220,6 +1234,19 @@ export function initAgentModals({
     return args;
   }
 
+  function formatMcpArgs(args) {
+    if (!Array.isArray(args) || !args.length) return '';
+    return args
+      .map((arg) => {
+        const str = String(arg ?? '');
+        if (str === '') return '""';
+        const needsQuote = /[\s"']/.test(str) || /\\\\/.test(str) || /\\$/.test(str);
+        if (!needsQuote) return str;
+        return `"${str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      })
+      .join(' ');
+  }
+
   function parseMcpKeyValue(raw, label = '环境变量') {
     const map = {};
     const lines = String(raw || '').split(/\r?\n/);
@@ -1247,21 +1274,25 @@ export function initAgentModals({
       });
   }
 
-  function openMcpModal() {
+  function mountMcpPanel(container, { isActive = null } = {}) {
+    const DEFAULT_MCP_META = '支持 stdio / HTTP / SSE；仅显式点击「连接」后才会启用外部工具服务。';
+    let destroyed = false;
     let busyId = null;
+    let editingServerId = null;
+    let loadSeq = 0;
+    let renderList = null;
     const confirmDeleteIds = new Set();
+    const isAlive = () => !destroyed && (typeof isActive === 'function' ? Boolean(isActive()) : container.isConnected);
 
-    const modal = openAgentModal({
-      id: 'mcp-modal-overlay',
-      title: 'MCP 服务器管理',
-      type: 'mcp',
-    });
+    const panel = document.createElement('div');
+    panel.className = 'settings-mounted-panel';
+    panel.dataset.panel = 'mcp';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'agent-modal-toolbar';
     const metaEl = document.createElement('span');
     metaEl.className = 'agent-modal-meta';
-    metaEl.textContent = '支持 stdio / HTTP / SSE；仅显式点击「连接」后才会启用外部工具服务。';
+    metaEl.textContent = DEFAULT_MCP_META;
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
     refreshBtn.className = 'ghost-button small-button';
@@ -1385,7 +1416,12 @@ export function initAgentModals({
     formActions.append(cancelEditBtn, saveBtn);
 
     const resetForm = () => {
+      editingServerId = null;
+      formTitle.textContent = '添加 / 更新 MCP 服务器';
       idInput.value = '';
+      idInput.readOnly = false;
+      idInput.classList.remove('is-readonly');
+      idInput.title = '';
       nameInput.value = '';
       transportSelect.value = 'stdio';
       cmdInput.value = '';
@@ -1395,13 +1431,19 @@ export function initAgentModals({
       headersInput.value = '';
       envInput.placeholder = '可选，每行一个 KEY=VALUE（仅回显键名，不回显密钥值）';
       headersInput.placeholder = '可选，每行一个 KEY=VALUE，例如 Authorization=Bearer ...（仅回显键名）';
+      cancelEditBtn.textContent = '重置表单';
       cancelEditBtn.hidden = true;
+      saveBtn.textContent = '保存';
       syncTransportFields();
+      if (isAlive() && typeof renderList === 'function') {
+        renderList();
+      }
     };
     cancelEditBtn.addEventListener('click', resetForm);
 
     form.append(formTitle, grid, formActions);
-    modal.body.append(toolbar, listEl, form);
+    panel.append(toolbar, listEl, form);
+    container.appendChild(panel);
 
     const syncToolsAfterMcpChange = async () => {
       try {
@@ -1421,8 +1463,8 @@ export function initAgentModals({
       }
     };
 
-    const renderList = () => {
-      if (!modal.isOpen()) return;
+    renderList = () => {
+      if (!isAlive()) return;
       const servers = Array.isArray(getState('mcpServers')) ? getState('mcpServers') : [];
       listEl.textContent = '';
 
@@ -1440,7 +1482,7 @@ export function initAgentModals({
         const isRemote = transport === 'http' || transport === 'sse';
 
         const card = document.createElement('div');
-        card.className = 'agent-modal-card';
+        card.className = `agent-modal-card${editingServerId && editingServerId === srv.id ? ' is-editing' : ''}`;
 
         const head = document.createElement('div');
         head.className = 'agent-modal-card-head';
@@ -1500,11 +1542,16 @@ export function initAgentModals({
         editBtn.disabled = isBusy;
         editBtn.textContent = '编辑';
         editBtn.addEventListener('click', () => {
+          editingServerId = srv.id || null;
+          formTitle.textContent = `编辑 MCP 服务器 · ${srv.name || srv.id}`;
           idInput.value = srv.id || '';
+          idInput.readOnly = true;
+          idInput.classList.add('is-readonly');
+          idInput.title = '编辑已有服务器时 ID 不可修改；如需新建请先点击「取消编辑」';
           nameInput.value = srv.name || '';
           transportSelect.value = transport;
           cmdInput.value = srv.command || '';
-          argsInput.value = Array.isArray(srv.args) ? srv.args.join(' ') : '';
+          argsInput.value = formatMcpArgs(srv.args);
           urlInput.value = srv.url || '';
           envInput.value = '';
           headersInput.value = '';
@@ -1516,8 +1563,11 @@ export function initAgentModals({
           headersInput.placeholder = hKeys.length
             ? `留空保留已有 headers（${hKeys.join(', ')}）`
             : '可选，每行一个 KEY=VALUE（仅回显键名）';
+          cancelEditBtn.textContent = '取消编辑';
           cancelEditBtn.hidden = false;
+          saveBtn.textContent = '保存修改';
           syncTransportFields();
+          renderList();
           form.scrollIntoView({ block: 'nearest' });
           nameInput.focus();
         });
@@ -1583,7 +1633,7 @@ export function initAgentModals({
             confirmDeleteIds.add(srv.id);
             renderList();
             setTimeout(() => {
-              if (confirmDeleteIds.delete(srv.id) && modal.isOpen()) renderList();
+              if (confirmDeleteIds.delete(srv.id) && isAlive()) renderList();
             }, 4000);
             return;
           }
@@ -1595,6 +1645,9 @@ export function initAgentModals({
             if (Array.isArray(res?.servers)) setState({ mcpServers: res.servers });
             else await loadServers();
             await syncToolsAfterMcpChange();
+            if (editingServerId && editingServerId === srv.id) {
+              resetForm();
+            }
             showToast(`已删除 MCP：${srv.name || srv.id}`, 'info', 1800);
           } catch (err) {
             showToast(`删除失败：${err?.message || '未知错误'}`, 'error');
@@ -1620,14 +1673,23 @@ export function initAgentModals({
     };
 
     const loadServers = async () => {
+      const seq = ++loadSeq;
+      refreshBtn.disabled = true;
       try {
         const res = await api.listMcpServers();
+        if (!isAlive() || seq !== loadSeq) return;
         if (Array.isArray(res?.servers)) {
           setState({ mcpServers: res.servers });
         }
+        metaEl.textContent = DEFAULT_MCP_META;
         renderList();
       } catch (err) {
+        if (!isAlive() || seq !== loadSeq) return;
         metaEl.textContent = `读取 MCP 列表失败：${err?.message || '未知错误'}`;
+      } finally {
+        if (seq === loadSeq && isAlive()) {
+          refreshBtn.disabled = false;
+        }
       }
     };
 
@@ -1704,19 +1766,37 @@ export function initAgentModals({
         const res = await api.saveMcpServer(cfg);
         if (Array.isArray(res?.servers)) setState({ mcpServers: res.servers });
         else await loadServers();
-        resetForm();
+        if (isAlive()) {
+          resetForm();
+        }
         showToast('已保存 MCP 服务器，请手动点击「连接」启用', 'success', 2600);
-        renderList();
       } catch (err) {
         showToast(`保存失败：${err?.message || '未知错误'}`, 'error');
       } finally {
-        saveBtn.disabled = false;
+        if (isAlive()) saveBtn.disabled = false;
       }
     });
 
     refreshBtn.addEventListener('click', () => void loadServers());
     renderList();
     void loadServers();
+
+    return {
+      destroy() {
+        destroyed = true;
+      },
+    };
+  }
+
+  function openMcpModal() {
+    let mounted = null;
+    const modal = openAgentModal({
+      id: 'mcp-modal-overlay',
+      title: 'MCP 服务器管理',
+      type: 'mcp',
+      onCleanup: () => mounted?.destroy?.(),
+    });
+    mounted = mountMcpPanel(modal.body, { isActive: modal.isOpen });
   }
 
   permChipBtn?.addEventListener('click', () => openPermissionPopover());
@@ -1739,6 +1819,7 @@ export function initAgentModals({
     refreshProcessesState,
     openProcessesModal,
     openCheckpointsModal,
+    mountMcpPanel,
     openMcpModal,
     updateAgentControlsVisibility,
     updatePermissionChip,

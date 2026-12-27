@@ -131,7 +131,7 @@
             id="open-settings"
             class="icon-btn"
             type="button"
-            title="设置与运行环境"
+            title="设置与运行环境 (Ctrl+,)"
             aria-label="打开设置"
           >
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -526,21 +526,54 @@
   <!-- Settings Overlay -->
   <div id="settings-overlay" class="overlay-backdrop" hidden>
     <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-      <div class="settings-header">
-        <div class="settings-title-group">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
-          <h2 id="settings-title">设置与运行环境</h2>
+      <aside class="settings-sidebar" aria-label="设置分类">
+        <div class="settings-sidebar-header">
+          <span class="settings-sidebar-brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </span>
+          <h2 id="settings-title" class="settings-sidebar-title">设置</h2>
         </div>
-        <button id="close-settings" class="icon-btn" type="button" title="关闭设置 (Esc)" aria-label="关闭设置">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M18 6 6 18M6 6l12 12" />
+        <div class="settings-sidebar-search">
+          <svg class="settings-search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <path d="m21 21-4.3-4.3" />
           </svg>
-        </button>
+          <input
+            id="settings-search-input"
+            class="settings-search-input"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="筛选设置项…"
+            aria-label="筛选设置菜单"
+          />
+          <kbd id="settings-search-kbd" class="settings-search-kbd" aria-hidden="true">/</kbd>
+          <button id="settings-search-clear" class="settings-search-clear" type="button" hidden title="清除筛选" aria-label="清除筛选">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <nav id="settings-nav" class="settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置菜单"></nav>
+        <div id="settings-sidebar-footer" class="settings-sidebar-footer"></div>
+      </aside>
+      <div class="settings-main">
+        <header class="settings-pane-header">
+          <div class="settings-pane-heading">
+            <h3 id="settings-pane-title" class="settings-pane-title">常规与环境</h3>
+            <p id="settings-pane-subtitle" class="settings-pane-subtitle">查看运行环境状态、外观主题与工作台快捷操作</p>
+          </div>
+          <button id="close-settings" class="icon-btn settings-close-btn" type="button" title="关闭设置 (Esc)" aria-label="关闭设置">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </header>
+        <div id="settings-body" class="settings-body" role="tabpanel"></div>
       </div>
-      <div id="settings-body" class="settings-body"></div>
     </div>
   </div>
 

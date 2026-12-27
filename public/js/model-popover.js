@@ -25,6 +25,7 @@ export function initModelPopover({
   let remoteModels = [];
   let modelTestStatus = null; // { ok: boolean, text: string } | null
   let modelTestBusy = false;
+  let apiKeyVisible = false;
   let draftConn = { name: '', baseUrl: '', model: '', apiKey: '', useCurrentKey: false };
 
   function updateModelPillDisplay() {
@@ -43,6 +44,7 @@ export function initModelPopover({
   }
 
   function closeModelPopover() {
+    apiKeyVisible = false;
     if (!modelPopoverEl) return;
     modelPopoverEl.remove();
     modelPopoverEl = null;
@@ -123,6 +125,7 @@ export function initModelPopover({
     draftConn.apiKey = '';
     draftConn.name = '';
     draftConn.useCurrentKey = false;
+    apiKeyVisible = false;
   }
 
   async function saveModelSettings(patch) {
@@ -132,6 +135,7 @@ export function initModelPopover({
       if (patch.baseUrl !== undefined) {
         draftConn.baseUrl = updated?.baseUrl || draftConn.baseUrl;
         draftConn.apiKey = '';
+        apiKeyVisible = false;
       }
       if (modelPopoverEl) renderModelPopoverContent();
       const summary = patch.baseUrl
@@ -165,6 +169,7 @@ export function initModelPopover({
       draftConn.apiKey = '';
       draftConn.name = '';
       draftConn.useCurrentKey = false;
+      apiKeyVisible = false;
       modelTestStatus = { ok: true, text: `已保存并切换至 ${updated?.model || model}` };
       if (modelPopoverEl) {
         renderModelPopoverContent();
@@ -182,6 +187,7 @@ export function initModelPopover({
     try {
       const updated = await api.activateModelProfile(profileId);
       applyModelsPayload(updated);
+      apiKeyVisible = false;
       syncDraftFromCurrent();
       remoteModels = [];
       modelTestStatus = null;
@@ -328,6 +334,7 @@ export function initModelPopover({
     cfgToggleBtn.textContent = modelConfigOpen ? '收起端点配置' : '配置 URL / 模型';
     cfgToggleBtn.addEventListener('click', () => {
       modelConfigOpen = !modelConfigOpen;
+      if (!modelConfigOpen) apiKeyVisible = false;
       if (modelConfigOpen && !draftConn.baseUrl) syncDraftFromCurrent();
       renderModelPopoverContent();
       positionModelPopover();
@@ -416,8 +423,11 @@ export function initModelPopover({
       modelIdInput.setAttribute('aria-label', '配置模型 ID');
       modelIdInput.addEventListener('input', () => { draftConn.model = modelIdInput.value; });
 
+      const keyRow = document.createElement('div');
+      keyRow.className = 'model-conn-key-row';
+
       const keyInput = document.createElement('input');
-      keyInput.type = 'password';
+      keyInput.type = apiKeyVisible ? 'text' : 'password';
       keyInput.className = 'model-custom-input';
       keyInput.autocomplete = 'off';
       keyInput.placeholder = modelMeta.hasApiKey
@@ -426,6 +436,21 @@ export function initModelPopover({
       keyInput.value = draftConn.apiKey;
       keyInput.setAttribute('aria-label', 'API Key');
       keyInput.addEventListener('input', () => { draftConn.apiKey = keyInput.value; });
+
+      const keyEyeBtn = document.createElement('button');
+      keyEyeBtn.type = 'button';
+      keyEyeBtn.className = 'inline-card-btn search-key-eye-btn';
+      keyEyeBtn.textContent = apiKeyVisible ? '隐藏' : '显示';
+      keyEyeBtn.setAttribute('aria-pressed', apiKeyVisible ? 'true' : 'false');
+      keyEyeBtn.setAttribute('aria-label', '显示或隐藏 API Key');
+      keyEyeBtn.addEventListener('click', () => {
+        apiKeyVisible = !apiKeyVisible;
+        keyInput.type = apiKeyVisible ? 'text' : 'password';
+        keyEyeBtn.textContent = apiKeyVisible ? '隐藏' : '显示';
+        keyEyeBtn.setAttribute('aria-pressed', apiKeyVisible ? 'true' : 'false');
+      });
+
+      keyRow.append(keyInput, keyEyeBtn);
 
       const nameInput = document.createElement('input');
       nameInput.type = 'text';
@@ -467,7 +492,7 @@ export function initModelPopover({
         handleSaveModelProfile();
       });
 
-      connSection.append(urlInput, modelIdInput, keyInput, nameInput, useKeyLabel, actionRow);
+      connSection.append(urlInput, modelIdInput, keyRow, nameInput, useKeyLabel, actionRow);
 
       if (modelTestStatus) {
         const statusEl = document.createElement('div');

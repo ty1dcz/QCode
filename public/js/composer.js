@@ -67,7 +67,7 @@ export const SLASH_COMMANDS = Object.freeze([
   { name: 'tools', label: '/tools', title: '工具列表', desc: '查看已启用的工具与工具包' },
   { name: 'skills', label: '/skills', title: '技能与上下文', desc: '浏览 SKILL.md 与 AGENTS.md' },
   { name: 'terminal', label: '/terminal', title: '终端抽屉', desc: '切换底部集成终端' },
-  { name: 'settings', label: '/settings', title: '设置', desc: '打开运行状态、主题与快捷键设置' },
+  { name: 'settings', label: '/settings', title: '设置', desc: '打开设置（支持 /settings mcp|cdp|runtime|usage|search|automation）' },
   { name: 'help', label: '/help', title: '帮助', desc: '显示可用命令与快捷键说明' },
 ]);
 

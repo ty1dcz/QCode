@@ -12,6 +12,7 @@ import {
   setPermissionMode,
 } from './api.js';
 import { getState, setState, showToast, subscribe } from './state.js';
+import { normalizeCdpStatus } from './agent-modals.js';
 
 const THEME_STORAGE_KEY = 'js-agent-theme';
 const FILE_CACHE_TTL_MS = 30_000;
@@ -21,6 +22,7 @@ const MAX_SESSIONS_RESULTS = 10;
 
 const SHORTCUTS = [
   { keys: 'Ctrl + K', desc: '打开命令面板（搜索命令 / 会话 / 文件）' },
+  { keys: 'Ctrl + ,', desc: '打开 / 关闭设置窗口' },
   { keys: 'Ctrl + N', desc: '新建对话' },
   { keys: 'Ctrl + B', desc: '展开 / 折叠左侧边栏' },
   { keys: 'Ctrl + J', desc: '打开 / 隐藏底部终端' },
@@ -30,6 +32,200 @@ const SHORTCUTS = [
   { keys: '↑ / ↓', desc: '浏览终端历史或补全菜单项' },
   { keys: 'Esc', desc: '关闭当前弹窗、面板或补全菜单' },
 ];
+
+const COPY_ICON_SHAPES = [
+  ['rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }],
+  ['path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }],
+];
+
+async function copyTextToClipboard(text) {
+  const str = String(text ?? '');
+  if (!str) return false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch {
+      // Fall through to textarea fallback.
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function createSvgIcon(shapes, size = 15) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.7');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of shapes) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, String(v));
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+const SETTINGS_NAV_GROUPS = [
+  {
+    label: '常规',
+    items: [
+      {
+        id: 'general',
+        label: '常规与环境',
+        title: '常规与环境',
+        subtitle: '查看运行环境状态、外观主题与工作台快捷操作',
+        keywords: '常规 环境 状态 模型 model baseurl url sqlite 存储 上下文 窗口 工具包 主题 theme dark light 深色 浅色 快捷',
+        icon: [
+          ['line', { x1: 4, y1: 21, x2: 4, y2: 14 }],
+          ['line', { x1: 4, y1: 10, x2: 4, y2: 3 }],
+          ['line', { x1: 12, y1: 21, x2: 12, y2: 12 }],
+          ['line', { x1: 12, y1: 8, x2: 12, y2: 3 }],
+          ['line', { x1: 20, y1: 21, x2: 20, y2: 16 }],
+          ['line', { x1: 20, y1: 12, x2: 20, y2: 3 }],
+          ['line', { x1: 2, y1: 14, x2: 6, y2: 14 }],
+          ['line', { x1: 10, y1: 8, x2: 14, y2: 8 }],
+          ['line', { x1: 18, y1: 16, x2: 22, y2: 16 }],
+        ],
+      },
+      {
+        id: 'runtime',
+        label: '权限与策略',
+        title: '权限与运行策略',
+        subtitle: '配置工具审批档位、轮数上限、接口协议与 ExecPolicy 命令规则',
+        keywords: '权限 只读 询问 自动 工作模式 计划 执行 轮数 maxToolRounds 延迟加载 接口协议 protocol responses chat execpolicy 命令规则 白名单',
+        icon: [
+          ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }],
+          ['path', { d: 'm9 12 2 2 4-4' }],
+        ],
+      },
+    ],
+  },
+  {
+    label: '工具与集成',
+    items: [
+      {
+        id: 'mcp',
+        label: 'MCP 服务器',
+        title: 'MCP 服务器管理',
+        subtitle: '配置并连接外部 stdio / HTTP / SSE 工具服务',
+        keywords: 'mcp 服务器 server stdio http sse 外部工具',
+        mounted: true,
+        icon: [
+          ['path', { d: 'M12 22v-5' }],
+          ['path', { d: 'M9 8V2' }],
+          ['path', { d: 'M15 8V2' }],
+          ['path', { d: 'M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z' }],
+        ],
+      },
+      {
+        id: 'cdp',
+        label: 'CDP 浏览器',
+        title: 'CDP 浏览器连接',
+        subtitle: '连接本机 Chrome / Edge 远程调试端口并管理活动标签页',
+        keywords: 'cdp 浏览器 chrome edge 调试端口 9222 标签页',
+        mounted: true,
+        icon: [
+          ['circle', { cx: 12, cy: 12, r: 10 }],
+          ['path', { d: 'M2 12h20' }],
+          ['path', { d: 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' }],
+        ],
+      },
+      {
+        id: 'search',
+        label: '联网搜索',
+        title: '联网搜索配置',
+        subtitle: '选择搜索提供方并安全管理 API 密钥',
+        keywords: '联网搜索 web search tavily brave serper searxng duckduckgo api key',
+        mounted: true,
+        icon: [
+          ['circle', { cx: 11, cy: 11, r: 8 }],
+          ['path', { d: 'm21 21-4.3-4.3' }],
+        ],
+      },
+      {
+        id: 'automation',
+        label: '自动化与 Hooks',
+        title: '自动化与故障转移',
+        subtitle: '管理改后 Hooks、定时任务、模型故障转移链与可选能力',
+        keywords: '自动化 hooks 定时任务 cron schedule 故障转移 fallback lsp docker pty',
+        mounted: true,
+        icon: [
+          ['polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' }],
+        ],
+      },
+    ],
+  },
+  {
+    label: '数据与系统',
+    items: [
+      {
+        id: 'usage',
+        label: '用量与模型',
+        title: '用量与模型配置',
+        subtitle: '查看 Token 用量、估算费用并覆写上下文窗口与单价',
+        keywords: '用量 费用 tokens cost price 单价 上下文窗口 模型配置 统计',
+        mounted: true,
+        icon: [
+          ['path', { d: 'M3 3v18h18' }],
+          ['path', { d: 'm19 9-5 5-4-4-3 3' }],
+        ],
+      },
+      {
+        id: 'updates',
+        label: '软件更新',
+        title: '软件更新',
+        subtitle: '检查客户端新版本并配置 GitHub / Generic 更新源',
+        keywords: '软件更新 update 版本 github generic token prerelease',
+        icon: [
+          ['path', { d: 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }],
+          ['path', { d: 'M3 3v5h5' }],
+          ['path', { d: 'M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16' }],
+          ['path', { d: 'M16 16h5v5' }],
+        ],
+      },
+      {
+        id: 'shortcuts',
+        label: '快捷键',
+        title: '快捷键速查',
+        subtitle: '工作台全局键盘快捷键一览',
+        keywords: '快捷键 shortcuts keyboard ctrl esc',
+        icon: [
+          ['rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }],
+          ['path', { d: 'M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h.01M12 13h.01M16 13h.01M7 17h10' }],
+        ],
+      },
+    ],
+  },
+];
+
+const SETTINGS_TAB_MAP = new Map(
+  SETTINGS_NAV_GROUPS.flatMap((group) => group.items.map((item) => [item.id, item]))
+);
 
 function createEl(tag, className, text) {
   const el = document.createElement(tag);
@@ -222,7 +418,9 @@ function normalizeActions(rawActions) {
     { key: 'openUsage', id: 'open-usage', label: '用量与模型窗口', subtitle: '查看 Token 用量、估算费用与上下文窗口/单价覆写', shortcut: '', keywords: 'usage tokens cost price context window model meta 用量 费用 窗口 单价 模型' },
     { key: 'openSearchConfig', id: 'open-search-config', label: '联网搜索配置', subtitle: '配置 Tavily / Brave / Serper / SearXNG / DuckDuckGo 搜索提供方', shortcut: '', keywords: 'search web tavily brave serper searxng duckduckgo 联网 搜索 配置' },
     { key: 'openAutomation', id: 'open-automation', label: '自动化 / Hooks / 故障转移', subtitle: '管理改后 Hooks、定时任务、模型故障转移链与可选能力', shortcut: '', keywords: 'automation hooks cron schedule task fallback lsp docker pty 自动化 定时 故障转移' },
-    { key: 'openSettings', id: 'open-settings', label: '打开设置与运行环境', subtitle: '查看模型、存储、工具包与快捷键', shortcut: '', keywords: 'settings config health' },
+    { key: 'openRuntimeSettings', id: 'open-runtime-settings', label: '权限与运行策略', subtitle: '调整工具审批档位、轮数上限、接口协议与 ExecPolicy 规则', shortcut: '', keywords: 'permission runtime policy execpolicy api protocol 权限 策略 轮数 协议' },
+    { key: 'openShortcuts', id: 'open-shortcuts', label: '快捷键速查', subtitle: '查看工作台全部全局键盘快捷键', shortcut: '', keywords: 'shortcuts keyboard keys hotkeys 快捷键 键盘' },
+    { key: 'openSettings', id: 'open-settings', label: '打开设置与运行环境', subtitle: '查看模型、存储、工具包与快捷键', shortcut: 'Ctrl+,', keywords: 'settings config health' },
   ];
 
   const list = [];
@@ -278,24 +476,81 @@ function getBasename(relPath) {
   return parts[parts.length - 1] || relPath;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+
+function trapFocusInContainer(container, event) {
+  if (!container || event.key !== 'Tab' || event.isComposing) return;
+  const focusables = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.hidden || el.disabled || el.tabIndex < 0) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.offsetParent === null && getComputedStyle(el).position !== 'fixed') return false;
+    return true;
+  });
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (!active || !container.contains(active)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
+  if (event.shiftKey) {
+    if (
+      active === first ||
+      Boolean(first.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING)
+    ) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (
+    active === last ||
+    Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING)
+  ) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 /**
  * Initialize Command Palette (`#palette-overlay`) and Settings Modal (`#settings-overlay`).
- * @param {{ actions?: any, onOpenFile?: (path: string) => void, onSelectSession?: (sessionId: string) => void, onBeforeOpenPalette?: () => void }} [options]
+ * @param {{ actions?: any, settingsPanels?: Record<string, Function>, onOpenFile?: (path: string) => void, onSelectSession?: (sessionId: string) => void, onBeforeOpenPalette?: () => void, onBeforeOpenSettings?: () => void }} [options]
  */
-export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpenPalette } = {}) {
+export function initOverlays({
+  actions,
+  settingsPanels = {},
+  onOpenFile,
+  onSelectSession,
+  onBeforeOpenPalette,
+  onBeforeOpenSettings,
+} = {}) {
   const paletteOverlay = document.getElementById('palette-overlay');
+  const paletteDialog = paletteOverlay?.querySelector('.palette-dialog');
   const paletteInput = document.getElementById('palette-input');
   const paletteList = document.getElementById('palette-list');
   const openPaletteBtn = document.getElementById('open-palette');
 
   const settingsOverlay = document.getElementById('settings-overlay');
+  const settingsDialog = settingsOverlay?.querySelector('.settings-dialog');
+  const settingsNav = document.getElementById('settings-nav');
+  const settingsSearchInput = document.getElementById('settings-search-input');
+  const settingsSearchKbd = document.getElementById('settings-search-kbd');
+  const settingsSearchClear = document.getElementById('settings-search-clear');
+  const settingsSidebarFooter = document.getElementById('settings-sidebar-footer');
+  const settingsPaneTitle = document.getElementById('settings-pane-title');
+  const settingsPaneSubtitle = document.getElementById('settings-pane-subtitle');
   const settingsBody = document.getElementById('settings-body');
   const openSettingsBtn = document.getElementById('open-settings');
   const closeSettingsBtn = document.getElementById('close-settings');
   const settingsUpdateBadge = document.getElementById('settings-update-badge');
   const sidebarUpdateBadge = document.getElementById('sidebar-update-badge');
   const toggleLeftBtn = document.getElementById('toggle-left');
-  const DEFAULT_SETTINGS_TITLE = openSettingsBtn?.getAttribute('title') || '设置与运行环境';
+  const DEFAULT_SETTINGS_TITLE = openSettingsBtn?.getAttribute('title') || '设置与运行环境 (Ctrl+,)';
   const DEFAULT_SETTINGS_ARIA = openSettingsBtn?.getAttribute('aria-label') || '打开设置';
   const DEFAULT_TOGGLE_LEFT_TITLE = toggleLeftBtn?.getAttribute('title') || '展开/折叠左侧面板 (Ctrl+B)';
 
@@ -314,6 +569,16 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   let sessionsFetching = false;
   let settingsLoading = false;
   let settingsError = '';
+  let activeSettingsTab = 'general';
+  let settingsNavQuery = '';
+  let workModeBusy = false;
+  let mountedSettingsPanel = null;
+  let mountedSettingsTabId = null;
+  let panelMountSeq = 0;
+  const navButtons = new Map();
+  const navIndicators = new Map();
+  let navGroupEntries = [];
+  let settingsNavEmptyEl = null;
 
   const API_PROTOCOL_OPTIONS = [
     { value: 'chat_completions', label: 'Chat Completions（默认）' },
@@ -410,11 +675,15 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     runtimeDraft.apiProtocol = apiProtocol;
   }
 
-  async function persistExecPolicyRules(nextRules, successText, { clearDraft = false } = {}) {
+  async function persistExecPolicyRules(
+    nextRules,
+    successText,
+    { clearDraft = false, refocusPrefix = false } = {}
+  ) {
     runtimeBusy = true;
     execPolicyMessage = '';
     execPolicyMessageIsError = false;
-    renderSettings();
+    if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
     try {
       const res = await saveRuntimeSettings({ execPolicyRules: nextRules });
       syncRuntimeDraft(res || {
@@ -436,7 +705,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       showToast(execPolicyMessage, 'error');
     } finally {
       runtimeBusy = false;
-      if (getState('settingsOpen')) renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'runtime') {
+        renderSettings();
+        if (refocusPrefix) {
+          settingsBody?.querySelector('.exec-policy-prefix-input')?.focus();
+        }
+      }
     }
   }
 
@@ -447,6 +721,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   let updaterBusy = false;
   let updaterBusyAction = '';
   let updaterFormOpen = false;
+  let updaterTokenVisible = false;
   let updaterMessage = '';
   let updaterMessageIsError = false;
   let updaterDraft = {
@@ -526,7 +801,13 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     updaterState = snap;
     syncUpdaterDraftFromState(snap);
     syncUpdateBadge(snap, { notify });
-    if (getState('settingsOpen')) renderSettings();
+    if (getState('settingsOpen')) {
+      updateSettingsNavIndicators();
+      updateSettingsSidebarFooter();
+      if (activeSettingsTab === 'updates' || activeSettingsTab === 'general') {
+        renderSettings();
+      }
+    }
   }
 
   function syncUpdaterDraftFromState(snap) {
@@ -556,7 +837,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     } catch (err) {
       updaterMessage = `读取更新状态失败：${err?.message || '未知错误'}`;
       updaterMessageIsError = true;
-      if (getState('settingsOpen')) renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
     }
   }
 
@@ -579,7 +860,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   function buildUpdaterSection() {
     const section = createEl('section', 'settings-section');
     const head = createEl('div', 'updater-section-head');
-    head.appendChild(createEl('h3', 'settings-section-title', '软件更新'));
+    head.appendChild(createEl('h4', 'settings-group-title', '版本与更新源'));
 
     if (!hasDesktopUpdater) {
       section.appendChild(head);
@@ -595,7 +876,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
     const cfgToggleBtn = createEl(
       'button',
-      'ghost-button small-button',
+      'settings-btn',
       updaterFormOpen ? '收起更新源配置' : '配置更新源'
     );
     cfgToggleBtn.type = 'button';
@@ -604,8 +885,10 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       if (updaterFormOpen) {
         updaterDraftDirty = false;
         syncUpdaterDraftFromState(updaterState);
+      } else {
+        updaterTokenVisible = false;
       }
-      renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
     });
     head.appendChild(cfgToggleBtn);
     section.appendChild(head);
@@ -687,7 +970,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     const actions = createEl('div', 'updater-actions');
     const checkBtn = createEl(
       'button',
-      'ghost-button small-button',
+      'settings-btn',
       snap.status === 'checking' ? '检查中…' : '检查更新'
     );
     checkBtn.type = 'button';
@@ -697,7 +980,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       updaterBusyAction = 'check';
       updaterMessage = '';
       updaterMessageIsError = false;
-      renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
       try {
         const res = await window.desktopAPI.checkForUpdates();
         if (res?.state) applyUpdaterState(res.state, { notify: false });
@@ -711,7 +994,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       } finally {
         updaterBusy = false;
         updaterBusyAction = '';
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
       }
     });
     actions.appendChild(checkBtn);
@@ -725,7 +1008,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         updaterBusyAction = 'download';
         updaterMessage = '';
         updaterMessageIsError = false;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         try {
           const res = await window.desktopAPI.downloadUpdate();
           if (res?.state) applyUpdaterState(res.state, { notify: false });
@@ -739,7 +1022,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         } finally {
           updaterBusy = false;
           updaterBusyAction = '';
-          if (getState('settingsOpen')) renderSettings();
+          if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         }
       });
       actions.appendChild(dlBtn);
@@ -754,7 +1037,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         updaterBusyAction = 'install';
         updaterMessage = '';
         updaterMessageIsError = false;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         try {
           const res = await window.desktopAPI.installUpdate();
           if (res && res.ok === false) {
@@ -769,7 +1052,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           updaterBusy = false;
           updaterBusyAction = '';
         }
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
       });
       actions.appendChild(installBtn);
     }
@@ -797,7 +1080,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           if (updaterDraft.sourceType === opt.id) return;
           updaterDraft.sourceType = opt.id;
           updaterDraftDirty = true;
-          renderSettings();
+          if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         });
         typeRow.appendChild(btn);
       }
@@ -818,23 +1101,50 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         repoField.appendChild(repoInput);
         form.appendChild(repoField);
 
-        const tokenField = createEl('label', 'updater-field');
-        tokenField.appendChild(
-          createEl(
-            'span',
-            'settings-k',
-            '私有仓库只读 Token（Fine-grained PAT，仅需 Contents: Read；通过 Windows DPAPI 加密保存，留空保持不变）'
-          )
+        const tokenField = createEl('div', 'updater-field');
+        const tokenLabel = createEl(
+          'label',
+          'settings-k',
+          '私有仓库只读 Token（Fine-grained PAT，仅需 Contents: Read；通过 Windows DPAPI 加密保存，留空保持不变）'
         );
+        tokenLabel.htmlFor = 'updater-github-token-input';
+        tokenField.appendChild(tokenLabel);
         let clearCb = null;
+        const tokenControls = createEl('div', 'search-key-controls');
         const tokenInput = createEl('input', 'updater-input');
-        tokenInput.type = 'password';
+        tokenInput.id = 'updater-github-token-input';
+        tokenInput.type = updaterTokenVisible ? 'text' : 'password';
+        tokenInput.style.flex = '1 1 0';
+        tokenInput.style.minWidth = '0';
         tokenInput.disabled = updaterBusy;
         tokenInput.autocomplete = 'off';
         tokenInput.placeholder = cfg.tokenSource === 'dpapi'
           ? '已加密保存（输入新 Token 可覆盖）'
           : 'github_pat_...（公开仓库或已设 GH_TOKEN 可留空）';
         tokenInput.value = updaterDraft.token;
+
+        const tokenEyeBtn = createEl(
+          'button',
+          'inline-card-btn search-key-eye-btn',
+          updaterTokenVisible ? '隐藏' : '显示'
+        );
+        tokenEyeBtn.type = 'button';
+        tokenEyeBtn.disabled = updaterBusy;
+        tokenEyeBtn.setAttribute('aria-pressed', updaterTokenVisible ? 'true' : 'false');
+        tokenEyeBtn.setAttribute('aria-label', '显示或隐藏 GitHub Token');
+
+        const syncTokenVisibility = () => {
+          tokenInput.type = updaterTokenVisible ? 'text' : 'password';
+          tokenEyeBtn.textContent = updaterTokenVisible ? '隐藏' : '显示';
+          tokenEyeBtn.setAttribute('aria-pressed', updaterTokenVisible ? 'true' : 'false');
+        };
+
+        tokenEyeBtn.addEventListener('click', () => {
+          if (updaterBusy || tokenInput.disabled) return;
+          updaterTokenVisible = !updaterTokenVisible;
+          syncTokenVisibility();
+        });
+
         tokenInput.addEventListener('input', () => {
           updaterDraft.token = tokenInput.value;
           if (tokenInput.value) {
@@ -843,7 +1153,8 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           }
           updaterDraftDirty = true;
         });
-        tokenField.appendChild(tokenInput);
+        tokenControls.append(tokenInput, tokenEyeBtn);
+        tokenField.appendChild(tokenControls);
         form.appendChild(tokenField);
 
         if (cfg.tokenSource === 'dpapi') {
@@ -857,6 +1168,8 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
             if (clearCb.checked) {
               updaterDraft.token = '';
               tokenInput.value = '';
+              updaterTokenVisible = false;
+              syncTokenVisibility();
             }
             updaterDraftDirty = true;
           });
@@ -916,7 +1229,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         updaterBusyAction = 'save';
         updaterMessage = '';
         updaterMessageIsError = false;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         try {
           const res = await window.desktopAPI.saveUpdaterConfig({
             sourceType: updaterDraft.sourceType,
@@ -934,9 +1247,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
             updaterDraftDirty = false;
             updaterDraft.token = '';
             updaterDraft.clearToken = false;
+            updaterTokenVisible = false;
             if (res?.state) {
               updaterState = res.state;
               syncUpdateBadge(res.state, { notify: false });
+              updateSettingsNavIndicators();
+              updateSettingsSidebarFooter();
             }
             syncUpdaterDraftFromState(updaterState);
             updaterMessage = '更新配置已保存。';
@@ -949,7 +1265,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         } finally {
           updaterBusy = false;
           updaterBusyAction = '';
-          if (getState('settingsOpen')) renderSettings();
+          if (getState('settingsOpen') && activeSettingsTab === 'updates') renderSettings();
         }
       });
       saveRow.appendChild(saveBtn);
@@ -1071,7 +1387,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           score: m ? m.score + 8 : 0,
           indices: m ? m.indices : [],
           execute: () => {
-            openSettings();
+            openSettings({ tab: 'updates' });
             if (hasDesktopUpdater && typeof window.desktopAPI?.checkForUpdates === 'function') {
               window.desktopAPI.checkForUpdates().then((res) => {
                 if (res?.state) applyUpdaterState(res.state, { notify: false });
@@ -1089,7 +1405,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
           group: '命令',
           label: '打开设置与运行环境',
           subtitle: '查看模型、存储、工具包与快捷键',
-          shortcut: '',
+          shortcut: 'Ctrl+,',
           badge: 'CMD',
           score: m ? m.score + 10 : 0,
           indices: m ? m.indices : [],
@@ -1346,9 +1662,54 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
   // --- Settings Modal ---
 
-  function buildStatusRow(label, valueNodeOrText) {
+  function buildStatusRow(label, valueNodeOrText, { copyValue = '', actionLabel = '', onAction = null } = {}) {
     const row = createEl('div', 'settings-kv');
-    row.appendChild(createEl('span', 'settings-k', label));
+    const head = createEl('div', 'settings-kv-head');
+    head.appendChild(createEl('span', 'settings-k', label));
+
+    const copyText = typeof copyValue === 'string' ? copyValue.trim() : '';
+    const hasAction = Boolean(actionLabel) && typeof onAction === 'function';
+    const hasCopy = Boolean(copyText);
+
+    if (hasAction || hasCopy) {
+      const actions = createEl('div', 'settings-kv-actions');
+      if (hasAction) {
+        const actionBtn = createEl('button', 'settings-kv-action-btn', actionLabel);
+        actionBtn.type = 'button';
+        actionBtn.addEventListener('click', () => onAction());
+        actions.appendChild(actionBtn);
+      }
+      if (hasCopy) {
+        const copyBtn = createEl('button', 'settings-kv-action-btn is-copy');
+        copyBtn.type = 'button';
+        copyBtn.title = '复制';
+        copyBtn.setAttribute('aria-label', `复制${label}`);
+        copyBtn.appendChild(createSvgIcon(COPY_ICON_SHAPES, 12));
+        let resetTimer = null;
+        copyBtn.addEventListener('click', async () => {
+          const ok = await copyTextToClipboard(copyText);
+          if (!ok) {
+            showToast('复制失败，请手动复制', 'error', 1800);
+            return;
+          }
+          copyBtn.textContent = '已复制';
+          copyBtn.classList.add('is-copied');
+          showToast('已复制到剪贴板', 'success', 1400);
+          if (resetTimer) clearTimeout(resetTimer);
+          resetTimer = setTimeout(() => {
+            resetTimer = null;
+            if (!copyBtn.isConnected) return;
+            copyBtn.textContent = '';
+            copyBtn.appendChild(createSvgIcon(COPY_ICON_SHAPES, 12));
+            copyBtn.classList.remove('is-copied');
+          }, 1400);
+        });
+        actions.appendChild(copyBtn);
+      }
+      head.appendChild(actions);
+    }
+
+    row.appendChild(head);
     const val = createEl('div', 'settings-v');
     if (typeof valueNodeOrText === 'string' || typeof valueNodeOrText === 'number') {
       val.textContent = String(valueNodeOrText);
@@ -1359,23 +1720,295 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     return row;
   }
 
-  function renderSettings() {
-    if (!settingsBody) return;
-    settingsBody.textContent = '';
+  function unmountSettingsPanel() {
+    panelMountSeq += 1;
+    const activePanel = mountedSettingsPanel;
+    mountedSettingsPanel = null;
+    mountedSettingsTabId = null;
+    if (activePanel && typeof activePanel.destroy === 'function') {
+      try {
+        activePanel.destroy();
+      } catch {
+        // Ignore panel cleanup errors.
+      }
+    }
+  }
 
+  function normalizeSettingsTab(tabId) {
+    const id = typeof tabId === 'string' ? tabId.trim() : '';
+    return SETTINGS_TAB_MAP.has(id) ? id : 'general';
+  }
+
+  function getVisibleSettingsTabIds() {
+    const visible = [];
+    for (const [id, btn] of navButtons.entries()) {
+      if (!btn.hidden) visible.push(id);
+    }
+    return visible;
+  }
+
+  function syncSettingsSearchKbd() {
+    if (!settingsSearchKbd || !settingsSearchInput) return;
+    const isFocused = document.activeElement === settingsSearchInput;
+    settingsSearchKbd.hidden = Boolean(settingsSearchInput.value) || isFocused;
+  }
+
+  function applySettingsNavFilter() {
+    const raw = typeof settingsNavQuery === 'string' ? settingsNavQuery : '';
+    const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let totalVisible = 0;
+
+    for (const group of navGroupEntries) {
+      let groupVisible = 0;
+      for (const entry of group.items) {
+        const haystack = `${entry.item.id} ${entry.item.label || ''} ${entry.item.title || ''} ${entry.item.subtitle || ''} ${entry.item.keywords || ''}`.toLowerCase();
+        const matched = tokens.length === 0 || tokens.every((tok) => haystack.includes(tok));
+        entry.btn.hidden = !matched;
+        if (matched) {
+          groupVisible += 1;
+          totalVisible += 1;
+        }
+      }
+      group.groupEl.hidden = groupVisible === 0;
+    }
+
+    if (settingsNavEmptyEl) {
+      settingsNavEmptyEl.hidden = totalVisible > 0;
+    }
+    if (settingsSearchClear) {
+      settingsSearchClear.hidden = !raw;
+    }
+    syncSettingsSearchKbd();
+  }
+
+  function resetSettingsNavFilter() {
+    settingsNavQuery = '';
+    if (settingsSearchInput) {
+      settingsSearchInput.value = '';
+    }
+    applySettingsNavFilter();
+  }
+
+  function updateSettingsSidebarFooter() {
+    if (!settingsSidebarFooter) return;
+    settingsSidebarFooter.textContent = '';
+    const health = getState('health') || {};
+    const model = typeof health.model === 'string' ? health.model.trim() : '';
+    const version = typeof updaterState?.currentVersion === 'string' && updaterState.currentVersion.trim()
+      ? `v${updaterState.currentVersion.trim()}`
+      : '';
+    const primary = createEl('span', 'settings-sidebar-meta-primary', version ? `Q ${version}` : 'Q');
+    if (model) {
+      const modelBtn = createEl('button', 'settings-sidebar-model-btn', model);
+      modelBtn.type = 'button';
+      modelBtn.title = '点击查看用量与模型配置';
+      modelBtn.setAttribute('aria-label', `当前模型 ${model}，点击查看用量与模型配置`);
+      modelBtn.addEventListener('click', () => {
+        if (navButtons.get('usage')?.hidden) {
+          resetSettingsNavFilter();
+        }
+        selectSettingsTab('usage');
+      });
+      settingsSidebarFooter.append(primary, modelBtn);
+    } else {
+      const secondary = createEl('span', 'settings-sidebar-meta-secondary', '—');
+      settingsSidebarFooter.append(primary, secondary);
+    }
+  }
+
+  function updateSettingsNavIndicators() {
+    const mcpSlot = navIndicators.get('mcp');
+    if (mcpSlot) {
+      mcpSlot.textContent = '';
+      const mcpServers = Array.isArray(getState('mcpServers')) ? getState('mcpServers') : [];
+      const connectedCount = mcpServers.filter((s) => s && s.connected).length;
+      if (connectedCount > 0) {
+        const badge = createEl('span', 'settings-nav-badge is-ok', String(connectedCount));
+        badge.title = `已连接 ${connectedCount} 个 MCP 服务器`;
+        mcpSlot.appendChild(badge);
+      }
+    }
+
+    const cdpSlot = navIndicators.get('cdp');
+    if (cdpSlot) {
+      cdpSlot.textContent = '';
+      const cdpStatus = getState('cdpStatus');
+      if (cdpStatus?.connected) {
+        const dot = createEl('span', 'settings-nav-dot is-ok');
+        dot.title = 'CDP 已连接';
+        cdpSlot.appendChild(dot);
+      } else if (cdpStatus?.reachable) {
+        const dot = createEl('span', 'settings-nav-dot is-warn');
+        dot.title = 'CDP 调试端口可达';
+        cdpSlot.appendChild(dot);
+      }
+    }
+
+    const updatesSlot = navIndicators.get('updates');
+    if (updatesSlot) {
+      updatesSlot.textContent = '';
+      const status = updaterState?.status || 'idle';
+      if (status === 'available' || status === 'downloaded') {
+        const dot = createEl('span', 'settings-nav-dot is-ok');
+        dot.title = status === 'downloaded' ? '新版本待重启安装' : '发现新版本';
+        updatesSlot.appendChild(dot);
+      } else if (status === 'downloading') {
+        const dot = createEl('span', 'settings-nav-dot is-warn');
+        dot.title = '正在下载更新';
+        updatesSlot.appendChild(dot);
+      }
+    }
+  }
+
+  function syncSettingsNavActive() {
+    const meta = SETTINGS_TAB_MAP.get(activeSettingsTab) || SETTINGS_TAB_MAP.get('general');
+    for (const [id, btn] of navButtons.entries()) {
+      const isSelected = id === activeSettingsTab;
+      btn.classList.toggle('is-active', isSelected);
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      btn.tabIndex = isSelected ? 0 : -1;
+    }
+    if (settingsPaneTitle && meta) {
+      settingsPaneTitle.textContent = meta.title || meta.label;
+    }
+    if (settingsPaneSubtitle && meta) {
+      settingsPaneSubtitle.textContent = meta.subtitle || '';
+    }
+    if (settingsBody) {
+      settingsBody.setAttribute('aria-labelledby', `settings-tab-${activeSettingsTab}`);
+      settingsBody.dataset.activeTab = activeSettingsTab;
+    }
+  }
+
+  function renderSettingsNav() {
+    if (!settingsNav) return;
+    settingsNav.textContent = '';
+    navButtons.clear();
+    navIndicators.clear();
+    navGroupEntries = [];
+
+    for (const group of SETTINGS_NAV_GROUPS) {
+      const groupEl = createEl('div', 'settings-nav-group');
+      const labelEl = createEl('div', 'settings-nav-group-label', group.label);
+      const listEl = createEl('div', 'settings-nav-list');
+      const groupItems = [];
+
+      for (const item of group.items) {
+        const btn = createEl('button', 'settings-nav-item');
+        btn.type = 'button';
+        btn.id = `settings-tab-${item.id}`;
+        btn.dataset.settingsTab = item.id;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-controls', 'settings-body');
+        btn.setAttribute('aria-selected', item.id === activeSettingsTab ? 'true' : 'false');
+        btn.tabIndex = item.id === activeSettingsTab ? 0 : -1;
+
+        const iconWrap = createEl('span', 'settings-nav-icon');
+        iconWrap.appendChild(createSvgIcon(item.icon, 15));
+
+        const textEl = createEl('span', 'settings-nav-label', item.label);
+        const indicatorEl = createEl('span', 'settings-nav-indicator');
+        indicatorEl.setAttribute('aria-hidden', 'true');
+
+        btn.append(iconWrap, textEl, indicatorEl);
+        btn.addEventListener('click', () => {
+          selectSettingsTab(item.id);
+        });
+        btn.addEventListener('keydown', (event) => {
+          if (event.isComposing) return;
+          if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (settingsSearchInput) {
+              event.preventDefault();
+              settingsSearchInput.focus();
+              settingsSearchInput.select?.();
+            }
+            return;
+          }
+          const visibleIds = getVisibleSettingsTabIds();
+          if (visibleIds.length === 0) return;
+          const idx = visibleIds.indexOf(item.id);
+          let nextIdx = -1;
+          if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+            nextIdx = idx === -1 ? 0 : (idx + 1) % visibleIds.length;
+          } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+            nextIdx = idx === -1 ? visibleIds.length - 1 : (idx - 1 + visibleIds.length) % visibleIds.length;
+          } else if (event.key === 'Home') {
+            nextIdx = 0;
+          } else if (event.key === 'End') {
+            nextIdx = visibleIds.length - 1;
+          }
+          if (nextIdx !== -1) {
+            event.preventDefault();
+            const nextId = visibleIds[nextIdx];
+            selectSettingsTab(nextId);
+            navButtons.get(nextId)?.focus();
+          }
+        });
+
+        navButtons.set(item.id, btn);
+        navIndicators.set(item.id, indicatorEl);
+        groupItems.push({ id: item.id, item, btn });
+        listEl.appendChild(btn);
+      }
+
+      groupEl.append(labelEl, listEl);
+      navGroupEntries.push({ groupEl, items: groupItems });
+      settingsNav.appendChild(groupEl);
+    }
+
+    settingsNavEmptyEl = createEl('div', 'settings-nav-empty', '未找到匹配的设置项');
+    settingsNavEmptyEl.hidden = true;
+    settingsNav.appendChild(settingsNavEmptyEl);
+
+    syncSettingsNavActive();
+    updateSettingsNavIndicators();
+    updateSettingsSidebarFooter();
+    applySettingsNavFilter();
+  }
+
+  function renderGeneralTab() {
+    if (!settingsBody) return;
     const health = getState('health') || {};
     const theme = getState('theme') === 'light' ? 'light' : 'dark';
 
-    // Section 1: Runtime Status
+    // Actionable desktop update callout banner
+    if (hasDesktopUpdater) {
+      const uStatus = updaterState?.status || 'idle';
+      if (uStatus === 'available' || uStatus === 'downloading' || uStatus === 'downloaded') {
+        const callout = createEl('div', 'settings-callout is-info');
+        const ver = typeof updaterState?.availableVersion === 'string' && updaterState.availableVersion.trim()
+          ? `v${updaterState.availableVersion.trim()}`
+          : '新版本';
+        const textWrap = createEl('div', 'settings-callout-text');
+        let headline = `发现可用更新 ${ver}`;
+        let desc = '前往「软件更新」查看更新说明并下载安装。';
+        if (uStatus === 'downloading') {
+          const pct = Math.max(0, Math.min(100, Number(updaterState?.progressPercent) || 0)).toFixed(0);
+          headline = `正在下载更新 ${ver}（${pct}%）`;
+          desc = '下载完成后可一键重启并覆盖安装，个人数据将完整保留。';
+        } else if (uStatus === 'downloaded') {
+          headline = `新版本 ${ver} 已下载完成`;
+          desc = '前往「软件更新」即可重启并完成安装。';
+        }
+        textWrap.append(
+          createEl('div', 'settings-callout-title', headline),
+          createEl('div', 'settings-callout-desc', desc)
+        );
+        const goBtn = createEl('button', 'settings-btn', '前往软件更新');
+        goBtn.type = 'button';
+        goBtn.addEventListener('click', () => selectSettingsTab('updates'));
+        callout.append(textWrap, goBtn);
+        settingsBody.appendChild(callout);
+      }
+    }
+
+    // Section 1: Runtime Environment Status
     const statusSection = createEl('section', 'settings-section');
-    const statusHead = createEl('div', '');
-    statusHead.style.display = 'flex';
-    statusHead.style.alignItems = 'center';
-    statusHead.style.justifyContent = 'space-between';
-    statusHead.appendChild(createEl('h3', 'settings-section-title', '运行环境状态'));
+    const statusHead = createEl('div', 'settings-group-head');
+    statusHead.appendChild(createEl('h4', 'settings-group-title', '运行环境状态'));
     const refreshBtn = createEl(
       'button',
-      'ghost-button small-button',
+      'settings-btn',
       settingsLoading ? '刷新中…' : '刷新状态'
     );
     refreshBtn.type = 'button';
@@ -1385,20 +2018,29 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     statusSection.appendChild(statusHead);
 
     if (settingsError) {
-      const errEl = createEl('div', 'term-stderr', settingsError);
-      errEl.style.fontSize = '12px';
-      statusSection.appendChild(errEl);
+      statusSection.appendChild(createEl('div', 'settings-inline-error', settingsError));
     }
 
     const kvGrid = createEl('div', 'settings-grid');
-    kvGrid.appendChild(buildStatusRow('模型 (Model)', health.model || '—'));
-    kvGrid.appendChild(buildStatusRow('接口地址 (Base URL)', health.baseUrl || '—'));
+    kvGrid.appendChild(
+      buildStatusRow('模型', health.model || '—', {
+        copyValue: health.model,
+        actionLabel: typeof actionMap.openModelConfig === 'function' ? '切换' : '',
+        onAction: () => {
+          closeSettings();
+          actionMap.openModelConfig?.();
+        },
+      })
+    );
+    kvGrid.appendChild(
+      buildStatusRow('接口地址', health.baseUrl || '—', {
+        copyValue: health.baseUrl,
+      })
+    );
     const storeLabel = health.sessionStore === 'sqlite'
       ? `SQLite (${health.sqliteDbPath ? health.sqliteDbPath.split(/[\\/]/).slice(-2).join('/') : '.agent-data/q.db'})`
       : 'JSONL 会话树（本地）';
-    kvGrid.appendChild(
-      buildStatusRow('会话存储 (Session Store)', storeLabel)
-    );
+    kvGrid.appendChild(buildStatusRow('会话存储', storeLabel));
 
     const toolCount =
       health.toolCount ??
@@ -1437,22 +2079,220 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       '上下文文件',
       validCtx.length > 0 ? validCtx.join(' · ') : '未发现上下文文件'
     );
-    ctxRow.style.gridColumn = '1 / -1';
     kvGrid.appendChild(ctxRow);
 
     statusSection.appendChild(kvGrid);
     settingsBody.appendChild(statusSection);
 
-    // Section 1.2: In-app Updater
-    settingsBody.appendChild(buildUpdaterSection());
+    // Section 2: Services & Connections Overview
+    const servicesSection = createEl('section', 'settings-section');
+    const servicesHead = createEl('div', 'settings-group-head');
+    servicesHead.appendChild(createEl('h4', 'settings-group-title', '服务与连接概览'));
+    servicesSection.appendChild(servicesHead);
 
-    // Section 1.5: Permission Mode & MCP Servers Summary
-    const agentSection = createEl('section', 'settings-section');
-    agentSection.appendChild(createEl('h3', 'settings-section-title', '权限 / MCP'));
+    const servicesCard = createEl('div', 'settings-card');
 
-    const permCard = createEl('div', 'settings-kv');
-    permCard.appendChild(createEl('span', 'settings-k', '权限模式与工作模式'));
-    const permRow = createEl('div', 'agent-summary-row');
+    // MCP Servers row
+    const mcpServers = Array.isArray(getState('mcpServers')) ? getState('mcpServers') : [];
+    const connectedCount = mcpServers.filter((s) => s && s.connected).length;
+    const mcpToolCount = mcpServers.reduce((sum, s) => sum + (Number(s?.toolCount) || 0), 0);
+
+    const mcpRow = createEl('div', 'settings-row');
+    const mcpInfo = createEl('div', 'settings-row-info');
+    mcpInfo.append(
+      createEl('div', 'settings-row-label', 'MCP 服务器'),
+      createEl(
+        'div',
+        'settings-row-desc',
+        `已保存 ${mcpServers.length} · 已连接 ${connectedCount} · ${mcpToolCount} 个工具`
+      )
+    );
+    const mcpControl = createEl('div', 'settings-row-control');
+    mcpControl.appendChild(
+      createEl(
+        'span',
+        `agent-status-pill${connectedCount > 0 ? ' is-ok' : ''}`,
+        connectedCount > 0 ? `已连接 ${connectedCount}` : mcpServers.length > 0 ? '未连接' : '未配置'
+      )
+    );
+    const manageMcpBtn = createEl('button', 'settings-btn', '管理');
+    manageMcpBtn.type = 'button';
+    manageMcpBtn.addEventListener('click', () => selectSettingsTab('mcp'));
+    mcpControl.appendChild(manageMcpBtn);
+    mcpRow.append(mcpInfo, mcpControl);
+    servicesCard.appendChild(mcpRow);
+
+    // CDP Browser row
+    const cdpStatus = getState('cdpStatus');
+    const cdpConnected = Boolean(cdpStatus?.connected);
+    const cdpReachable = Boolean(cdpStatus?.reachable);
+
+    const cdpRow = createEl('div', 'settings-row');
+    const cdpInfo = createEl('div', 'settings-row-info');
+    const cdpDescText = cdpConnected
+      ? `${cdpStatus?.browser ? `${cdpStatus.browser} · ` : ''}${Number(cdpStatus?.tabCount) || 0} 个标签页`
+      : cdpReachable
+        ? `调试端口可达（${cdpStatus?.endpoint || 'http://127.0.0.1:9222'}）`
+        : '尚未连接本机 Chrome / Edge 远程调试端口';
+    cdpInfo.append(
+      createEl('div', 'settings-row-label', 'CDP 浏览器'),
+      createEl('div', 'settings-row-desc', cdpDescText)
+    );
+    const cdpControl = createEl('div', 'settings-row-control');
+    cdpControl.appendChild(
+      createEl(
+        'span',
+        `agent-status-pill${cdpConnected ? ' is-ok' : cdpReachable ? ' is-warn' : ''}`,
+        cdpConnected ? '已连接' : cdpReachable ? '端口可达' : '未连接'
+      )
+    );
+    const configCdpBtn = createEl('button', 'settings-btn', '配置');
+    configCdpBtn.type = 'button';
+    configCdpBtn.addEventListener('click', () => selectSettingsTab('cdp'));
+    cdpControl.appendChild(configCdpBtn);
+    cdpRow.append(cdpInfo, cdpControl);
+    servicesCard.appendChild(cdpRow);
+
+    servicesSection.appendChild(servicesCard);
+    settingsBody.appendChild(servicesSection);
+
+    // Section 3: Appearance / Theme Cards
+    const themeSection = createEl('section', 'settings-section');
+    const themeHead = createEl('div', 'settings-group-head');
+    themeHead.appendChild(createEl('h4', 'settings-group-title', '外观主题'));
+    themeSection.appendChild(themeHead);
+
+    const themeCards = createEl('div', 'settings-theme-cards');
+    for (const option of [
+      { id: 'dark', title: '深色 Dark', desc: '低眩光深灰画布，适合长时间编码' },
+      { id: 'light', title: '浅色 Light', desc: '高对比清爽画布，适合明亮环境' },
+    ]) {
+      const isSelected = theme === option.id;
+      const card = createEl('button', `settings-theme-card${isSelected ? ' is-active' : ''}`);
+      card.type = 'button';
+      card.dataset.themeChoice = option.id;
+      card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+
+      const preview = createEl('div', `settings-theme-preview is-${option.id}`);
+      preview.setAttribute('aria-hidden', 'true');
+
+      const previewSide = createEl('div', 'settings-theme-preview-side');
+      previewSide.append(
+        createEl('span', 'settings-theme-preview-bar is-short'),
+        createEl('span', 'settings-theme-preview-bar is-mid'),
+        createEl('span', 'settings-theme-preview-bar')
+      );
+
+      const previewMain = createEl('div', 'settings-theme-preview-main');
+      previewMain.append(
+        createEl('span', 'settings-theme-preview-bubble'),
+        createEl('span', 'settings-theme-preview-line'),
+        createEl('span', 'settings-theme-preview-line is-short')
+      );
+
+      preview.append(previewSide, previewMain);
+
+      const meta = createEl('div', 'settings-theme-card-meta');
+      const textWrap = createEl('div', 'settings-theme-card-text');
+      textWrap.append(
+        createEl('span', 'settings-theme-card-title', option.title),
+        createEl('span', 'settings-theme-card-desc', option.desc)
+      );
+      const check = createEl('span', `settings-theme-check${isSelected ? ' is-checked' : ''}`);
+      check.setAttribute('aria-hidden', 'true');
+      if (isSelected) {
+        check.appendChild(createSvgIcon([['polyline', { points: '20 6 9 17 4 12' }]], 12));
+      }
+      meta.append(textWrap, check);
+
+      card.append(preview, meta);
+      card.addEventListener('click', () => {
+        if (getState('theme') === option.id) return;
+        applyTheme(option.id);
+      });
+      themeCards.appendChild(card);
+    }
+    themeSection.appendChild(themeCards);
+    settingsBody.appendChild(themeSection);
+
+    // Section 4: Quick Actions
+    const actionsSection = createEl('section', 'settings-section');
+    const actionsHead = createEl('div', 'settings-group-head');
+    actionsHead.appendChild(createEl('h4', 'settings-group-title', '快捷操作'));
+    actionsSection.appendChild(actionsHead);
+
+    const actionsCard = createEl('div', 'settings-card settings-actions-card');
+    const actionsRow = createEl('div', 'settings-actions-row');
+
+    const modelCfgBtn = createEl('button', 'settings-btn', '配置模型与端点 URL');
+    modelCfgBtn.type = 'button';
+    modelCfgBtn.addEventListener('click', () => {
+      closeSettings();
+      if (typeof actionMap.openModelConfig === 'function') {
+        actionMap.openModelConfig();
+      }
+    });
+
+    const compactBtn = createEl('button', 'settings-btn', '压缩当前上下文');
+    compactBtn.type = 'button';
+    compactBtn.addEventListener('click', async () => {
+      closeSettings();
+      if (typeof actionMap.compact === 'function') {
+        await actionMap.compact();
+        return;
+      }
+      const sid = getState('sessionId');
+      if (!sid) return;
+      try {
+        await compactSession(sid);
+        showToast('上下文已压缩', 'success');
+      } catch (err) {
+        showToast(err?.message || '压缩失败', 'error');
+      }
+    });
+
+    const paletteBtn = createEl('button', 'settings-btn', '打开命令面板 (Ctrl+K)');
+    paletteBtn.type = 'button';
+    paletteBtn.addEventListener('click', () => {
+      closeSettings();
+      openPalette();
+    });
+
+    const reloadBtn = createEl('button', 'settings-btn danger-hover', '重新加载工作台');
+    reloadBtn.type = 'button';
+    reloadBtn.addEventListener('click', () => {
+      if (typeof actionMap.restart === 'function') {
+        closeSettings();
+        actionMap.restart();
+        return;
+      }
+      window.location.reload();
+    });
+
+    actionsRow.append(modelCfgBtn, compactBtn, paletteBtn, reloadBtn);
+    actionsCard.appendChild(actionsRow);
+    actionsSection.appendChild(actionsCard);
+    settingsBody.appendChild(actionsSection);
+  }
+
+  function renderRuntimeTab() {
+    if (!settingsBody) return;
+
+    // Section 1: Permission & Work Mode
+    const permSection = createEl('section', 'settings-section');
+    const permHead = createEl('div', 'settings-group-head');
+    permHead.appendChild(createEl('h4', 'settings-group-title', '权限与工作模式'));
+    permSection.appendChild(permHead);
+
+    const permCard = createEl('div', 'settings-card');
+
+    const permRow = createEl('div', 'settings-row');
+    const permInfo = createEl('div', 'settings-row-info');
+    permInfo.append(
+      createEl('div', 'settings-row-label', '默认权限档位'),
+      createEl('div', 'settings-row-desc', '控制文件写入、命令执行与外部工具调用的审批策略')
+    );
+    const permControl = createEl('div', 'settings-row-control');
     const permSwitcher = createEl('div', 'theme-switcher');
     const currentPerm = getState('permissionMode') || 'auto';
     for (const opt of [
@@ -1480,104 +2320,92 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         } catch (err) {
           showToast(`切换权限模式失败：${err?.message || '未知错误'}`, 'error');
         }
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       });
       permSwitcher.appendChild(btn);
     }
-
-    const workModeBadge = createEl(
-      'span',
-      'agent-status-pill',
-      getState('workMode') === 'plan' ? '当前：计划模式' : '当前：执行模式'
-    );
-    permRow.append(permSwitcher, workModeBadge);
+    permControl.appendChild(permSwitcher);
+    permRow.append(permInfo, permControl);
     permCard.appendChild(permRow);
-    agentSection.appendChild(permCard);
 
-    const mcpCard = createEl('div', 'settings-kv');
-    mcpCard.appendChild(createEl('span', 'settings-k', 'MCP 外部工具服务'));
-    const mcpRow = createEl('div', 'agent-summary-row');
-    const mcpServers = Array.isArray(getState('mcpServers')) ? getState('mcpServers') : [];
-    const connectedCount = mcpServers.filter((s) => s && s.connected).length;
-    const mcpToolCount = mcpServers.reduce((sum, s) => sum + (Number(s?.toolCount) || 0), 0);
-    const mcpSummary = createEl('div', 'agent-summary-pills');
-    mcpSummary.appendChild(
+    const isChatSession = getState('sessionMode') === 'chat';
+    const isPlan = getState('workMode') === 'plan';
+    const workRow = createEl('div', 'settings-row');
+    const workInfo = createEl('div', 'settings-row-info');
+    workInfo.append(
+      createEl('div', 'settings-row-label', '当前工作模式'),
       createEl(
-        'span',
-        `agent-status-pill${connectedCount > 0 ? ' is-ok' : ''}`,
-        mcpServers.length === 0
-          ? '尚未配置 MCP 服务器'
-          : `已保存 ${mcpServers.length} · 已连接 ${connectedCount} · ${mcpToolCount} 个工具`
+        'div',
+        'settings-row-desc',
+        isChatSession
+          ? '聊天模式仅支持执行模式；新建项目对话后可切换计划模式'
+          : '在执行模式（Build）与只规划不修改的计划模式（Plan）间切换'
       )
     );
-    const cdpStatus = getState('cdpStatus');
-    if (cdpStatus && typeof cdpStatus === 'object') {
-      mcpSummary.appendChild(
+    const workControl = createEl('div', 'settings-row-control');
+    if (!isChatSession && typeof actionMap.toggleWorkMode === 'function') {
+      const workSwitcher = createEl('div', 'theme-switcher');
+      const currentWorkMode = isPlan ? 'plan' : 'build';
+      for (const opt of [
+        { id: 'build', label: '执行' },
+        { id: 'plan', label: '计划' },
+      ]) {
+        const isActiveWork = currentWorkMode === opt.id;
+        const btn = createEl(
+          'button',
+          `theme-option${isActiveWork ? ' is-active' : ''}`,
+          opt.label
+        );
+        btn.type = 'button';
+        btn.disabled = workModeBusy;
+        btn.setAttribute('aria-pressed', isActiveWork ? 'true' : 'false');
+        btn.addEventListener('click', async () => {
+          const liveMode = getState('workMode') === 'plan' ? 'plan' : 'build';
+          if (liveMode === opt.id || workModeBusy) return;
+          workModeBusy = true;
+          try {
+            await actionMap.toggleWorkMode();
+          } catch (err) {
+            showToast(`切换工作模式失败：${err?.message || '未知错误'}`, 'error');
+          } finally {
+            workModeBusy = false;
+            if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
+          }
+        });
+        workSwitcher.appendChild(btn);
+      }
+      workControl.appendChild(workSwitcher);
+    } else {
+      workControl.appendChild(
         createEl(
           'span',
-          `agent-status-pill${cdpStatus.connected ? ' is-ok' : cdpStatus.reachable ? ' is-warn' : ''}`,
-          cdpStatus.connected
-            ? `CDP 已连接 · ${Number(cdpStatus.tabCount) || 0} 标签页`
-            : cdpStatus.reachable
-              ? 'CDP 端口可达'
-              : 'CDP 未连接'
+          `agent-status-pill${!isChatSession && isPlan ? ' is-warn' : ' is-ok'}`,
+          !isChatSession && isPlan ? '当前：计划模式' : '当前：执行模式'
         )
       );
     }
-    const shortcutRow = createEl('div', 'agent-shortcut-row');
-    const manageMcpBtn = createEl('button', 'ghost-button small-button', 'MCP 服务器管理');
-    manageMcpBtn.type = 'button';
-    manageMcpBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openMcpServers === 'function') {
-        actionMap.openMcpServers();
-      }
-    });
-    const cdpBtn = createEl('button', 'ghost-button small-button', 'CDP 浏览器连接');
-    cdpBtn.type = 'button';
-    cdpBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openCdp === 'function') {
-        actionMap.openCdp();
-      }
-    });
-    const usageBtn = createEl('button', 'ghost-button small-button', '用量与费用');
-    usageBtn.type = 'button';
-    usageBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openUsage === 'function') {
-        actionMap.openUsage();
-      }
-    });
-    const searchCfgBtn = createEl('button', 'ghost-button small-button', '联网搜索配置');
-    searchCfgBtn.type = 'button';
-    searchCfgBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openSearchConfig === 'function') {
-        actionMap.openSearchConfig();
-      }
-    });
-    const automationBtn = createEl('button', 'ghost-button small-button', '自动化 / Hooks');
-    automationBtn.type = 'button';
-    automationBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openAutomation === 'function') {
-        actionMap.openAutomation();
-      }
-    });
-    shortcutRow.append(manageMcpBtn, cdpBtn, usageBtn, searchCfgBtn, automationBtn);
-    mcpRow.append(mcpSummary, shortcutRow);
-    mcpCard.appendChild(mcpRow);
-    agentSection.appendChild(mcpCard);
+    workRow.append(workInfo, workControl);
+    permCard.appendChild(workRow);
 
-    // Runtime & Tool Strategy card
-    const runtimeCard = createEl('div', 'settings-kv runtime-settings-card');
-    runtimeCard.appendChild(createEl('span', 'settings-k', '运行与工具策略'));
+    permSection.appendChild(permCard);
+    settingsBody.appendChild(permSection);
 
-    const roundsRow = createEl('div', 'runtime-settings-row');
-    const roundsLabel = createEl('label', 'runtime-settings-field');
-    roundsLabel.appendChild(createEl('span', '', '单轮最大工具轮数（0 为不限）'));
-    const roundsInputGroup = createEl('div', 'runtime-settings-input-group');
+    // Section 2: Runtime & Tool Strategy
+    const runtimeSection = createEl('section', 'settings-section');
+    const runtimeHead = createEl('div', 'settings-group-head');
+    runtimeHead.appendChild(createEl('h4', 'settings-group-title', '运行与工具策略'));
+    runtimeSection.appendChild(runtimeHead);
+
+    const runtimeCard = createEl('div', 'settings-card runtime-settings-card');
+
+    // Max tool rounds row
+    const roundsRow = createEl('div', 'settings-row runtime-settings-row');
+    const roundsInfo = createEl('div', 'settings-row-info');
+    roundsInfo.append(
+      createEl('div', 'settings-row-label', '单轮最大工具轮数（0 为不限）'),
+      createEl('div', 'settings-row-desc', '可设为 0（不限轮数）或 10–1000 之间的整数轮数')
+    );
+    const roundsInputGroup = createEl('div', 'settings-row-control runtime-settings-input-group');
     const roundsInput = createEl('input', 'runtime-settings-number');
     roundsInput.type = 'number';
     roundsInput.min = '0';
@@ -1586,14 +2414,29 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     roundsInput.disabled = runtimeBusy;
     roundsInput.value = String(runtimeDraft.maxToolRounds);
     roundsInput.setAttribute('aria-label', '单轮最大工具轮数 (0 为不限，或 10-1000)');
-    roundsInput.addEventListener('input', () => {
-      runtimeDraft.maxToolRounds = roundsInput.value;
-      runtimeDraftDirty = true;
-    });
 
-    const saveRoundsBtn = createEl('button', 'ghost-button small-button', runtimeBusy ? '保存中…' : '保存');
+    const hasUnsavedRounds = () =>
+      runtimeDraftDirty &&
+      String(runtimeDraft.maxToolRounds).trim() !== String(runtimeSettings.maxToolRounds);
+
+    const saveRoundsBtn = createEl('button', 'settings-btn', runtimeBusy ? '保存中…' : '保存');
     saveRoundsBtn.type = 'button';
     saveRoundsBtn.disabled = runtimeBusy;
+    saveRoundsBtn.classList.toggle('is-primary', hasUnsavedRounds());
+
+    roundsInput.addEventListener('input', () => {
+      runtimeDraft.maxToolRounds = roundsInput.value;
+      runtimeDraftDirty = String(roundsInput.value).trim() !== String(runtimeSettings.maxToolRounds);
+      saveRoundsBtn.classList.toggle('is-primary', hasUnsavedRounds());
+    });
+    roundsInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        if (!saveRoundsBtn.disabled) {
+          saveRoundsBtn.click();
+        }
+      }
+    });
     saveRoundsBtn.addEventListener('click', async () => {
       const parsed = Number(runtimeDraft.maxToolRounds);
       if (
@@ -1603,13 +2446,13 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       ) {
         runtimeMessage = '请输入 0（不限轮数）或 10–1000 之间的整数轮数。';
         runtimeMessageIsError = true;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
         return;
       }
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
-      renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       try {
         const res = await saveRuntimeSettings({ maxToolRounds: parsed });
         runtimeDraftDirty = false;
@@ -1630,25 +2473,34 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         showToast(runtimeMessage, 'error');
       } finally {
         runtimeBusy = false;
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       }
     });
 
     roundsInputGroup.append(roundsInput, saveRoundsBtn);
-    roundsRow.append(roundsLabel, roundsInputGroup);
+    roundsRow.append(roundsInfo, roundsInputGroup);
     runtimeCard.appendChild(roundsRow);
 
-    const deferRow = createEl('label', 'runtime-settings-toggle');
-    const deferCb = document.createElement('input');
+    // Deferred tools toggle row
+    const deferRow = createEl('div', 'settings-row');
+    const deferInfo = createEl('div', 'settings-row-info');
+    deferInfo.append(
+      createEl('div', 'settings-row-label', '按需延迟加载低频工具包（cs-demo / cdp）'),
+      createEl('div', 'settings-row-desc', '开启后仅在需要时激活低频工具以节省上下文 Token')
+    );
+    const deferControl = createEl('div', 'settings-row-control');
+    const deferToggle = createEl('label', 'runtime-settings-toggle');
+    const deferCb = createEl('input', 'settings-switch-input');
     deferCb.type = 'checkbox';
     deferCb.disabled = runtimeBusy;
     deferCb.checked = Boolean(runtimeSettings.deferredToolsEnabled);
+    deferCb.setAttribute('aria-label', '按需延迟加载低频工具包（cs-demo / cdp）');
     deferCb.addEventListener('change', async () => {
       const nextVal = deferCb.checked;
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
-      renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       try {
         const res = await saveRuntimeSettings({ deferredToolsEnabled: nextVal });
         syncRuntimeDraft(res || {
@@ -1668,15 +2520,24 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         showToast(runtimeMessage, 'error');
       } finally {
         runtimeBusy = false;
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       }
     });
-    deferRow.append(deferCb, createEl('span', '', '按需延迟加载低频工具包（cs-demo / cdp）'));
+    deferToggle.appendChild(deferCb);
+    deferControl.appendChild(deferToggle);
+    deferRow.append(deferInfo, deferControl);
     runtimeCard.appendChild(deferRow);
 
-    const protocolRow = createEl('div', 'runtime-settings-row');
-    const protocolLabel = createEl('label', 'runtime-settings-field', '接口协议');
+    // API protocol row
+    const protocolRow = createEl('div', 'settings-row runtime-settings-row');
+    const protocolInfo = createEl('div', 'settings-row-info');
+    const protocolLabel = createEl('label', 'settings-row-label', '接口协议');
     protocolLabel.htmlFor = 'runtime-api-protocol-select';
+    protocolInfo.append(
+      protocolLabel,
+      createEl('div', 'settings-row-desc', '选择与模型端点通信的 OpenAI 兼容协议格式')
+    );
+    const protocolControl = createEl('div', 'settings-row-control');
     const protocolSelect = createEl('select', 'runtime-settings-select');
     protocolSelect.id = 'runtime-api-protocol-select';
     protocolSelect.disabled = runtimeBusy;
@@ -1693,7 +2554,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
-      renderSettings();
+      if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       try {
         const res = await saveRuntimeSettings({ apiProtocol: nextVal });
         syncRuntimeDraft(res || {
@@ -1713,36 +2574,41 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         showToast(runtimeMessage, 'error');
       } finally {
         runtimeBusy = false;
-        if (getState('settingsOpen')) renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
       }
     });
-    protocolRow.append(protocolLabel, protocolSelect);
+    protocolControl.appendChild(protocolSelect);
+    protocolRow.append(protocolInfo, protocolControl);
     runtimeCard.appendChild(protocolRow);
 
-    runtimeCard.appendChild(
-      createEl('div', 'runtime-settings-hint', '轮数范围 10–200（默认 60）。开启延迟加载后，仅在需要时激活低频工具以节省上下文 Token。')
-    );
     if (runtimeMessage) {
-      runtimeCard.appendChild(
+      const fbRow = createEl('div', 'settings-row-feedback');
+      fbRow.appendChild(
         createEl('div', `runtime-settings-feedback${runtimeMessageIsError ? ' is-error' : ''}`, runtimeMessage)
       );
+      runtimeCard.appendChild(fbRow);
     }
 
-    // Custom ExecPolicy command rules
-    const execPolicySection = createEl('div', 'exec-policy-section');
+    runtimeSection.appendChild(runtimeCard);
+    settingsBody.appendChild(runtimeSection);
+
+    // Section 3: Custom ExecPolicy Command Rules
+    const policyWrap = createEl('section', 'settings-section');
     const currentRules = Array.isArray(runtimeSettings.execPolicyRules)
       ? runtimeSettings.execPolicyRules
       : [];
 
-    const policyHead = createEl('div', 'exec-policy-head');
-    policyHead.appendChild(createEl('span', 'exec-policy-title', '自定义 ExecPolicy 命令规则'));
+    const policyHead = createEl('div', 'settings-group-head');
+    policyHead.appendChild(createEl('h4', 'settings-group-title', '自定义 ExecPolicy 命令规则'));
     const countBadge = createEl(
       'span',
       `exec-policy-count${currentRules.length >= EXEC_POLICY_MAX_RULES ? ' is-limit' : ''}`,
       `${currentRules.length} / ${EXEC_POLICY_MAX_RULES}`
     );
     policyHead.appendChild(countBadge);
-    execPolicySection.appendChild(policyHead);
+    policyWrap.appendChild(policyHead);
+
+    const execPolicySection = createEl('div', 'settings-card exec-policy-section');
 
     if (currentRules.length === 0) {
       execPolicySection.appendChild(
@@ -1816,7 +2682,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       execPolicyDraft.reason = reasonInput.value;
     });
 
-    const addRuleBtn = createEl('button', 'ghost-button small-button exec-policy-add-btn', '添加规则');
+    const addRuleBtn = createEl('button', 'settings-btn exec-policy-add-btn', '添加规则');
     addRuleBtn.type = 'submit';
     addRuleBtn.disabled = runtimeBusy;
 
@@ -1826,24 +2692,36 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       if (currentRules.length >= EXEC_POLICY_MAX_RULES) {
         execPolicyMessage = `最多支持 ${EXEC_POLICY_MAX_RULES} 条自定义命令规则。`;
         execPolicyMessageIsError = true;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
         return;
       }
       const prefix = execPolicyDraft.prefix.trim().split(/\s+/).filter(Boolean);
       if (prefix.length === 0) {
         execPolicyMessage = '请输入命令前缀（如 mvn test）。';
         execPolicyMessageIsError = true;
-        renderSettings();
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
         return;
       }
       const decision = normalizeExecPolicyDecision(execPolicyDraft.decision);
+      const normalizedPrefix = prefix.join(' ');
+      const isDuplicate = currentRules.some(
+        (r) =>
+          normalizeExecPolicyDecision(r.decision) === decision &&
+          (Array.isArray(r.prefix) ? r.prefix.join(' ') : String(r.prefix || '').trim()) === normalizedPrefix
+      );
+      if (isDuplicate) {
+        execPolicyMessage = '该命令前缀与策略规则已存在，无需重复添加。';
+        execPolicyMessageIsError = true;
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
+        return;
+      }
       const reason = execPolicyDraft.reason.trim();
       const newRule = reason ? { decision, prefix, reason } : { decision, prefix };
       const nextRules = [...currentRules, newRule];
       persistExecPolicyRules(
         nextRules,
-        `已添加规则：${decision} ${prefix.join(' ')}`,
-        { clearDraft: true }
+        `已添加规则：${decision} ${normalizedPrefix}`,
+        { clearDraft: true, refocusPrefix: true }
       );
     });
 
@@ -1852,119 +2730,114 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
     if (execPolicyMessage) {
       execPolicySection.appendChild(
-        createEl(`div`, `exec-policy-feedback${execPolicyMessageIsError ? ' is-error' : ''}`, execPolicyMessage)
+        createEl('div', `exec-policy-feedback${execPolicyMessageIsError ? ' is-error' : ''}`, execPolicyMessage)
       );
     }
-    runtimeCard.appendChild(execPolicySection);
-    agentSection.appendChild(runtimeCard);
 
-    settingsBody.appendChild(agentSection);
+    policyWrap.appendChild(execPolicySection);
+    settingsBody.appendChild(policyWrap);
+  }
 
-    // Section 2: Appearance / Theme
-    const themeSection = createEl('section', 'settings-section');
-    themeSection.appendChild(createEl('h3', 'settings-section-title', '外观主题'));
-    const switcher = createEl('div', 'theme-switcher');
-    for (const option of [
-      { id: 'dark', label: '深色 Dark' },
-      { id: 'light', label: '浅色 Light' },
-    ]) {
-      const btn = createEl(
-        'button',
-        `theme-option${theme === option.id ? ' is-active' : ''}`,
-        option.label
-      );
-      btn.type = 'button';
-      btn.setAttribute('aria-pressed', theme === option.id ? 'true' : 'false');
-      btn.addEventListener('click', () => {
-        if (getState('theme') === option.id) return;
-        applyTheme(option.id);
-        renderSettings();
-      });
-      switcher.appendChild(btn);
-    }
-    themeSection.appendChild(switcher);
-    settingsBody.appendChild(themeSection);
-
-    // Section 3: Quick Actions
-    const actionsSection = createEl('section', 'settings-section');
-    actionsSection.appendChild(createEl('h3', 'settings-section-title', '快捷操作'));
-    const btnGroup = createEl('div', '');
-    btnGroup.style.display = 'flex';
-    btnGroup.style.flexWrap = 'wrap';
-    btnGroup.style.gap = '8px';
-
-    const compactBtn = createEl('button', 'ghost-button', '压缩当前上下文');
-    compactBtn.type = 'button';
-    compactBtn.addEventListener('click', async () => {
-      closeSettings();
-      if (typeof actionMap.compact === 'function') {
-        await actionMap.compact();
-        return;
-      }
-      const sid = getState('sessionId');
-      if (!sid) return;
-      try {
-        await compactSession(sid);
-        showToast('上下文已压缩', 'success');
-      } catch (err) {
-        showToast(err?.message || '压缩失败', 'error');
-      }
-    });
-
-    const reloadBtn = createEl('button', 'ghost-button danger-hover', '重新加载工作台');
-    reloadBtn.type = 'button';
-    reloadBtn.addEventListener('click', () => {
-      if (typeof actionMap.restart === 'function') {
-        closeSettings();
-        actionMap.restart();
-        return;
-      }
-      window.location.reload();
-    });
-
-    const paletteBtn = createEl('button', 'ghost-button', '打开命令面板 (Ctrl+K)');
-    paletteBtn.type = 'button';
-    paletteBtn.addEventListener('click', () => {
-      closeSettings();
-      openPalette();
-    });
-
-    const modelCfgBtn = createEl('button', 'ghost-button', '配置模型与端点 URL');
-    modelCfgBtn.type = 'button';
-    modelCfgBtn.addEventListener('click', () => {
-      closeSettings();
-      if (typeof actionMap.openModelConfig === 'function') {
-        actionMap.openModelConfig();
-      }
-    });
-
-    btnGroup.append(modelCfgBtn, compactBtn, paletteBtn, reloadBtn);
-    actionsSection.appendChild(btnGroup);
-    settingsBody.appendChild(actionsSection);
-
-    // Section 4: Keyboard Shortcuts Cheatsheet
+  function renderShortcutsTab() {
+    if (!settingsBody) return;
     const kbSection = createEl('section', 'settings-section');
-    kbSection.appendChild(createEl('h3', 'settings-section-title', '快捷键速查'));
+    const card = createEl('div', 'settings-card settings-shortcuts-card');
     const table = createEl('table', 'shortcuts-table');
     const tbody = document.createElement('tbody');
     for (const sc of SHORTCUTS) {
       const tr = document.createElement('tr');
       const tdDesc = createEl('td', '', sc.desc);
-      const tdKey = document.createElement('td');
+      const tdKey = createEl('td');
       tdKey.appendChild(createEl('kbd', '', sc.keys));
       tr.append(tdDesc, tdKey);
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    kbSection.appendChild(table);
+    card.appendChild(table);
+    kbSection.appendChild(card);
     settingsBody.appendChild(kbSection);
+  }
+
+  function renderSettings({ forceRemount = false } = {}) {
+    if (!settingsBody) return;
+    if (settingsNav && navButtons.size === 0) {
+      renderSettingsNav();
+    } else {
+      syncSettingsNavActive();
+      updateSettingsNavIndicators();
+      updateSettingsSidebarFooter();
+    }
+
+    const tabMeta = SETTINGS_TAB_MAP.get(activeSettingsTab) || SETTINGS_TAB_MAP.get('general');
+    if (tabMeta?.mounted) {
+      if (!forceRemount && mountedSettingsTabId === activeSettingsTab && mountedSettingsPanel) {
+        return;
+      }
+      unmountSettingsPanel();
+      settingsBody.textContent = '';
+      settingsBody.scrollTop = 0;
+      const mountFn = settingsPanels && typeof settingsPanels[activeSettingsTab] === 'function'
+        ? settingsPanels[activeSettingsTab]
+        : null;
+      if (!mountFn) {
+        settingsBody.appendChild(createEl('div', 'agent-modal-empty', '此设置面板暂不可用'));
+        return;
+      }
+      const tabId = activeSettingsTab;
+      const mountSeq = panelMountSeq;
+      const isActive = () =>
+        Boolean(getState('settingsOpen')) &&
+        activeSettingsTab === tabId &&
+        panelMountSeq === mountSeq;
+      mountedSettingsTabId = tabId;
+      mountedSettingsPanel = mountFn(settingsBody, { isActive }) || { destroy() {} };
+      return;
+    }
+
+    const prevScrollTop = forceRemount ? 0 : settingsBody.scrollTop;
+    unmountSettingsPanel();
+    settingsBody.textContent = '';
+
+    if (activeSettingsTab === 'general') {
+      renderGeneralTab();
+    } else if (activeSettingsTab === 'runtime') {
+      renderRuntimeTab();
+    } else if (activeSettingsTab === 'updates') {
+      settingsBody.appendChild(buildUpdaterSection());
+    } else if (activeSettingsTab === 'shortcuts') {
+      renderShortcutsTab();
+    } else {
+      renderGeneralTab();
+    }
+
+    settingsBody.scrollTop = prevScrollTop;
+  }
+
+  function selectSettingsTab(tabId, { forceRemount = false } = {}) {
+    const nextTab = normalizeSettingsTab(tabId);
+    const changed = nextTab !== activeSettingsTab;
+    activeSettingsTab = nextTab;
+    if (!getState('settingsOpen')) {
+      syncSettingsNavActive();
+      return;
+    }
+    if (!changed && !forceRemount) {
+      return;
+    }
+    if (changed && settingsBody) {
+      settingsBody.scrollTop = 0;
+    }
+    renderSettings({ forceRemount: forceRemount || changed });
+    if (nextTab === 'updates') {
+      refreshUpdaterState();
+    }
   }
 
   async function refreshHealth() {
     if (settingsLoading) return;
     settingsLoading = true;
     settingsError = '';
-    if (getState('settingsOpen')) renderSettings();
+    if (getState('settingsOpen') && activeSettingsTab === 'general') renderSettings();
     try {
       const [healthRes, permRes, mcpRes, cdpRes, runtimeRes] = await Promise.allSettled([
         getHealth(),
@@ -1989,26 +2862,7 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
         nextPatch.mcpServers = mcpRes.value.servers;
       }
       if (cdpRes.status === 'fulfilled' && cdpRes.value && typeof cdpRes.value === 'object') {
-        const root = cdpRes.value;
-        const raw = root.status && typeof root.status === 'object' ? root.status : root;
-        const tabs = Array.isArray(raw.tabs)
-          ? raw.tabs
-          : Array.isArray(raw.pages)
-            ? raw.pages
-            : Array.isArray(raw.targets)
-              ? raw.targets.filter((t) => t && (!t.type || t.type === 'page'))
-              : [];
-        const connected = Boolean(raw.connected);
-        nextPatch.cdpStatus = {
-          ...(getState('cdpStatus') || {}),
-          ...raw,
-          connected,
-          reachable: Boolean(
-            raw.reachable ?? raw.portReachable ?? raw.debugPortReachable ?? raw.available ?? connected
-          ),
-          tabs,
-          tabCount: Number.isFinite(Number(raw.tabCount)) ? Number(raw.tabCount) : tabs.length,
-        };
+        nextPatch.cdpStatus = normalizeCdpStatus(cdpRes.value);
       }
       if (runtimeRes.status === 'fulfilled' && runtimeRes.value && typeof runtimeRes.value === 'object') {
         syncRuntimeDraft(runtimeRes.value);
@@ -2020,25 +2874,67 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       settingsError = `无法获取运行状态: ${error?.message || '网络错误'}`;
     } finally {
       settingsLoading = false;
-      if (getState('settingsOpen')) renderSettings();
+      if (getState('settingsOpen')) {
+        updateSettingsNavIndicators();
+        updateSettingsSidebarFooter();
+        if (activeSettingsTab === 'general' || activeSettingsTab === 'runtime') {
+          const activeEl = document.activeElement;
+          const editingInRuntime =
+            activeSettingsTab === 'runtime' &&
+            activeEl &&
+            settingsBody?.contains(activeEl) &&
+            /^(INPUT|SELECT|TEXTAREA)$/.test(activeEl.tagName);
+          if (!editingInRuntime) {
+            renderSettings();
+          }
+        }
+      }
     }
   }
 
-  function openSettings() {
+  function openSettings(options = {}) {
+    const requestedRaw = typeof options === 'string' ? options : options?.tab;
+    const targetTab = normalizeSettingsTab(requestedRaw);
+
+    onBeforeOpenSettings?.();
     if (getState('paletteOpen')) closePalette({ restoreFocus: false });
+
+    const alreadyOpen = Boolean(getState('settingsOpen')) && Boolean(settingsOverlay && !settingsOverlay.hidden);
+    if (alreadyOpen) {
+      resetSettingsNavFilter();
+      if (targetTab !== activeSettingsTab) {
+        selectSettingsTab(targetTab);
+      }
+      return;
+    }
+
     previousFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    activeSettingsTab = targetTab;
     setState({ settingsOpen: true });
     if (settingsOverlay) settingsOverlay.hidden = false;
-    renderSettings();
+    if (settingsNav && navButtons.size === 0) {
+      renderSettingsNav();
+    }
+    resetSettingsNavFilter();
+    renderSettings({ forceRemount: true });
     refreshHealth();
     refreshUpdaterState();
     requestAnimationFrame(() => {
-      closeSettingsBtn?.focus();
+      const activeNavBtn = navButtons.get(activeSettingsTab);
+      if (activeNavBtn && typeof activeNavBtn.focus === 'function') {
+        activeNavBtn.focus();
+      } else {
+        closeSettingsBtn?.focus();
+      }
     });
   }
 
   function closeSettings() {
-    if (!getState('settingsOpen') && (!settingsOverlay || settingsOverlay.hidden)) return;
+    const wasOpen = Boolean(getState('settingsOpen')) || Boolean(settingsOverlay && !settingsOverlay.hidden);
+    updaterTokenVisible = false;
+    unmountSettingsPanel();
+    resetSettingsNavFilter();
+    if (!wasOpen) return;
     setState({ settingsOpen: false });
     if (settingsOverlay) settingsOverlay.hidden = true;
     if (previousFocusEl && typeof previousFocusEl.focus === 'function') {
@@ -2052,6 +2948,50 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   openPaletteBtn?.addEventListener('click', () => openPalette());
   openSettingsBtn?.addEventListener('click', () => openSettings());
   closeSettingsBtn?.addEventListener('click', () => closeSettings());
+
+  settingsSearchInput?.addEventListener('input', () => {
+    settingsNavQuery = settingsSearchInput.value;
+    applySettingsNavFilter();
+  });
+
+  settingsSearchInput?.addEventListener('focus', syncSettingsSearchKbd);
+  settingsSearchInput?.addEventListener('blur', syncSettingsSearchKbd);
+
+  settingsSearchInput?.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+
+    if (event.key === 'Escape') {
+      if (settingsSearchInput.value) {
+        event.preventDefault();
+        event.stopPropagation();
+        resetSettingsNavFilter();
+      }
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const firstVisibleId = getVisibleSettingsTabIds()[0];
+      if (firstVisibleId) {
+        selectSettingsTab(firstVisibleId);
+        navButtons.get(firstVisibleId)?.focus();
+      }
+      return;
+    }
+
+    if (event.key === 'ArrowDown') {
+      const firstVisibleId = getVisibleSettingsTabIds()[0];
+      if (firstVisibleId) {
+        event.preventDefault();
+        navButtons.get(firstVisibleId)?.focus();
+      }
+    }
+  });
+
+  settingsSearchClear?.addEventListener('click', () => {
+    resetSettingsNavFilter();
+    settingsSearchInput?.focus();
+  });
 
   paletteOverlay?.addEventListener('click', (event) => {
     if (event.target === paletteOverlay) closePalette();
@@ -2101,8 +3041,12 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
     }
   });
 
-  // Escape closing when focus is inside the settings modal or palette overlay.
+  // Escape closing & focus trap when focus is inside the settings modal or palette overlay.
   paletteOverlay?.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab' && !event.isComposing) {
+      trapFocusInContainer(paletteDialog, event);
+      return;
+    }
     if (event.key === 'Escape' && !event.isComposing) {
       event.preventDefault();
       event.stopPropagation();
@@ -2111,10 +3055,34 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
   });
 
   settingsOverlay?.addEventListener('keydown', (event) => {
+    if (event.key === 'Tab' && !event.isComposing) {
+      trapFocusInContainer(settingsDialog, event);
+      return;
+    }
     if (event.key === 'Escape' && !event.isComposing) {
       event.preventDefault();
       event.stopPropagation();
       closeSettings();
+      return;
+    }
+    if (
+      event.key === '/' &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing &&
+      settingsSearchInput &&
+      settingsSearchInput.offsetParent !== null
+    ) {
+      const target = event.target;
+      const isEditable =
+        target instanceof HTMLElement &&
+        (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+      if (!isEditable) {
+        event.preventDefault();
+        settingsSearchInput.focus();
+        settingsSearchInput.select?.();
+      }
     }
   });
 
@@ -2128,15 +3096,29 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
       filesSeq += 1;
       filesLoading = false;
     }
-    if (getState('settingsOpen')) renderSettings();
+    if (getState('settingsOpen')) {
+      updateSettingsSidebarFooter();
+      if (activeSettingsTab === 'general') renderSettings();
+    }
   });
 
   subscribe('theme', () => {
-    if (getState('settingsOpen')) renderSettings();
+    if (getState('settingsOpen') && activeSettingsTab === 'general') {
+      renderSettings();
+    }
   });
 
-  subscribe(['permissionMode', 'workMode', 'mcpServers', 'cdpStatus'], () => {
-    if (getState('settingsOpen')) renderSettings();
+  subscribe(['permissionMode', 'workMode', 'sessionMode'], () => {
+    if (getState('settingsOpen') && activeSettingsTab === 'runtime') {
+      renderSettings();
+    }
+  });
+
+  subscribe(['mcpServers', 'cdpStatus'], () => {
+    if (getState('settingsOpen')) {
+      updateSettingsNavIndicators();
+      if (activeSettingsTab === 'general') renderSettings();
+    }
   });
 
   subscribe('paletteOpen', (isOpen) => {
@@ -2145,7 +3127,14 @@ export function initOverlays({ actions, onOpenFile, onSelectSession, onBeforeOpe
 
   subscribe('settingsOpen', (isOpen) => {
     if (settingsOverlay) settingsOverlay.hidden = !isOpen;
+    if (!isOpen) {
+      updaterTokenVisible = false;
+      unmountSettingsPanel();
+      resetSettingsNavFilter();
+    }
   });
 
-  return { openPalette, closePalette, togglePalette, openSettings, closeSettings };
+  renderSettingsNav();
+
+  return { openPalette, closePalette, togglePalette, openSettings, closeSettings, selectSettingsTab };
 }
