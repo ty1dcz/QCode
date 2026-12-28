@@ -271,15 +271,32 @@ export function initAgentModals({
     }
   }
 
+  function isProcessInActiveWorkspace(proc) {
+    if (!proc) return false;
+    if (typeof proc.inActiveWorkspace === 'boolean') return proc.inActiveWorkspace;
+    const activeId = String(getState('health')?.activeWorkspaceId || '').trim();
+    if (activeId && proc.workspaceId) return String(proc.workspaceId) === activeId;
+    const activeRoot = String(getState('health')?.workspaceRoot || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+    const procCwd = String(proc.cwd || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+    return Boolean(activeRoot && procCwd && (procCwd === activeRoot || procCwd.startsWith(`${activeRoot}\\`) || procCwd.startsWith(`${activeRoot}/`)));
+  }
+
   function updateTasksChip() {
     if (!tasksChipBtn || !tasksChipLabelEl) return;
     const list = Array.isArray(getState('backgroundProcesses')) ? getState('backgroundProcesses') : [];
-    const runningCount = list.filter((p) => p && p.status === 'running').length;
+    const running = list.filter((p) => p && p.status === 'running');
+    const runningCount = running.length;
+    const activeRunning = running.filter(isProcessInActiveWorkspace).length;
+    const otherRunning = runningCount - activeRunning;
     tasksChipLabelEl.textContent = `任务 ${runningCount}`;
     tasksChipBtn.classList.toggle('has-running', runningCount > 0);
-    tasksChipBtn.title = runningCount > 0
-      ? `${runningCount} 个后台任务运行中（点击查看日志或停止）`
-      : '后台任务（点击查看进程列表）';
+    if (runningCount > 0 && otherRunning > 0) {
+      tasksChipBtn.title = `${runningCount} 个后台任务运行中（当前项目 ${activeRunning} · 其他项目 ${otherRunning}，点击查看日志或停止）`;
+    } else if (runningCount > 0) {
+      tasksChipBtn.title = `${runningCount} 个后台任务运行中（点击查看日志或停止）`;
+    } else {
+      tasksChipBtn.title = '后台任务（点击查看进程列表）';
+    }
   }
 
   function renderTodoStrip(items) {
@@ -690,6 +707,7 @@ export function initAgentModals({
     let selectedDetail = null;
     let pollTimer = null;
     let loadingList = false;
+    let procScopeFilter = 'all'; // 'all' | 'active'
     const stdinDrafts = new Map();
 
     const modal = openAgentModal({
@@ -709,11 +727,28 @@ export function initAgentModals({
     const metaEl = document.createElement('span');
     metaEl.className = 'agent-modal-meta';
     metaEl.textContent = '正在加载进程列表…';
+
+    const toolbarRight = document.createElement('div');
+    toolbarRight.style.display = 'inline-flex';
+    toolbarRight.style.alignItems = 'center';
+    toolbarRight.style.gap = '6px';
+
+    const scopeBtn = document.createElement('button');
+    scopeBtn.type = 'button';
+    scopeBtn.className = 'ghost-button small-button';
+    scopeBtn.textContent = '仅当前项目';
+    scopeBtn.hidden = true;
+    scopeBtn.addEventListener('click', () => {
+      procScopeFilter = procScopeFilter === 'all' ? 'active' : 'all';
+      renderList();
+    });
+
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
     refreshBtn.className = 'ghost-button small-button';
     refreshBtn.textContent = '刷新';
-    toolbar.append(metaEl, refreshBtn);
+    toolbarRight.append(scopeBtn, refreshBtn);
+    toolbar.append(metaEl, toolbarRight);
 
     const listEl = document.createElement('div');
     listEl.className = 'agent-modal-list';
@@ -735,7 +770,16 @@ export function initAgentModals({
         ? getState('backgroundProcesses')
         : [];
       const runningCount = processes.filter((p) => p && p.status === 'running').length;
-      metaEl.textContent = `共 ${processes.length} 个记录 · ${runningCount} 个运行中`;
+      const otherWsCount = processes.filter((p) => p && !isProcessInActiveWorkspace(p)).length;
+      scopeBtn.hidden = otherWsCount === 0 && procScopeFilter === 'all';
+      scopeBtn.textContent = procScopeFilter === 'active' ? '显示全部项目' : '仅当前项目';
+
+      const visibleProcesses = procScopeFilter === 'active'
+        ? processes.filter(isProcessInActiveWorkspace)
+        : processes;
+      metaEl.textContent = otherWsCount > 0
+        ? `共 ${processes.length} 个记录 · ${runningCount} 个运行中（其他项目 ${otherWsCount}）`
+        : `共 ${processes.length} 个记录 · ${runningCount} 个运行中`;
 
       if (preserveFocus && selectedId) {
         const active = document.activeElement;
@@ -770,15 +814,17 @@ export function initAgentModals({
 
       listEl.textContent = '';
 
-      if (!processes.length) {
+      if (!visibleProcesses.length) {
         const empty = document.createElement('div');
         empty.className = 'agent-modal-empty';
-        empty.textContent = '暂无后台进程记录';
+        empty.textContent = procScopeFilter === 'active' && processes.length > 0
+          ? '当前项目暂无后台进程记录（可切换「显示全部项目」）'
+          : '暂无后台进程记录';
         listEl.appendChild(empty);
         return;
       }
 
-      const ordered = [...processes].sort((a, b) => {
+      const ordered = [...visibleProcesses].sort((a, b) => {
         if (a.status === 'running' && b.status !== 'running') return -1;
         if (a.status !== 'running' && b.status === 'running') return 1;
         return String(b.startedAt || '').localeCompare(String(a.startedAt || ''));
@@ -808,6 +854,14 @@ export function initAgentModals({
         applyStatusPill(statusPill, proc);
 
         titleRow.append(nameEl, statusPill);
+        if (proc.workspaceName) {
+          const inActive = isProcessInActiveWorkspace(proc);
+          const wsPill = document.createElement('span');
+          wsPill.className = `agent-status-pill${inActive ? ' is-ok' : ''}`;
+          wsPill.textContent = inActive ? `当前项目 · ${proc.workspaceName}` : `其他项目 · ${proc.workspaceName}`;
+          wsPill.title = proc.cwd || proc.workspaceName;
+          titleRow.appendChild(wsPill);
+        }
         if (proc.pid) {
           const pidEl = document.createElement('span');
           pidEl.className = 'agent-status-pill';

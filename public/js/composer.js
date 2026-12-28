@@ -483,8 +483,12 @@ export function initComposer(options = {}) {
     if (health && typeof health === 'object') {
       const nextRoot = health.workspaceRoot || '';
       if (nextRoot !== lastWorkspaceRoot) {
+        const hadPrevRoot = Boolean(lastWorkspaceRoot);
         lastWorkspaceRoot = nextRoot;
         cachedTree = { fetchedAt: 0, entries: [] };
+        if (hadPrevRoot) {
+          clearMentions();
+        }
       }
     }
     if (!runtimeInfoEl) return;

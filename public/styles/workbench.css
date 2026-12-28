@@ -2450,6 +2450,24 @@
   white-space: nowrap;
 }
 
+.terminal-cwd-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 220px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .terminal-presets {
   display: flex;
   align-items: center;
@@ -2537,6 +2555,15 @@
   color: #9b958d;
   margin-top: 2px;
   font-variant-numeric: tabular-nums;
+}
+
+.term-ws-divider {
+  margin: 8px 0 10px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .term-exit-ok { color: #7fd8a3; }

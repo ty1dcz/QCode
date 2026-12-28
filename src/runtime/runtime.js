@@ -99,12 +99,17 @@ import {
   sameFsPath,
   assertAbsoluteLocalPath,
   validateWorkspaceName,
+  validateWorkspaceAlias,
+  matchWorkspaceForPath,
   resolveWorkspaceDisplayName,
   validateProjectWorkspaceId,
   loadWorkspaceStateFromMeta,
   formatWorkspacesState,
   prepareNewWorkspaceDirectory,
-  prepareOpenWorkspaceTarget
+  prepareOpenWorkspaceTarget,
+  cleanupEmptyWorkspaceDir,
+  readWorkspaceFallbackFile,
+  writeWorkspaceFallbackFile
 } from './workspace-manager.js';
 
 /**
@@ -377,8 +382,9 @@ export class AgentRuntime {
    * without mutating runtime state so failed rebuilds leave the current workspace intact.
    * CS2 Demo tools stay rooted at `appRoot` so `tools-bin/`, `demos/`, `renders/`, and `bgm/` stay shared.
    * @param {string} targetRoot
+   * @param {{ workspaceName?: string }} [options]
    */
-  async _buildWorkspaceContext(targetRoot) {
+  async _buildWorkspaceContext(targetRoot, options = {}) {
     const resolvedRoot = path.resolve(targetRoot);
     const outputDir = path.resolve(resolvedRoot, this.config.outputDir || 'outputs');
     const outputDirLabel = (path.relative(resolvedRoot, outputDir) || outputDir).replace(/\\/g, '/');
@@ -629,6 +635,10 @@ export class AgentRuntime {
     extraPromptSections.push(...host.getPromptSections());
 
     const codexPolicy = this.permissionManager.getCodexPolicy();
+    const resolvedWorkspaceName =
+      typeof options?.workspaceName === 'string' && options.workspaceName.trim()
+        ? options.workspaceName.trim()
+        : this._getActiveWorkspaceName();
     const projectEnvContext = formatEnvironmentContext({
       cwd: resolvedRoot,
       platform: process.platform,
@@ -636,7 +646,7 @@ export class AgentRuntime {
       approvalPolicy: codexPolicy.approvalPolicy,
       sandboxMode: codexPolicy.sandboxMode,
       currentDate: new Date().toISOString().slice(0, 10),
-      workspaceName: this._getActiveWorkspaceName(),
+      workspaceName: resolvedWorkspaceName,
       sessionMode: 'project'
     });
 
@@ -898,6 +908,15 @@ export class AgentRuntime {
     return validateProjectWorkspaceId(this._workspaces, rawWorkspaceId);
   }
 
+  _resolveWorkspacePath(workspaceId) {
+    if (workspaceId === APP_ROOT_WORKSPACE_ID) return this.appRoot;
+    if (workspaceId) {
+      const found = this._workspaces.find((ws) => ws.id === workspaceId);
+      if (found?.path) return found.path;
+    }
+    return this.workspaceRoot;
+  }
+
   _createUnpersistedSessionTree(sessionId, defaults = {}) {
     const mode = defaults?.mode === 'chat' ? 'chat' : 'project';
     let workspaceId = null;
@@ -908,7 +927,7 @@ export class AgentRuntime {
         workspaceId = this._activeWorkspaceId;
       }
     }
-    const sessionCwd = mode === 'chat' ? '' : this.workspaceRoot;
+    const sessionCwd = mode === 'chat' ? '' : this._resolveWorkspacePath(workspaceId);
     return SessionTree.create(sessionId, sessionCwd, undefined, { mode, workspaceId });
   }
 
@@ -1068,7 +1087,7 @@ export class AgentRuntime {
         workspaceId = this._validateProjectWorkspaceId(opts.workspaceId);
       }
     }
-    const sessionCwd = mode === 'chat' ? '' : (cwd || this.workspaceRoot);
+    const sessionCwd = mode === 'chat' ? '' : (cwd || this._resolveWorkspacePath(workspaceId));
     const tree = SessionTree.create(sessionId, sessionCwd, undefined, { mode, workspaceId });
     await this.sessionStore.saveTree(tree);
 
@@ -2534,12 +2553,29 @@ export class AgentRuntime {
     }
   }
 
+  _annotateProcessWorkspace(proc) {
+    if (!proc || typeof proc !== 'object') return proc;
+    const match = matchWorkspaceForPath(proc.cwd, {
+      appRoot: this.appRoot,
+      workspaces: this._workspaces,
+      activeWorkspaceId: this._activeWorkspaceId,
+      activeWorkspaceRoot: this.workspaceRoot,
+    });
+    return {
+      ...proc,
+      workspaceId: match.workspaceId,
+      workspaceName: match.workspaceName,
+      inActiveWorkspace: match.inActiveWorkspace,
+    };
+  }
+
   listProcesses() {
-    return this.processManager.list();
+    return this.processManager.list().map((proc) => this._annotateProcessWorkspace(proc));
   }
 
   getProcessStatus(id, opts = {}) {
-    return this.processManager.getStatus(String(id || '').trim(), opts);
+    const status = this.processManager.getStatus(String(id || '').trim(), opts);
+    return status ? this._annotateProcessWorkspace(status) : status;
   }
 
   async sendProcessInput(id, text, opts = {}) {
@@ -2914,8 +2950,18 @@ export class AgentRuntime {
   }
 
   _loadPersistedWorkspaceState() {
-    const saved = this._readMetaJson(META_WORKSPACES_KEY, []);
-    const savedActiveId = this._readMetaJson(META_ACTIVE_WORKSPACE_KEY, APP_ROOT_WORKSPACE_ID);
+    let saved = [];
+    let savedActiveId = APP_ROOT_WORKSPACE_ID;
+    if (this.dbHandle?.db) {
+      saved = this._readMetaJson(META_WORKSPACES_KEY, []);
+      savedActiveId = this._readMetaJson(META_ACTIVE_WORKSPACE_KEY, APP_ROOT_WORKSPACE_ID);
+    } else {
+      const fallback = readWorkspaceFallbackFile(this.appRoot);
+      if (fallback) {
+        saved = fallback.workspaces;
+        savedActiveId = fallback.activeWorkspaceId;
+      }
+    }
     const loaded = loadWorkspaceStateFromMeta({
       savedWorkspaces: saved,
       savedActiveId,
@@ -2929,8 +2975,15 @@ export class AgentRuntime {
   }
 
   _persistWorkspaceState() {
-    this._writeMetaJson(META_WORKSPACES_KEY, this._workspaces);
-    this._writeMetaJson(META_ACTIVE_WORKSPACE_KEY, this._activeWorkspaceId);
+    if (this.dbHandle?.db) {
+      this._writeMetaJson(META_WORKSPACES_KEY, this._workspaces);
+      this._writeMetaJson(META_ACTIVE_WORKSPACE_KEY, this._activeWorkspaceId);
+    } else {
+      writeWorkspaceFallbackFile(this.appRoot, {
+        workspaces: this._workspaces,
+        activeWorkspaceId: this._activeWorkspaceId
+      });
+    }
   }
 
   _assertNotStreaming() {
@@ -3005,6 +3058,7 @@ export class AgentRuntime {
     }
 
     let record;
+    let committed = false;
     try {
       record = prepareNewWorkspaceDirectory({
         validName,
@@ -3015,17 +3069,26 @@ export class AgentRuntime {
 
       if (activate) {
         await this._runWithContextRebuildLock(async () => {
-          const built = await this._buildWorkspaceContext(record.path);
+          const built = await this._buildWorkspaceContext(record.path, {
+            workspaceName: record.name
+          });
           this._workspaces.unshift(record);
           this.workspaceRoot = built.workspaceRoot;
           this._activeWorkspaceId = record.id;
           this._commitWorkspaceContext(built);
           this._persistWorkspaceState();
+          committed = true;
         });
       } else {
         this._workspaces.unshift(record);
         this._persistWorkspaceState();
+        committed = true;
       }
+    } catch (err) {
+      if (record?.path && !committed) {
+        cleanupEmptyWorkspaceDir(record.path);
+      }
+      throw err;
     } finally {
       if (activate) {
         this._workspaceSwitching = false;
@@ -3065,7 +3128,9 @@ export class AgentRuntime {
       if (target.isAppRoot) {
         if (activate && this._activeWorkspaceId !== APP_ROOT_WORKSPACE_ID) {
           await this._runWithContextRebuildLock(async () => {
-            const built = await this._buildWorkspaceContext(this.appRoot);
+            const built = await this._buildWorkspaceContext(this.appRoot, {
+              workspaceName: 'Q 工作区 (本体)'
+            });
             this._activeWorkspaceId = APP_ROOT_WORKSPACE_ID;
             this.workspaceRoot = built.workspaceRoot;
             this._commitWorkspaceContext(built);
@@ -3089,7 +3154,9 @@ export class AgentRuntime {
       const nextRecord = target.record;
       if (activate) {
         await this._runWithContextRebuildLock(async () => {
-          const built = await this._buildWorkspaceContext(target.targetPath);
+          const built = await this._buildWorkspaceContext(target.targetPath, {
+            workspaceName: nextRecord.name
+          });
           this._workspaces = [nextRecord, ...this._workspaces.filter((ws) => ws.id !== nextRecord.id)];
           this.workspaceRoot = built.workspaceRoot;
           this._activeWorkspaceId = nextRecord.id;
@@ -3164,8 +3231,13 @@ export class AgentRuntime {
     this._assertNotStreaming();
     this._workspaceSwitching = true;
     try {
+      const nextWorkspaceName = targetId === APP_ROOT_WORKSPACE_ID
+        ? 'Q 工作区 (本体)'
+        : (found?.name || path.basename(nextRoot) || nextRoot);
       await this._runWithContextRebuildLock(async () => {
-        const built = await this._buildWorkspaceContext(nextRoot);
+        const built = await this._buildWorkspaceContext(nextRoot, {
+          workspaceName: nextWorkspaceName
+        });
         this._activeWorkspaceId = targetId;
         this.workspaceRoot = built.workspaceRoot;
         if (found) {
@@ -3179,6 +3251,53 @@ export class AgentRuntime {
     }
 
     return {
+      ...this.getWorkspacesState(),
+      status: this.getStatus(),
+    };
+  }
+
+  /**
+   * Rename a saved project workspace's display alias without touching files or folders on disk.
+   */
+  async renameWorkspace(id, name) {
+    await this._ensureInitialized();
+    const targetId = String(id || '').trim();
+    if (!targetId || targetId === APP_ROOT_WORKSPACE_ID) {
+      const err = new Error('默认 Q 工作区不能重命名');
+      err.statusCode = 400;
+      err.code = 'CANNOT_RENAME_DEFAULT_WORKSPACE';
+      throw err;
+    }
+    const found = this._workspaces.find((ws) => ws.id === targetId);
+    if (!found) {
+      const err = new Error('项目空间不存在');
+      err.statusCode = 404;
+      err.code = 'WORKSPACE_NOT_FOUND';
+      throw err;
+    }
+
+    const nextName = validateWorkspaceAlias(name);
+    found.name = nextName;
+    this._persistWorkspaceState();
+
+    if (targetId === this._activeWorkspaceId && typeof this.systemPrompt === 'string') {
+      const escaped = nextName
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      this.systemPrompt = this.systemPrompt.replace(
+        /<workspace_name>[\s\S]*?<\/workspace_name>/,
+        () => `<workspace_name>${escaped}</workspace_name>`
+      );
+    }
+
+    return {
+      workspace: {
+        ...found,
+        isDefault: false,
+        exists: isExistingDirectory(found.path),
+        active: this._activeWorkspaceId === found.id,
+      },
       ...this.getWorkspacesState(),
       status: this.getStatus(),
     };
@@ -3213,7 +3332,9 @@ export class AgentRuntime {
     try {
       if (wasActive) {
         await this._runWithContextRebuildLock(async () => {
-          const built = await this._buildWorkspaceContext(this.appRoot);
+          const built = await this._buildWorkspaceContext(this.appRoot, {
+            workspaceName: 'Q 工作区 (本体)'
+          });
           const currentIdx = this._workspaces.findIndex((ws) => ws.id === targetId);
           if (currentIdx === -1) {
             const err = new Error('项目空间不存在');

@@ -94,6 +94,13 @@ export function activateWorkspace(id) {
   });
 }
 
+export function renameWorkspace(id, name) {
+  return requestJson(`/api/workspaces/${encodeId(id)}`, {
+    method: 'PATCH',
+    body: { name },
+  });
+}
+
 export function deleteWorkspace(id) {
   return requestJson(`/api/workspaces/${encodeId(id)}`, {
     method: 'DELETE',

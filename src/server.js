@@ -685,6 +685,20 @@ export function createAppServer({
         return sendJson(response, 200, await rt.activateWorkspace(id));
       }
 
+      if ((rawPath.startsWith('/api/workspaces/') || pathname.startsWith('/api/workspaces/')) && method === 'PATCH') {
+        if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/workspaces/')) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const rawId = rawPath.slice('/api/workspaces/'.length);
+        if (!rawId || rawId.includes('/')) {
+          return sendJson(response, 400, { error: 'Invalid workspace id' });
+        }
+        const id = safeDecodeParam(rawId);
+        const body = await readJsonBody(request);
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.renameWorkspace(id, typeof body.name === 'string' ? body.name : ''));
+      }
+
       if ((rawPath.startsWith('/api/workspaces/') || pathname.startsWith('/api/workspaces/')) && method === 'DELETE') {
         if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/workspaces/')) {
           return sendJson(response, 403, { error: 'Forbidden' });

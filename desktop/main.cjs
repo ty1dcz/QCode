@@ -914,9 +914,56 @@ function createWindow({ show = true, autoLoad = true } = {}) {
 
 // --- Application Menu ---
 
+function postLocalServerJson(port, pathname, payload, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload ?? {});
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: pathname,
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body)
+        }
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (raw.length < 256 * 1024) raw += chunk;
+        });
+        res.on('end', () => {
+          let data = null;
+          try {
+            data = raw ? JSON.parse(raw) : null;
+          } catch {
+            data = null;
+          }
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            resolve({ ok: true, statusCode: res.statusCode, data });
+          } else {
+            const msg = data?.error || data?.message || `HTTP ${res.statusCode || 500}`;
+            resolve({ ok: false, statusCode: res.statusCode || 500, error: msg, data });
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('请求后端超时'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
 async function chooseWorkspaceInteractive(parentWindow) {
-  const result = await dialog.showOpenDialog(parentWindow || getPrimaryWindow() || undefined, {
-    title: '选择 Agent 工作区目录',
+  const win = parentWindow || getPrimaryWindow() || undefined;
+  const result = await dialog.showOpenDialog(win, {
+    title: '打开项目文件夹',
     defaultPath: currentWorkspace,
     properties: ['openDirectory', 'createDirectory']
   });
@@ -924,6 +971,63 @@ async function chooseWorkspaceInteractive(parentWindow) {
     return { canceled: true, workspaceRoot: currentWorkspace };
   }
   const nextDir = path.resolve(result.filePaths[0]);
+
+  // When the backend is already running, hot-open & register the folder as a project workspace
+  // inside the existing appRoot database instead of restarting backend into an isolated empty DB.
+  if (serverChild && serverChild.exitCode === null && serverPort && lastStatus.phase === 'ready') {
+    try {
+      const openRes = await postLocalServerJson(serverPort, '/api/workspaces/open', {
+        path: nextDir,
+        activate: true
+      });
+      if (openRes.ok && openRes.data) {
+        appendLog('system', `Hot-opened project workspace: ${nextDir}`);
+        broadcast('desktop:workspace-opened', openRes.data);
+        return {
+          canceled: false,
+          ok: true,
+          workspaceRoot: openRes.data.workspaceRoot || nextDir,
+          restarted: false,
+          workspace: openRes.data.workspace || null
+        };
+      }
+      const errMsg = openRes.error || '打开项目空间失败';
+      appendLog('system', `Failed to hot-open workspace ${nextDir}: ${errMsg}`);
+      if (win && !win.isDestroyed()) {
+        await dialog.showMessageBox(win, {
+          type: 'warning',
+          title: '无法切换项目空间',
+          message: errMsg
+        });
+      }
+      return {
+        canceled: false,
+        ok: false,
+        error: errMsg,
+        workspaceRoot: currentWorkspace,
+        restarted: false
+      };
+    } catch (err) {
+      const errMsg = err?.message || '无法连接本地后端服务';
+      appendLog('system', `Error hot-opening workspace ${nextDir}: ${errMsg}`);
+      if (win && !win.isDestroyed()) {
+        await dialog.showMessageBox(win, {
+          type: 'warning',
+          title: '无法切换项目空间',
+          message: errMsg
+        });
+      }
+      return {
+        canceled: false,
+        ok: false,
+        error: errMsg,
+        workspaceRoot: currentWorkspace,
+        restarted: false
+      };
+    }
+  }
+
+  // Fallback when backend has not booted yet (e.g. launcher recovery screen).
   if (nextDir === currentWorkspace && serverChild) {
     return { canceled: false, workspaceRoot: currentWorkspace, restarted: false };
   }
@@ -1230,14 +1334,35 @@ function registerIpcHandlers() {
     return chooseWorkspaceInteractive(win);
   });
 
-  ipcMain.handle('desktop:pick-folder', async (event) => {
+  ipcMain.handle('desktop:pick-folder', async (event, rawOptions) => {
     const senderWin = BrowserWindow.fromWebContents(event.sender);
     const candidate = (senderWin && !senderWin.isDestroyed()) ? senderWin : getPrimaryWindow();
     const win = (candidate && !candidate.isDestroyed()) ? candidate : null;
+    const opts = rawOptions && typeof rawOptions === 'object' ? rawOptions : {};
+    const customTitle = typeof opts.title === 'string'
+      ? opts.title.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120)
+      : '';
     const dialogOptions = {
-      title: '选择项目文件夹',
+      title: customTitle || '选择项目文件夹',
       properties: ['openDirectory', 'createDirectory']
     };
+    if (typeof opts.defaultPath === 'string') {
+      const candidatePath = opts.defaultPath.trim();
+      if (
+        candidatePath &&
+        !/[\x00-\x1f\x7f]/.test(candidatePath) &&
+        !/^\\\\|^\/\//.test(candidatePath) &&
+        path.isAbsolute(candidatePath)
+      ) {
+        try {
+          if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isDirectory()) {
+            dialogOptions.defaultPath = candidatePath;
+          }
+        } catch {
+          // Ignore invalid defaultPath.
+        }
+      }
+    }
     const result = win
       ? await dialog.showOpenDialog(win, dialogOptions)
       : await dialog.showOpenDialog(dialogOptions);

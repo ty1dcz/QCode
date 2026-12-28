@@ -1,12 +1,23 @@
 // Layer 3 helper: filesystem path checks, workspace validation, metadata loading, and directory setup.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
 import path from 'node:path';
 
 export const APP_ROOT_WORKSPACE_ID = 'app_root';
 export const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 export const META_WORKSPACES_KEY = 'workspaces';
 export const META_ACTIVE_WORKSPACE_KEY = 'active_workspace_id';
+const WORKSPACE_FALLBACK_FILENAME = 'workspaces.json';
 
 export function isExistingDirectory(targetPath) {
   try {
@@ -88,6 +99,81 @@ export function sanitizeWorkspaceDisplayName(raw, fallbackPath) {
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .trim();
   return (fallback || 'workspace').slice(0, 80);
+}
+
+export function validateWorkspaceAlias(raw) {
+  const cleaned = typeof raw === 'string'
+    ? raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
+    : '';
+  if (!cleaned || cleaned.length > 80) {
+    const err = new Error('项目名称不能为空，且长度不能超过 80 个字符');
+    err.statusCode = 400;
+    err.code = 'INVALID_WORKSPACE_NAME';
+    throw err;
+  }
+  return cleaned;
+}
+
+function isSameOrInsideFsPath(candidatePath, baseDir) {
+  const normCandidate = normalizeFsPath(candidatePath);
+  const normBase = normalizeFsPath(baseDir);
+  if (!normCandidate || !normBase) return false;
+  if (normCandidate === normBase) return true;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const prefix = normBase.endsWith(sep) ? normBase : `${normBase}${sep}`;
+  return normCandidate.startsWith(prefix);
+}
+
+/**
+ * Resolve which registered workspace owns `targetPath` (picking the most specific/deepest path match
+ * so subdirectories under `<appRoot>/workspaces/<proj>` match `<proj>` rather than `app_root`).
+ * @param {string} targetPath
+ * @param {{ appRoot: string, workspaces: Array<{ id: string, name: string, path: string }>, activeWorkspaceId: string, activeWorkspaceRoot?: string }} ctx
+ */
+export function matchWorkspaceForPath(targetPath, { appRoot, workspaces = [], activeWorkspaceId, activeWorkspaceRoot = '' } = {}) {
+  const raw = typeof targetPath === 'string' ? targetPath.trim() : '';
+  if (!raw) {
+    return { workspaceId: null, workspaceName: '', inActiveWorkspace: false };
+  }
+
+  /** @type {Array<{ id: string, name: string, path: string, normLen: number }>} */
+  const candidates = [];
+  for (const ws of workspaces) {
+    if (!ws?.id || !ws?.path) continue;
+    if (isSameOrInsideFsPath(raw, ws.path)) {
+      candidates.push({
+        id: ws.id,
+        name: ws.name || path.basename(ws.path) || ws.path,
+        path: ws.path,
+        normLen: normalizeFsPath(ws.path).length,
+      });
+    }
+  }
+  if (appRoot && isSameOrInsideFsPath(raw, appRoot)) {
+    candidates.push({
+      id: APP_ROOT_WORKSPACE_ID,
+      name: 'Q 工作区 (本体)',
+      path: appRoot,
+      normLen: normalizeFsPath(appRoot).length,
+    });
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.normLen - a.normLen);
+    const best = candidates[0];
+    return {
+      workspaceId: best.id,
+      workspaceName: best.name,
+      inActiveWorkspace: best.id === activeWorkspaceId,
+    };
+  }
+
+  const inActive = Boolean(activeWorkspaceRoot && isSameOrInsideFsPath(raw, activeWorkspaceRoot));
+  return {
+    workspaceId: null,
+    workspaceName: path.basename(raw) || raw,
+    inActiveWorkspace: inActive,
+  };
 }
 
 export function validateWorkspaceName(raw) {
@@ -349,4 +435,84 @@ export function prepareOpenWorkspaceTarget({ rawPath, name, appRoot, workspaces 
       };
 
   return { isAppRoot: false, targetPath, record };
+}
+
+/**
+ * Best-effort cleanup of a freshly created empty workspace directory when a subsequent
+ * workspace activation / context rebuild step fails before metadata is committed.
+ * Uses `rmdirSync` (non-recursive) so it can NEVER remove pre-existing user files.
+ * @param {string} targetPath
+ */
+export function cleanupEmptyWorkspaceDir(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return;
+  try {
+    rmdirSync(targetPath);
+  } catch {
+    // Ignore cleanup errors (e.g. non-empty or already removed).
+  }
+}
+
+function resolveWorkspaceFallbackPath(appRoot) {
+  return path.join(path.resolve(String(appRoot || process.cwd())), '.agent-data', WORKSPACE_FALLBACK_FILENAME);
+}
+
+/**
+ * Read persisted workspace metadata from the JSON fallback file (used when SQLite is disabled,
+ * e.g. `SESSION_STORE=jsonl`).
+ * @param {string} appRoot
+ * @returns {{ workspaces: any[], activeWorkspaceId: string } | null}
+ */
+export function readWorkspaceFallbackFile(appRoot) {
+  try {
+    const filePath = resolveWorkspaceFallbackPath(appRoot);
+    if (!existsSync(filePath)) return null;
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
+      activeWorkspaceId: typeof parsed.activeWorkspaceId === 'string'
+        ? parsed.activeWorkspaceId
+        : APP_ROOT_WORKSPACE_ID
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist workspace metadata atomically to the JSON fallback file when SQLite is unavailable.
+ * @param {string} appRoot
+ * @param {{ workspaces: any[], activeWorkspaceId: string }} payload
+ */
+export function writeWorkspaceFallbackFile(appRoot, { workspaces, activeWorkspaceId }) {
+  try {
+    const filePath = resolveWorkspaceFallbackPath(appRoot);
+    const dir = path.dirname(filePath);
+    mkdirSync(dir, { recursive: true });
+    const tmpPath = path.join(
+      dir,
+      `.${WORKSPACE_FALLBACK_FILENAME}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+    );
+    const body = JSON.stringify({
+      workspaces: Array.isArray(workspaces) ? workspaces : [],
+      activeWorkspaceId: typeof activeWorkspaceId === 'string'
+        ? activeWorkspaceId
+        : APP_ROOT_WORKSPACE_ID,
+      updatedAt: new Date().toISOString()
+    }, null, 2);
+    try {
+      writeFileSync(tmpPath, body, 'utf8');
+      renameSync(tmpPath, filePath);
+    } catch (writeErr) {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup failure.
+      }
+      throw writeErr;
+    }
+  } catch (err) {
+    console.warn(`[runtime] Failed to persist workspace fallback file: ${err?.message || err}`);
+  }
 }

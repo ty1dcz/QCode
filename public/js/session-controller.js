@@ -233,7 +233,11 @@ export function initSessionController({
       activeController = null;
     }
 
+    const prevSessionId = getState('sessionId');
     persistSessionId(nextSessionId);
+    if (prevSessionId && String(prevSessionId) !== String(nextSessionId)) {
+      composer?.clearMentions?.();
+    }
     if (showStatus) composer?.setStatus('正在加载会话…');
 
     const [historyRes, treeRes, statsRes, workRes, permRes] = await Promise.allSettled([
@@ -317,8 +321,15 @@ export function initSessionController({
           ? 'project'
           : (inNonDefaultProject ? 'project' : 'chat');
     const modeLabel = targetMode === 'chat' ? '聊天' : '项目对话';
+    const requestedWorkspaceId =
+      targetMode === 'project' && typeof opts?.workspaceId === 'string' && opts.workspaceId.trim()
+        ? opts.workspaceId.trim()
+        : undefined;
     try {
-      const created = await api.createSession({ mode: targetMode });
+      const created = await api.createSession({
+        mode: targetMode,
+        ...(requestedWorkspaceId ? { workspaceId: requestedWorkspaceId } : {}),
+      });
       const nextId = created?.sessionId || created?.id;
       if (!nextId) {
         throw new Error('服务器未返回会话 ID');
@@ -327,7 +338,9 @@ export function initSessionController({
         created?.mode === 'chat' || created?.mode === 'project' ? created.mode : targetMode;
       const health = getState('health') || {};
       const createdWsId =
-        createdMode === 'chat' ? null : (created?.workspaceId ?? health.activeWorkspaceId ?? null);
+        createdMode === 'chat'
+          ? null
+          : (created?.workspaceId ?? requestedWorkspaceId ?? health.activeWorkspaceId ?? null);
       const createdWsName =
         createdMode === 'chat'
           ? ''
@@ -354,15 +367,78 @@ export function initSessionController({
       composer?.clearMentions?.();
       composer?.clearAttachments?.();
       composer?.setStatus(`已创建${createdLabel}`);
-      composer?.focus();
+      if (!opts?.skipFocus) {
+        composer?.focus();
+      }
       if (!opts?.quiet) {
         showToast(`已创建${createdLabel}`, 'success');
       }
       await refreshPostTurnData(nextId);
+      return nextId;
     } catch (err) {
       composer?.setStatus(`新建${modeLabel}失败`);
       showToast(`新建${modeLabel}失败：${err?.message || '未知错误'}`, 'error');
+      return null;
     }
+  }
+
+  async function handleWorkspaceActivated({
+    workspaceId,
+    workspaceName,
+    reason = 'activate',
+    deletedId = null,
+    forceNewSession = false,
+  } = {}) {
+    if (getState('isStreaming')) return;
+    const health = getState('health') || {};
+    const targetWsId = String(workspaceId || health.activeWorkspaceId || '').trim();
+    if (!targetWsId) return;
+
+    const currentMode = getState('sessionMode');
+    const currentWsId = getState('sessionWorkspaceId') ? String(getState('sessionWorkspaceId')) : '';
+
+    if (reason === 'delete') {
+      // If user was in standalone chat or a different project, leave their session untouched.
+      if (currentMode === 'chat') return;
+      if (deletedId && currentWsId && currentWsId !== String(deletedId)) return;
+    }
+
+    if (reason === 'create' || forceNewSession) {
+      await handleNewSession({ mode: 'project', workspaceId: targetWsId, quiet: true });
+      return;
+    }
+
+    // Already on a project session bound to the target workspace.
+    if (currentMode === 'project' && currentWsId === targetWsId) {
+      if (workspaceName && getState('sessionWorkspaceName') !== workspaceName) {
+        setState({ sessionWorkspaceName: workspaceName });
+      }
+      return;
+    }
+
+    let sessionsList = Array.isArray(getState('sessions')) ? getState('sessions') : [];
+    const findMatchingSession = (list) =>
+      list.find((s) => s && s.mode !== 'chat' && String(s.workspaceId || '') === targetWsId);
+
+    let matched = findMatchingSession(sessionsList);
+    if (!matched) {
+      try {
+        const res = await api.listSessions(60);
+        const fresh = normalizeSessionsPayload(res);
+        setState({ sessions: fresh });
+        sessionsList = fresh;
+        matched = findMatchingSession(fresh);
+      } catch {
+        // Fall through to creating a new session.
+      }
+    }
+
+    if (matched?.sessionId) {
+      await loadSession(matched.sessionId, { showStatus: false, skipWorkspaceSync: true });
+      return;
+    }
+
+    await handleNewSession({ mode: 'project', workspaceId: targetWsId, quiet: true });
   }
 
   async function handleClearSession() {
@@ -1116,6 +1192,7 @@ export function initSessionController({
     getLoadSessionSeq: () => loadSessionSeq,
     hydrateSessionPendingCards,
     syncWorkspaceForSession,
+    handleWorkspaceActivated,
     loadSession,
     handleNewSession,
     handleClearSession,

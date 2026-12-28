@@ -651,9 +651,30 @@ function boot() {
     clamp,
     onCloseModelPopover: () => modelPopover?.close(),
     onUpdateWorkspacePathDisplay: updateWorkspacePathDisplay,
+    onWorkspaceActivated: (info) => sessionController?.handleWorkspaceActivated?.(info),
+    onWorkspaceRootChanged: () => {
+      void agentModals?.refreshProcessesState?.();
+    },
     getSidebar: () => sidebar,
     getInspector: () => inspector,
   });
+
+  if (typeof window.desktopAPI?.onWorkspaceOpened === 'function') {
+    window.desktopAPI.onWorkspaceOpened((payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      const applied = workspacePopover.applyState(payload, { notify: false, refreshSideViews: true });
+      void sessionController?.handleWorkspaceActivated?.({
+        workspaceId: payload?.workspace?.id || applied.activeWorkspaceId,
+        workspaceName: payload?.workspace?.name || applied.activeWorkspaceName,
+        workspaceRoot: payload?.workspace?.path || applied.workspaceRoot,
+        reason: 'desktop_open',
+      });
+      const label = payload?.workspace?.name || applied.activeWorkspaceName || applied.workspaceRoot;
+      if (label) {
+        showToast(`已打开并切换到项目：${label}`, 'success', 2600);
+      }
+    });
+  }
 
   modelPopover = initModelPopover({
     modelPill,
@@ -792,9 +813,12 @@ function boot() {
       composer?.insertMention(path);
       composer?.focus();
     },
-    onOpenWorkspacePicker: (anchorEl) => {
-      workspacePopover.open(anchorEl || workspacePathBtn);
+    onOpenWorkspacePicker: (anchorEl, opts) => {
+      workspacePopover.open(anchorEl || workspacePathBtn, opts);
     },
+    onActivateWorkspace: (workspaceId, opts) => workspacePopover.activateById(workspaceId, opts),
+    onRenameWorkspace: (workspaceId, name) => workspacePopover.renameById(workspaceId, name),
+    onDeleteWorkspace: (workspaceId) => workspacePopover.deleteById(workspaceId),
   });
 
   terminal = initTerminal();
@@ -859,7 +883,13 @@ function boot() {
         openAgentModal: agentModals.openAgentModal,
         onActivateWorktree: (res) => {
           if (res?.workspaces || res?.activeWorkspaceId) {
-            workspacePopover.applyState(res, { refreshSideViews: true });
+            const applied = workspacePopover.applyState(res, { notify: true, refreshSideViews: true });
+            void sessionController?.handleWorkspaceActivated?.({
+              workspaceId: res?.workspace?.id || applied.activeWorkspaceId,
+              workspaceName: res?.workspace?.name || applied.activeWorkspaceName,
+              workspaceRoot: res?.workspace?.path || applied.workspaceRoot,
+              reason: 'activate',
+            });
           }
         },
       }).openWorktreeModal(),
@@ -1076,6 +1106,7 @@ function boot() {
     modelPopover.updatePillDisplay();
     updateWorkspacePathDisplay(health);
     updateContextUsageBar();
+    agentModals.updateTasksChip();
     if (health) {
       composer?.updateRuntimeInfo?.(health, { sessionMode: getState('sessionMode') });
       refreshWelcomeIfEmpty();
@@ -1320,6 +1351,14 @@ function boot() {
     if (workspacesRes.status === 'fulfilled' && Array.isArray(workspacesRes.value?.workspaces)) {
       workspacePopover.setState(workspacesRes.value);
       workspacePopover.seedDefaultParentDir(workspacesRes.value.defaultParentDir);
+      patch.workspaces = workspacesRes.value.workspaces;
+      patch.workspacesMeta = {
+        appRoot: workspacesRes.value.appRoot || '',
+        workspaceRoot: workspacesRes.value.workspaceRoot || '',
+        defaultParentDir: workspacesRes.value.defaultParentDir || '',
+        activeWorkspaceId: workspacesRes.value.activeWorkspaceId || '',
+        activeWorkspaceName: workspacesRes.value.activeWorkspaceName || '',
+      };
     }
 
     if (cdpRes.status === 'fulfilled' && cdpRes.value) {

@@ -2288,4 +2288,210 @@ describe('v1.0.4 & P1 UI E2E', () => {
 
     assertCleanPage(ctx);
   });
+
+  it('supports creating multiple project workspaces cleanly with live sync, sidebar grouping, explorer switcher, and reload persistence', async (t) => {
+    if (!CHROME_PATH) {
+      t.skip('No local Chrome binary found on this machine');
+      return;
+    }
+
+    ctx = await createIsolatedE2E();
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Starts in 聊天 mode
+    assert.equal((await ctx.page.locator('#workspace-path').innerText()).trim(), '聊天 · 不绑定项目 ▾');
+
+    // 1. Open "+ 项目", check empty-name inline error & live path preview
+    await ctx.page.click('#new-project-btn');
+    const popover = ctx.page.locator('.workspace-popover');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+
+    await popover.locator('button', { hasText: '创建并切换' }).click();
+    const inlineErr = popover.locator('.workspace-inline-error');
+    await inlineErr.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.match((await inlineErr.innerText()).trim(), /请输入项目名称/);
+
+    const nameInput = popover.locator('input[placeholder*="项目名称"]');
+    await nameInput.fill('multi-proj-a');
+    assert.equal(await inlineErr.isHidden(), true, 'Inline error should clear when user types');
+    const previewText = (await popover.locator('.workspace-path-preview').innerText()).trim();
+    assert.match(previewText, /multi-proj-a/);
+
+    // 2. Click "仅创建" -> keeps popover open, immediately updates list & clears input for next project
+    await popover.locator('button', { hasText: '仅创建' }).click();
+    await ctx.page.waitForFunction(
+      () => {
+        const rows = Array.from(document.querySelectorAll('.workspace-popover .workspace-row'));
+        return rows.some((r) => r.textContent?.includes('multi-proj-a'));
+      },
+      null,
+      { timeout: 5_000 }
+    );
+    assert.equal(await popover.isVisible(), true, 'Popover must stay open after 仅创建');
+    assert.equal(await nameInput.inputValue(), '', 'Name input must reset after 仅创建');
+
+    // 3. Create second project with "创建并切换" -> auto-leaves chat mode & binds fresh project session
+    await nameInput.fill('multi-proj-b');
+    await popover.locator('button', { hasText: '创建并切换' }).click();
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+
+    await ctx.page.waitForFunction(
+      () => {
+        const pathEl = document.getElementById('workspace-path');
+        const badge = document.getElementById('topbar-mode-badge');
+        return Boolean(pathEl?.textContent?.includes('multi-proj-b') && badge?.hidden);
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Both projects must be visible as distinct project groups in Sessions sidebar (even multi-proj-a with 0 sessions)
+    const sessionPanelText = await ctx.page.locator('#panel-sessions').innerText();
+    assert.ok(sessionPanelText.includes('multi-proj-b'), `Expected multi-proj-b in sessions panel, got: ${sessionPanelText}`);
+    assert.ok(sessionPanelText.includes('multi-proj-a'), `Expected multi-proj-a in sessions panel, got: ${sessionPanelText}`);
+    assert.equal(await ctx.page.locator('#panel-sessions .session-group-project').count() >= 2, true);
+
+    // 4. Reload page -> must STAY on multi-proj-b (not bounce back to chat or app_root)
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForReadyStatus(ctx.page);
+    await ctx.page.waitForFunction(
+      () => document.getElementById('workspace-path')?.textContent?.includes('multi-proj-b'),
+      null,
+      { timeout: 5_000 }
+    );
+    assert.equal(await ctx.page.locator('#topbar-mode-badge').isHidden(), true);
+
+    // 5. Open Explorer -> permanent multi-project list displays all workspaces and switches in 1 click
+    await ctx.page.click('.activity-btn[data-view="explorer"]');
+    const explorerWsBox = ctx.page.locator('#panel-explorer .explorer-workspaces-box');
+    await explorerWsBox.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await explorerWsBox.locator('.explorer-ws-row').count(), 3);
+    assert.match((await ctx.page.locator('#panel-explorer .explorer-active-root').innerText()).trim(), /multi-proj-b/);
+
+    await explorerWsBox.locator('.explorer-ws-row', { hasText: 'multi-proj-a' }).locator('.explorer-ws-pick').click();
+    await ctx.page.waitForFunction(
+      () => {
+        const pathEl = document.getElementById('workspace-path');
+        const activeRoot = document.querySelector('#panel-explorer .explorer-active-root');
+        return Boolean(
+          pathEl?.textContent?.includes('multi-proj-a') &&
+          activeRoot?.textContent?.includes('multi-proj-a')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // 5b. Preview file in multi-proj-a, then switch to multi-proj-b -> Preview clears and Terminal shows cwd badge + divider
+    const projADir = path.join(ctx.workspaceDir, 'workspaces', 'multi-proj-a');
+    await writeFile(path.join(projADir, 'hello-a.txt'), 'ONLY_IN_PROJ_A', 'utf8');
+    await ctx.page.click('#panel-explorer .panel-icon-btn[title="刷新文件树"]');
+    await ctx.page.locator('#panel-explorer .tree-row', { hasText: 'hello-a.txt' }).waitFor({ state: 'visible', timeout: 5_000 });
+    await ctx.page.locator('#panel-explorer .tree-row', { hasText: 'hello-a.txt' }).click();
+    await ctx.page.waitForFunction(
+      () => document.getElementById('pane-preview')?.textContent?.includes('ONLY_IN_PROJ_A'),
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Open terminal, verify cwd badge & run quick command
+    await ctx.page.click('#toggle-terminal');
+    await ctx.page.locator('#terminal-drawer').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal((await ctx.page.locator('#terminal-cwd-badge').innerText()).trim(), 'multi-proj-a');
+    await ctx.page.locator('#terminal-input').fill('echo term-marker-a');
+    await ctx.page.locator('#terminal-input').press('Enter');
+    await ctx.page.waitForFunction(
+      () => document.getElementById('terminal-output')?.textContent?.includes('term-marker-a'),
+      null,
+      { timeout: 10_000 }
+    );
+
+    // Switch back to multi-proj-b -> preview clears, terminal badge updates & workspace divider appends
+    await explorerWsBox.locator('.explorer-ws-row', { hasText: 'multi-proj-b' }).locator('.explorer-ws-pick').click();
+    await ctx.page.waitForFunction(
+      () => {
+        const previewText = document.getElementById('pane-preview')?.textContent || '';
+        const termBadge = document.getElementById('terminal-cwd-badge')?.textContent?.trim() || '';
+        const termDivider = document.querySelector('#terminal-output .term-ws-divider')?.textContent || '';
+        return (
+          !previewText.includes('ONLY_IN_PROJ_A') &&
+          termBadge === 'multi-proj-b' &&
+          termDivider.includes('multi-proj-b')
+        );
+      },
+      null,
+      { timeout: 5_000 }
+    );
+
+    // 5c. Inline rename multi-proj-a -> "别名项目A" via Explorer rename button, then two-click confirm remove
+    const rowA = explorerWsBox.locator('.explorer-ws-row', { hasText: 'multi-proj-a' });
+    await rowA.hover();
+    await rowA.locator('.explorer-ws-rename').click();
+    const wsRenameInput = explorerWsBox.locator('.explorer-ws-rename-input');
+    await wsRenameInput.waitFor({ state: 'visible', timeout: 5_000 });
+    await wsRenameInput.fill('别名项目A');
+    await wsRenameInput.press('Enter');
+    await ctx.page.waitForFunction(
+      () => document.querySelector('#panel-explorer .explorer-workspaces-box')?.textContent?.includes('别名项目A'),
+      null,
+      { timeout: 5_000 }
+    );
+
+    // Two-click confirmation on remove: 1st click shows "确认" without removing, 2nd click removes
+    const renamedRow = explorerWsBox.locator('.explorer-ws-row', { hasText: '别名项目A' });
+    await renamedRow.hover();
+    await renamedRow.locator('.explorer-ws-del').click();
+    assert.equal((await renamedRow.locator('.explorer-ws-del').innerText()).trim(), '确认');
+    assert.equal(await explorerWsBox.locator('.explorer-ws-row').count(), 3);
+    await renamedRow.locator('.explorer-ws-del').click();
+    await ctx.page.waitForFunction(
+      () => document.querySelectorAll('#panel-explorer .explorer-ws-row').length === 2,
+      null,
+      { timeout: 5_000 }
+    );
+
+    // 5d. Custom parentDir persists in localStorage across reload and can reset with "默认"
+    await ctx.page.click('#new-project-btn');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    const parentInput = popover.locator('input[placeholder="父目录绝对路径"]');
+    const customParent = path.join(ctx.tempRoot, 'custom-parent');
+    await mkdir(customParent, { recursive: true });
+    await parentInput.fill(customParent);
+    await ctx.page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForReadyStatus(ctx.page);
+    await ctx.page.click('#new-project-btn');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    assert.equal(await popover.locator('input[placeholder="父目录绝对路径"]').inputValue(), customParent);
+    await popover.locator('button', { hasText: '默认' }).click();
+    assert.notEqual(await popover.locator('input[placeholder="父目录绝对路径"]').inputValue(), customParent);
+    await ctx.page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+
+    // Verify clean page across all normal multi-project creation, reload, rename, remove, and switching flows
+    assertCleanPage(ctx);
+
+    // 6. Duplicate creation (intentional 409) shows inline error right inside popover
+    await ctx.page.click('#new-project-btn');
+    await popover.waitFor({ state: 'visible', timeout: 5_000 });
+    await popover.locator('input[placeholder*="项目名称"]').fill('multi-proj-b');
+    await popover.locator('button', { hasText: '创建并切换' }).click();
+    await popover.locator('.workspace-inline-error').waitFor({ state: 'visible', timeout: 5_000 });
+    assert.match((await popover.locator('.workspace-inline-error').innerText()).trim(), /已存在/);
+
+    await ctx.page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'detached', timeout: 5_000 });
+    assert.deepEqual(ctx.pageErrors, []);
+    assert.ok(
+      ctx.failedResponses.every((entry) => String(entry).includes('409') && String(entry).includes('/api/workspaces/create')),
+      `Unexpected failed responses: ${JSON.stringify(ctx.failedResponses)}`
+    );
+    assert.ok(
+      ctx.consoleErrors.every((msg) => msg.includes('409')),
+      `Unexpected console errors: ${JSON.stringify(ctx.consoleErrors)}`
+    );
+  });
 });

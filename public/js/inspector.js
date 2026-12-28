@@ -2590,11 +2590,33 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
   }
 
   function resetForWorkspaceSwitch() {
+    previewSeq += 1;
+    diffSeq += 1;
     contextSeq += 1;
     selectedSkill = null;
     selectedContextFile = null;
     contextMode = 'overview';
     currentDiffPath = '';
+    setState({ previewFile: null, diffData: null });
+
+    if (panes.preview) {
+      renderEmptyState(
+        panes.preview,
+        ICONS.file(),
+        '尚未选择文件',
+        '已切换项目空间，从左侧文件树或搜索结果点击文件以预览内容。'
+      );
+    }
+
+    if (panes.diff) {
+      diffSelectEl = null;
+      if (!panes.diff.hidden) {
+        void renderDiff('');
+      } else {
+        panes.diff.textContent = '';
+      }
+    }
+
     refreshContext();
   }
 

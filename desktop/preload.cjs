@@ -18,7 +18,7 @@ contextBridge.exposeInMainWorld('desktopAPI', Object.freeze({
   revealLocalFile: (filePath) => ipcRenderer.invoke('desktop:reveal-local-file', String(filePath ?? '')),
   openSessionsFolder: () => ipcRenderer.invoke('desktop:open-sessions-folder'),
   selectWorkspace: () => ipcRenderer.invoke('desktop:select-workspace'),
-  pickFolder: () => ipcRenderer.invoke('desktop:pick-folder'),
+  pickFolder: (options) => ipcRenderer.invoke('desktop:pick-folder', options),
   restartServer: () => ipcRenderer.invoke('desktop:restart-server'),
   getLogs: () => ipcRenderer.invoke('desktop:get-logs'),
 
@@ -34,5 +34,6 @@ contextBridge.exposeInMainWorld('desktopAPI', Object.freeze({
   onLog: (callback) => onChannel('desktop:log', callback),
   onServerError: (callback) => onChannel('desktop:server-error', callback),
   onServerReady: (callback) => onChannel('desktop:server-ready', callback),
-  onUpdaterState: (callback) => onChannel('desktop:updater-state', callback)
+  onUpdaterState: (callback) => onChannel('desktop:updater-state', callback),
+  onWorkspaceOpened: (callback) => onChannel('desktop:workspace-opened', callback)
 }));

@@ -593,6 +593,9 @@ export function initSidebar({
   onOpenContext,
   onInsertMention,
   onOpenWorkspacePicker,
+  onActivateWorkspace,
+  onRenameWorkspace,
+  onDeleteWorkspace,
 } = {}) {
   const activityButtons = Array.from(document.querySelectorAll('.activity-btn[data-view]'));
   const leftDock = document.getElementById('left-dock');
@@ -618,6 +621,19 @@ export function initSidebar({
   let confirmingDeleteId = null;
   let confirmingDeleteTimer = null;
   let editingSessionId = null;
+  const collapsedProjectGroups = new Set();
+  let explorerWorkspacesOpen = true;
+  let editingWorkspaceId = null;
+  let confirmingDeleteWsId = null;
+  let confirmingDeleteWsTimer = null;
+
+  function clearWorkspaceDeleteConfirm() {
+    confirmingDeleteWsId = null;
+    if (confirmingDeleteWsTimer) {
+      clearTimeout(confirmingDeleteWsTimer);
+      confirmingDeleteWsTimer = null;
+    }
+  }
 
   let memoryOpen = false;
   let memoryLoaded = false;
@@ -862,6 +878,9 @@ export function initSidebar({
     }
   }
 
+  const sessionsWorkspaceBtn = createIconActionBtn(ICONS.folder(), '新建或管理项目空间', () => {
+    onOpenWorkspacePicker?.(sessionsWorkspaceBtn, { focus: 'create' });
+  });
   const sessionsRefreshBtn = createIconActionBtn(ICONS.refresh(), '刷新会话列表', () => {
     refreshSessions();
   });
@@ -1185,7 +1204,7 @@ export function initSidebar({
 
   mountPanelShell(
     panels.sessions,
-    createPanelHeader('会话', [sessionsRefreshBtn]),
+    createPanelHeader('会话', [sessionsWorkspaceBtn, sessionsRefreshBtn]),
     sessionsBody,
     sessionsControls,
     memoryDock
@@ -1431,7 +1450,12 @@ export function initSidebar({
       editingSessionId = null;
     }
 
-    if (!filtered.length) {
+    const registeredWorkspaces = Array.isArray(getState('workspaces')) ? getState('workspaces') : [];
+    const userWorkspaces = registeredWorkspaces.filter((w) => w && !w.isDefault);
+    const showWorkspaceGroupsWhenEmpty =
+      filterMode === 'all' && !sessionFilter && userWorkspaces.length > 0;
+
+    if (!filtered.length && !showWorkspaceGroupsWhenEmpty) {
       let msg = '暂无历史会话，点击上方新建聊天或项目对话';
       if (sessionFilter) {
         msg =
@@ -1450,47 +1474,249 @@ export function initSidebar({
       );
     } else if (filterMode === 'all') {
       const chatItems = [];
-      const currentProjectItems = [];
-      const otherProjectItems = [];
+      const projectItems = [];
       for (const session of filtered) {
         if (resolveSessionMode(session) === 'chat') {
           chatItems.push(session);
-        } else if (isSessionInActiveProject(session, wsInfo)) {
-          currentProjectItems.push(session);
         } else {
-          otherProjectItems.push(session);
+          projectItems.push(session);
         }
       }
 
-      const sections = [
-        { key: 'chat', label: '聊天', title: '独立聊天（不绑定项目，记录永久保留）', items: chatItems, showBadge: false },
-        { key: 'current-project', label: wsInfo.activeWorkspaceName, title: wsInfo.activeWorkspaceRoot || wsInfo.activeWorkspaceName, items: currentProjectItems, showBadge: false },
-        { key: 'other-project', label: '其他项目', title: '其他项目空间或早期未关联 ID 的项目会话', items: otherProjectItems, showBadge: true },
-      ];
-
-      for (const section of sections) {
-        if (!section.items.length) continue;
-        const groupEl = el('div', `session-group session-group-${section.key}`);
+      if (chatItems.length > 0) {
+        const groupEl = el('div', 'session-group session-group-chat');
         const groupHeader = el('div', 'session-group-header');
-        groupHeader.title = section.title;
+        groupHeader.title = '独立聊天（不绑定项目，记录永久保留）';
         groupHeader.append(
-          el('span', 'session-group-label', section.label),
-          el('span', 'session-group-count tabular-nums', String(section.items.length))
+          el('span', 'session-group-label', '聊天'),
+          el('span', 'session-group-count tabular-nums', String(chatItems.length))
         );
         groupEl.appendChild(groupHeader);
 
-        for (const session of section.items) {
+        for (const session of chatItems) {
           const bucketLabel = getDateBucket(session?.updatedAt || session?.createdAt);
           const row = buildSessionRow(session, {
             activeId,
             bucketLabel,
             wsInfo,
-            showBadge: section.showBadge,
+            showBadge: false,
           });
           if (row) groupEl.appendChild(row);
         }
-
         sessionsBody.appendChild(groupEl);
+      }
+
+      if (registeredWorkspaces.length > 0) {
+        const wsById = new Map();
+        const wsByPathNorm = new Map();
+        const sessionsByWsId = new Map();
+        for (const ws of registeredWorkspaces) {
+          if (!ws?.id) continue;
+          const idStr = String(ws.id);
+          wsById.set(idStr, ws);
+          sessionsByWsId.set(idStr, []);
+          const normPath = normalizePathForCompare(ws.path);
+          if (normPath) wsByPathNorm.set(normPath, idStr);
+        }
+
+        const orphanProjectItems = [];
+        for (const session of projectItems) {
+          const sidWs = session?.workspaceId ? String(session.workspaceId) : '';
+          if (sidWs && sessionsByWsId.has(sidWs)) {
+            sessionsByWsId.get(sidWs).push(session);
+            continue;
+          }
+          if (!sidWs && session?.cwd) {
+            const matchedWsId = wsByPathNorm.get(normalizePathForCompare(session.cwd));
+            if (matchedWsId && sessionsByWsId.has(matchedWsId)) {
+              sessionsByWsId.get(matchedWsId).push(session);
+              continue;
+            }
+          }
+          orphanProjectItems.push(session);
+        }
+
+        const orderedWorkspaces = [...registeredWorkspaces].sort((a, b) => {
+          if (Boolean(a.active) !== Boolean(b.active)) return a.active ? -1 : 1;
+          if (Boolean(a.isDefault) !== Boolean(b.isDefault)) return a.isDefault ? 1 : -1;
+          return 0;
+        });
+
+        for (const ws of orderedWorkspaces) {
+          if (!ws?.id) continue;
+          const wsId = String(ws.id);
+          const items = sessionsByWsId.get(wsId) || [];
+          const wsNameLower = String(ws.name || '').toLowerCase();
+          const wsMatchesFilter = !sessionFilter || wsNameLower.includes(sessionFilter);
+
+          // Always show non-default user projects (even with 0 sessions) unless filtered out.
+          // Show default app_root when active, has sessions, or matches filter when no user projects exist.
+          const shouldShow = ws.isDefault
+            ? (items.length > 0 || (ws.active && !sessionFilter && userWorkspaces.length === 0))
+            : (items.length > 0 || wsMatchesFilter);
+          if (!shouldShow) continue;
+
+          const isCollapsed = collapsedProjectGroups.has(wsId);
+          const isMissing = ws.exists === false;
+          const groupEl = el(
+            'div',
+            `session-group session-group-project${ws.active ? ' is-active-workspace' : ''}`
+          );
+          groupEl.dataset.workspaceId = wsId;
+
+          const groupHeader = el(
+            'div',
+            `session-group-header is-workspace${ws.active ? ' is-active' : ''}`
+          );
+
+          const headLeft = el('div', 'session-group-head-left');
+          const chevBtn = el('button', 'session-group-chevron-btn');
+          chevBtn.type = 'button';
+          chevBtn.title = isCollapsed ? '展开项目会话' : '折叠项目会话';
+          chevBtn.setAttribute('aria-expanded', String(!isCollapsed));
+          const chevSpan = el('span', `section-chevron${isCollapsed ? '' : ' is-expanded'}`);
+          chevSpan.appendChild(ICONS.chevronRight());
+          chevBtn.appendChild(chevSpan);
+          chevBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (collapsedProjectGroups.has(wsId)) collapsedProjectGroups.delete(wsId);
+            else collapsedProjectGroups.add(wsId);
+            renderSessions(getState('sessions'));
+          });
+
+          const wsBtn = el('button', 'session-group-ws-btn');
+          wsBtn.type = 'button';
+          wsBtn.disabled = isMissing;
+          wsBtn.title = isMissing
+            ? `${ws.path}（目录缺失）`
+            : `${ws.name} · ${ws.path}${ws.active ? '（当前项目）' : '（点击切换到此项目）'}`;
+          wsBtn.append(ICONS.folder(), el('span', 'session-group-label', ws.name || ws.path));
+          if (ws.active) {
+            wsBtn.appendChild(el('span', 'session-project-pill is-active', '当前'));
+          } else if (isMissing) {
+            wsBtn.appendChild(el('span', 'session-project-pill is-missing', '缺失'));
+          }
+          wsBtn.addEventListener('click', () => {
+            if (isMissing) return;
+            if (!ws.active || getState('sessionMode') === 'chat') {
+              collapsedProjectGroups.delete(wsId);
+              void onActivateWorkspace?.(wsId);
+            } else {
+              if (collapsedProjectGroups.has(wsId)) collapsedProjectGroups.delete(wsId);
+              else collapsedProjectGroups.add(wsId);
+              renderSessions(getState('sessions'));
+            }
+          });
+
+          headLeft.append(chevBtn, wsBtn);
+
+          const actionsWrap = el('div', 'session-group-actions');
+          actionsWrap.appendChild(el('span', 'session-group-count tabular-nums', String(items.length)));
+
+          const addSessionBtn = el('button', 'session-group-add-btn');
+          addSessionBtn.type = 'button';
+          addSessionBtn.disabled = isMissing;
+          addSessionBtn.title = `在「${ws.name}」中新建对话`;
+          addSessionBtn.setAttribute('aria-label', `在 ${ws.name} 中新建对话`);
+          addSessionBtn.appendChild(ICONS.plus());
+          addSessionBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (isMissing) return;
+            collapsedProjectGroups.delete(wsId);
+            void onActivateWorkspace?.(wsId, { forceNewSession: true });
+          });
+          actionsWrap.appendChild(addSessionBtn);
+
+          groupHeader.append(headLeft, actionsWrap);
+          groupEl.appendChild(groupHeader);
+
+          if (!isCollapsed) {
+            if (items.length === 0) {
+              const emptyBtn = el('button', 'session-group-empty-btn');
+              emptyBtn.type = 'button';
+              emptyBtn.disabled = isMissing;
+              emptyBtn.append(
+                ICONS.plus(),
+                el('span', '', isMissing ? '项目目录已缺失' : '暂无对话，点击开始')
+              );
+              emptyBtn.addEventListener('click', () => {
+                if (isMissing) return;
+                void onActivateWorkspace?.(wsId, { forceNewSession: true });
+              });
+              groupEl.appendChild(emptyBtn);
+            } else {
+              for (const session of items) {
+                const bucketLabel = getDateBucket(session?.updatedAt || session?.createdAt);
+                const row = buildSessionRow(session, {
+                  activeId,
+                  bucketLabel,
+                  wsInfo,
+                  showBadge: false,
+                });
+                if (row) groupEl.appendChild(row);
+              }
+            }
+          }
+
+          sessionsBody.appendChild(groupEl);
+        }
+
+        if (orphanProjectItems.length > 0) {
+          const groupEl = el('div', 'session-group session-group-other-project');
+          const groupHeader = el('div', 'session-group-header');
+          groupHeader.title = '已移除或早期未关联 ID 的项目会话';
+          groupHeader.append(
+            el('span', 'session-group-label', '其他/历史项目'),
+            el('span', 'session-group-count tabular-nums', String(orphanProjectItems.length))
+          );
+          groupEl.appendChild(groupHeader);
+
+          for (const session of orphanProjectItems) {
+            const bucketLabel = getDateBucket(session?.updatedAt || session?.createdAt);
+            const row = buildSessionRow(session, {
+              activeId,
+              bucketLabel,
+              wsInfo,
+              showBadge: true,
+            });
+            if (row) groupEl.appendChild(row);
+          }
+          sessionsBody.appendChild(groupEl);
+        }
+      } else {
+        // Fallback before workspaces list loads
+        const currentProjectItems = [];
+        const otherProjectItems = [];
+        for (const session of projectItems) {
+          if (isSessionInActiveProject(session, wsInfo)) currentProjectItems.push(session);
+          else otherProjectItems.push(session);
+        }
+        const sections = [
+          { key: 'current-project', label: wsInfo.activeWorkspaceName, title: wsInfo.activeWorkspaceRoot || wsInfo.activeWorkspaceName, items: currentProjectItems, showBadge: false },
+          { key: 'other-project', label: '其他项目', title: '其他项目空间或早期未关联 ID 的项目会话', items: otherProjectItems, showBadge: true },
+        ];
+        for (const section of sections) {
+          if (!section.items.length) continue;
+          const groupEl = el('div', `session-group session-group-${section.key}`);
+          const groupHeader = el('div', 'session-group-header');
+          groupHeader.title = section.title;
+          groupHeader.append(
+            el('span', 'session-group-label', section.label),
+            el('span', 'session-group-count tabular-nums', String(section.items.length))
+          );
+          groupEl.appendChild(groupHeader);
+          for (const session of section.items) {
+            const bucketLabel = getDateBucket(session?.updatedAt || session?.createdAt);
+            const row = buildSessionRow(session, {
+              activeId,
+              bucketLabel,
+              wsInfo,
+              showBadge: section.showBadge,
+            });
+            if (row) groupEl.appendChild(row);
+          }
+          sessionsBody.appendChild(groupEl);
+        }
       }
     } else {
       const groups = new Map([
@@ -1602,7 +1828,7 @@ export function initSidebar({
     renderExplorer();
   });
   const explorerWorkspaceBtn = createIconActionBtn(ICONS.plus(), '创建或切换项目空间', () => {
-    onOpenWorkspacePicker?.(explorerWorkspaceBtn);
+    onOpenWorkspacePicker?.(explorerWorkspaceBtn, { focus: 'create' });
   });
   const explorerCollapseBtn = createIconActionBtn(ICONS.collapseAll(), '全部折叠', () => {
     expandedDirs.clear();
@@ -1612,16 +1838,201 @@ export function initSidebar({
     refreshExplorer(true);
   });
 
-  const explorerProjectBtn = el('button', 'primary-mini-btn panel-new-session-btn');
-  explorerProjectBtn.type = 'button';
-  explorerProjectBtn.title = '新建或切换项目空间（热切换文件浏览器、Git、终端与工具根目录）';
-  explorerProjectBtn.append(ICONS.plus(), el('span', '', '新建 / 切换项目'));
-  explorerProjectBtn.addEventListener('click', () => {
-    onOpenWorkspacePicker?.(explorerProjectBtn);
+  // Permanent multi-project switcher list inside Explorer
+  const explorerWorkspacesBox = el('section', 'explorer-workspaces-box is-open');
+  explorerWorkspacesBox.setAttribute('aria-label', '项目空间列表');
+  const explorerWsHead = el('div', 'explorer-workspaces-head');
+  const explorerWsToggle = el('button', 'explorer-workspaces-toggle');
+  explorerWsToggle.type = 'button';
+  explorerWsToggle.setAttribute('aria-expanded', 'true');
+  const explorerWsChev = el('span', 'section-chevron is-expanded');
+  explorerWsChev.appendChild(ICONS.chevronRight());
+  const explorerWsTitle = el('span', '', '项目空间');
+  const explorerWsCount = el('span', 'section-count tabular-nums', '0');
+  explorerWsToggle.append(explorerWsChev, explorerWsTitle, explorerWsCount);
+  explorerWsToggle.addEventListener('click', () => {
+    explorerWorkspacesOpen = !explorerWorkspacesOpen;
+    renderExplorerWorkspaces();
   });
 
+  const explorerWsAddBtn = el('button', 'explorer-workspaces-add-btn', '+ 新建');
+  explorerWsAddBtn.type = 'button';
+  explorerWsAddBtn.title = '新建或打开项目空间';
+  explorerWsAddBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    onOpenWorkspacePicker?.(explorerWsAddBtn, { focus: 'create' });
+  });
+  explorerWsHead.append(explorerWsToggle, explorerWsAddBtn);
+
+  const explorerWsList = el('div', 'explorer-workspaces-list');
+  explorerWorkspacesBox.append(explorerWsHead, explorerWsList);
+
+  const explorerActiveRootEl = el('div', 'explorer-active-root');
+  const explorerActiveRootName = el('span', 'explorer-active-root-name', '');
+  const explorerActiveRootPath = el('span', 'explorer-active-root-path', '');
+  explorerActiveRootEl.append(explorerActiveRootName, explorerActiveRootPath);
+
+  function renderExplorerWorkspaces() {
+    const list = Array.isArray(getState('workspaces')) ? getState('workspaces') : [];
+    const wsInfo = getActiveWorkspaceInfo();
+
+    explorerWorkspacesBox.classList.toggle('is-open', explorerWorkspacesOpen);
+    explorerWsChev.classList.toggle('is-expanded', explorerWorkspacesOpen);
+    explorerWsToggle.setAttribute('aria-expanded', String(explorerWorkspacesOpen));
+    explorerWsCount.textContent = String(list.length);
+    explorerWsList.hidden = !explorerWorkspacesOpen;
+
+    explorerActiveRootName.textContent = wsInfo.activeWorkspaceName || '当前项目';
+    explorerActiveRootPath.textContent = wsInfo.activeWorkspaceRoot || '';
+    explorerActiveRootEl.title = wsInfo.activeWorkspaceRoot
+      ? `${wsInfo.activeWorkspaceName} · ${wsInfo.activeWorkspaceRoot}`
+      : wsInfo.activeWorkspaceName;
+
+    explorerWsList.textContent = '';
+    if (list.length === 0) {
+      explorerWsList.appendChild(el('div', 'panel-empty compact', '正在加载项目空间...'));
+      return;
+    }
+
+    for (const ws of list) {
+      if (!ws?.id) continue;
+      const isMissing = ws.exists === false;
+      const isEditingWs = !ws.isDefault && editingWorkspaceId === ws.id;
+      const isConfirmingWs = !ws.isDefault && confirmingDeleteWsId === ws.id;
+      const row = el('div', `explorer-ws-row${ws.active ? ' is-active' : ''}${isEditingWs ? ' is-editing' : ''}`);
+      row.dataset.workspaceId = ws.id;
+
+      if (isEditingWs) {
+        const input = el('input', 'explorer-ws-rename-input');
+        input.type = 'text';
+        input.maxLength = 80;
+        input.value = ws.name || '';
+        input.setAttribute('aria-label', '重命名项目空间');
+
+        let committed = false;
+        const finishEdit = async (save) => {
+          if (committed) return;
+          committed = true;
+          const nextName = input.value.trim();
+          editingWorkspaceId = null;
+          if (save && nextName && nextName !== (ws.name || '').trim()) {
+            input.disabled = true;
+            try {
+              await onRenameWorkspace?.(ws.id, nextName);
+            } finally {
+              renderExplorerWorkspaces();
+            }
+          } else {
+            renderExplorerWorkspaces();
+          }
+        };
+
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.addEventListener('keydown', (e) => {
+          if (e.isComposing) return;
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            void finishEdit(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            void finishEdit(false);
+          }
+        });
+        input.addEventListener('blur', () => {
+          void finishEdit(true);
+        });
+
+        row.appendChild(input);
+        queueMicrotask(() => {
+          if (input.isConnected) {
+            input.focus();
+            input.select();
+          }
+        });
+      } else {
+        const pickBtn = el('button', 'explorer-ws-pick');
+        pickBtn.type = 'button';
+        pickBtn.disabled = isMissing;
+        pickBtn.title = isMissing
+          ? `${ws.path}（目录缺失）`
+          : (ws.isDefault ? ws.path : `${ws.path}（双击重命名）`);
+        pickBtn.append(ICONS.folder(), el('span', 'explorer-ws-name', ws.name || ws.path));
+
+        if (ws.isDefault) {
+          pickBtn.appendChild(el('span', 'session-project-pill', '本体'));
+        }
+        if (ws.active) {
+          pickBtn.appendChild(el('span', 'session-project-pill is-active', '当前'));
+        } else if (isMissing) {
+          pickBtn.appendChild(el('span', 'session-project-pill is-missing', '缺失'));
+        }
+
+        pickBtn.addEventListener('click', () => {
+          if (isMissing) return;
+          clearWorkspaceDeleteConfirm();
+          void onActivateWorkspace?.(ws.id);
+        });
+        if (!ws.isDefault) {
+          pickBtn.addEventListener('dblclick', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            clearWorkspaceDeleteConfirm();
+            editingWorkspaceId = ws.id;
+            renderExplorerWorkspaces();
+          });
+        }
+        row.appendChild(pickBtn);
+
+        if (!ws.isDefault) {
+          const renameBtn = el('button', 'explorer-ws-rename');
+          renameBtn.type = 'button';
+          renameBtn.title = '重命名项目显示名称（不修改磁盘目录）';
+          renameBtn.setAttribute('aria-label', `重命名项目 ${ws.name || ws.path}`);
+          renameBtn.appendChild(ICONS.pencil());
+          renameBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            clearWorkspaceDeleteConfirm();
+            editingWorkspaceId = ws.id;
+            renderExplorerWorkspaces();
+          });
+
+          const delBtn = el('button', `explorer-ws-del${isConfirmingWs ? ' is-confirming' : ''}`, isConfirmingWs ? '确认' : '×');
+          delBtn.type = 'button';
+          delBtn.title = isConfirmingWs
+            ? '再次点击确认从列表移除（不会删除磁盘文件）'
+            : '从列表移除（不会删除磁盘文件）';
+          delBtn.setAttribute(
+            'aria-label',
+            isConfirmingWs ? `确认移除项目 ${ws.name || ws.path}` : `从列表移除项目 ${ws.name || ws.path}`
+          );
+          delBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (confirmingDeleteWsId !== ws.id) {
+              clearWorkspaceDeleteConfirm();
+              confirmingDeleteWsId = ws.id;
+              confirmingDeleteWsTimer = setTimeout(() => {
+                clearWorkspaceDeleteConfirm();
+                renderExplorerWorkspaces();
+              }, 3200);
+              renderExplorerWorkspaces();
+              showToast(`再次点击确认从列表移除「${ws.name || ws.path}」（不删磁盘文件）`, 'warning', 2800);
+              return;
+            }
+            clearWorkspaceDeleteConfirm();
+            void onDeleteWorkspace?.(ws.id);
+          });
+          row.append(renameBtn, delBtn);
+        }
+      }
+
+      explorerWsList.appendChild(row);
+    }
+  }
+
   const explorerControls = el('div', 'panel-controls');
-  explorerControls.append(explorerProjectBtn, explorerFilterBar.wrap);
+  explorerControls.append(explorerWorkspacesBox, explorerActiveRootEl, explorerFilterBar.wrap);
 
   mountPanelShell(
     panels.explorer,
@@ -2513,6 +2924,11 @@ export function initSidebar({
     renderSessions(getState('sessions'));
   });
 
+  subscribe(['workspaces', 'workspacesMeta'], () => {
+    renderSessions(getState('sessions'));
+    renderExplorerWorkspaces();
+  });
+
   subscribe('sessionFilterMode', () => {
     rerunSessionSearchIfActive();
   });
@@ -2533,6 +2949,7 @@ export function initSidebar({
       const wsChanged = wsKey !== lastWorkspaceKey;
       lastWorkspaceKey = wsKey;
       renderSessions(getState('sessions'));
+      renderExplorerWorkspaces();
       if (wsChanged) {
         rerunSessionSearchIfActive();
         explorerSeq += 1;
@@ -2564,6 +2981,7 @@ export function initSidebar({
   syncViewVisibility();
   renderSessions(getState('sessions'));
   renderMemories();
+  renderExplorerWorkspaces();
   renderExplorer();
   renderGit(getState('git'));
   renderToolsPanel();

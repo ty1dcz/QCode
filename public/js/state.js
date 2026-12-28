@@ -54,6 +54,8 @@ function buildDefaultState() {
     sessions: [],
     history: [],
     health: null,
+    workspaces: [],
+    workspacesMeta: null,
     thinkingLevel: 'off',
     availableModels: [],
     tools: [],

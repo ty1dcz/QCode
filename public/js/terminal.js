@@ -86,6 +86,7 @@ export function initTerminal() {
   const closeBtn = document.getElementById('close-terminal');
   const clearBtn = document.getElementById('terminal-clear');
   const abortBtn = document.getElementById('terminal-abort');
+  const cwdBadgeEl = document.getElementById('terminal-cwd-badge');
   const outputEl = document.getElementById('terminal-output');
   const formEl = document.getElementById('terminal-form');
   const inputEl = document.getElementById('terminal-input');
@@ -98,6 +99,48 @@ export function initTerminal() {
   let historyDraft = '';
   let activeController = null;
   let running = false;
+  let lastWorkspaceRoot = String(getState('health')?.workspaceRoot || '').trim();
+
+  function formatWorkspaceBaseName(root) {
+    const clean = String(root || '').trim().replace(/[\\/]+$/, '');
+    if (!clean) return '';
+    const parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || clean;
+  }
+
+  function updateTerminalWorkspaceBadge(health) {
+    if (!cwdBadgeEl) return;
+    const root = String(health?.workspaceRoot || '').trim();
+    const wsName = String(health?.activeWorkspaceName || '').trim() || formatWorkspaceBaseName(root);
+    if (!wsName && !root) {
+      cwdBadgeEl.hidden = true;
+      cwdBadgeEl.textContent = '';
+      cwdBadgeEl.title = '';
+      return;
+    }
+    cwdBadgeEl.hidden = false;
+    cwdBadgeEl.textContent = wsName || root;
+    cwdBadgeEl.title = root ? `当前终端工作目录：${root}` : wsName;
+  }
+
+  function appendWorkspaceDivider(health) {
+    if (!outputEl) return;
+    const hasEntries = Array.from(outputEl.children).some(
+      (child) => child.getAttribute('data-term-welcome') !== '1'
+    );
+    if (!hasEntries) return;
+    const root = String(health?.workspaceRoot || '').trim();
+    const wsName = String(health?.activeWorkspaceName || '').trim() || formatWorkspaceBaseName(root);
+    const label = root && wsName && wsName !== root ? `${wsName} (${root})` : (root || wsName);
+    if (!label) return;
+    const note = running
+      ? `── 工作目录已切换至：${label}（当前运行中的命令将在原目录结束后生效）──`
+      : `── 工作目录已切换至：${label} ──`;
+    const divider = createEl('div', 'term-meta term-ws-divider', note);
+    outputEl.appendChild(divider);
+    trimDomEntries();
+    scrollToBottom();
+  }
 
   function scrollToBottom() {
     if (!outputEl) return;
@@ -468,7 +511,19 @@ export function initTerminal() {
     applyOpenState(Boolean(isOpen), Boolean(isOpen));
   });
 
+  subscribe('health', (health) => {
+    updateTerminalWorkspaceBadge(health);
+    const nextRoot = String(health?.workspaceRoot || '').trim();
+    if (nextRoot && lastWorkspaceRoot && nextRoot.toLowerCase() !== lastWorkspaceRoot.toLowerCase()) {
+      lastWorkspaceRoot = nextRoot;
+      appendWorkspaceDivider(health);
+    } else if (nextRoot && !lastWorkspaceRoot) {
+      lastWorkspaceRoot = nextRoot;
+    }
+  });
+
   // Initial DOM sync.
+  updateTerminalWorkspaceBadge(getState('health'));
   applyOpenState(Boolean(getState('terminalOpen')), false);
   renderWelcomeIfEmpty();
 

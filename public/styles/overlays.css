@@ -1421,18 +1421,51 @@ input[type="checkbox"].settings-switch-input:disabled {
 }
 
 .workspace-popover {
-  width: min(440px, calc(100vw - 24px));
+  width: min(452px, calc(100vw - 24px));
+}
+
+.workspace-popover-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.workspace-count-badge {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.workspace-inline-error {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .workspace-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 176px;
+  max-height: 240px;
   overflow-y: auto;
 }
 
 .workspace-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1529,6 +1562,60 @@ input[type="checkbox"].settings-switch-input:disabled {
   white-space: nowrap;
 }
 
+.workspace-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.workspace-row-rename {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.workspace-row-rename:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.workspace-rename-input {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-border);
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.workspace-rename-input:focus {
+  border-color: var(--border-focus);
+}
+
+.model-profile-del.is-confirming {
+  width: auto;
+  padding: 0 6px;
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
 .workspace-form {
   padding: 9px 10px;
   border: 1px solid var(--border);
@@ -1537,6 +1624,33 @@ input[type="checkbox"].settings-switch-input:disabled {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.workspace-field-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.workspace-path-preview {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-path-preview.has-name {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .workspace-input {

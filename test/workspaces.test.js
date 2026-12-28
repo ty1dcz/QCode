@@ -771,4 +771,230 @@ describe('Project Workspaces (项目空间)', () => {
     assert.equal(missingEntry.exists, false);
     assert.equal(missingEntry.active, false);
   });
+
+  it('updates systemPrompt workspaceName immediately on create/activate/delete and binds explicit session workspaceId cwd', async () => {
+    env = await createTestEnv();
+
+    const p1 = await env.runtime.createWorkspace({
+      name: 'prompt-proj-one',
+      parentDir: env.externalParent,
+      activate: true,
+    });
+    assert.match(env.runtime.systemPrompt, /<workspace_name>prompt-proj-one<\/workspace_name>/);
+
+    const p2 = await env.runtime.createWorkspace({
+      name: 'prompt-proj-two',
+      parentDir: env.externalParent,
+      activate: true,
+    });
+    assert.match(env.runtime.systemPrompt, /<workspace_name>prompt-proj-two<\/workspace_name>/);
+    assert.doesNotMatch(env.runtime.systemPrompt, /<workspace_name>prompt-proj-one<\/workspace_name>/);
+
+    // Explicit workspaceId on createSession resolves that workspace's actual path, not active workspaceRoot
+    const explicitSession = await env.runtime.createSession(undefined, {
+      mode: 'project',
+      workspaceId: p1.workspace.id,
+    });
+    assert.equal(explicitSession.workspaceId, p1.workspace.id);
+    assert.ok(samePath(explicitSession.tree.getHeader().cwd, p1.workspace.path));
+
+    // Switching back to p1 immediately updates prompt workspaceName
+    await env.runtime.activateWorkspace(p1.workspace.id);
+    assert.match(env.runtime.systemPrompt, /<workspace_name>prompt-proj-one<\/workspace_name>/);
+
+    // Deleting active workspace immediately falls back prompt workspaceName to app_root
+    await env.runtime.deleteWorkspace(p1.workspace.id);
+    assert.match(env.runtime.systemPrompt, /<workspace_name>Q 工作区 \(本体\)<\/workspace_name>/);
+  });
+
+  it('rolls back newly created empty directory if _buildWorkspaceContext fails during createWorkspace', async () => {
+    env = await createTestEnv();
+
+    const originalBuild = env.runtime._buildWorkspaceContext.bind(env.runtime);
+    let failOnce = true;
+    env.runtime._buildWorkspaceContext = async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated context rebuild failure');
+      }
+      return originalBuild(...args);
+    };
+
+    const targetDir = path.join(env.externalParent, 'atomic-rollback-proj');
+    await assert.rejects(
+      () => env.runtime.createWorkspace({
+        name: 'atomic-rollback-proj',
+        parentDir: env.externalParent,
+        activate: true,
+      }),
+      /simulated context rebuild failure/
+    );
+
+    assert.equal(fs.existsSync(targetDir), false, 'Empty created dir must be cleaned up on rebuild failure');
+    assert.equal(
+      env.runtime.getWorkspacesState().workspaces.some((w) => w.name === 'atomic-rollback-proj'),
+      false
+    );
+
+    // Retrying with the exact same name now succeeds cleanly instead of hitting 409
+    const retried = await env.runtime.createWorkspace({
+      name: 'atomic-rollback-proj',
+      parentDir: env.externalParent,
+      activate: true,
+    });
+    assert.equal(retried.workspace.name, 'atomic-rollback-proj');
+    assert.equal(fs.existsSync(targetDir), true);
+  });
+
+  it('persists multiple workspaces across restarts in JSONL mode via workspaces.json fallback', async () => {
+    const appRoot = await mkdtemp(path.join(tmpdir(), 'agent-ws-jsonl-app-'));
+    const externalParent = await mkdtemp(path.join(tmpdir(), 'agent-ws-jsonl-parent-'));
+    extraCleanups.push(async () => {
+      await rm(externalParent, { recursive: true, force: true });
+      await rm(appRoot, { recursive: true, force: true });
+    });
+
+    const buildJsonlConfig = () => loadConfig({
+      port: 0,
+      sessionStore: 'jsonl',
+      sessionDir: '.agent-sessions',
+      outputDir: 'outputs',
+      enabledToolPacks: ['files'],
+      workspaceRoot: appRoot,
+    });
+
+    const rt1 = createAgentRuntime({
+      config: buildJsonlConfig(),
+      model: createWorkspaceMockModel(),
+      appRoot,
+      workspaceRoot: appRoot,
+      enabledPacks: ['files'],
+    });
+    extraCleanups.push(async () => { await rt1.close(); });
+    await rt1.init();
+    assert.equal(rt1.dbHandle, null);
+
+    const w1 = await rt1.createWorkspace({ name: 'jsonl-one', parentDir: externalParent, activate: false });
+    const w2 = await rt1.createWorkspace({ name: 'jsonl-two', parentDir: externalParent, activate: true });
+    assert.equal(rt1.getWorkspacesState().workspaces.length, 3);
+    await rt1.close();
+
+    const rt2 = createAgentRuntime({
+      config: buildJsonlConfig(),
+      model: createWorkspaceMockModel(),
+      appRoot,
+      workspaceRoot: appRoot,
+      enabledPacks: ['files'],
+    });
+    extraCleanups.push(async () => { await rt2.close(); });
+    await rt2.init();
+
+    const restored = rt2.getWorkspacesState();
+    assert.equal(restored.workspaces.length, 3);
+    assert.equal(restored.activeWorkspaceId, w2.workspace.id);
+    assert.ok(restored.workspaces.some((w) => w.id === w1.workspace.id && w.name === 'jsonl-one'));
+    assert.ok(restored.workspaces.some((w) => w.id === w2.workspace.id && w.name === 'jsonl-two' && w.active));
+  });
+
+  it('PATCH /api/workspaces/:id renames display alias cleanly, updates active prompt, persists, and guards errors', async () => {
+    env = await createTestEnv();
+
+    const created = await (await fetch(`${env.baseUrl}/api/workspaces/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'orig-folder', parentDir: env.externalParent, activate: true }),
+    })).json();
+    const wsId = created.workspace.id;
+    const origDir = created.workspace.path;
+
+    // Rename active workspace display alias
+    const renameRes = await fetch(`${env.baseUrl}/api/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '我的小说项目' }),
+    });
+    assert.equal(renameRes.status, 200);
+    const renamed = await renameRes.json();
+    assert.equal(renamed.workspace.name, '我的小说项目');
+    assert.equal(renamed.activeWorkspaceName, '我的小说项目');
+    assert.ok(samePath(renamed.workspace.path, origDir));
+    assert.equal(fs.existsSync(origDir), true, 'Renaming display alias must not touch folder on disk');
+    assert.match(env.runtime.systemPrompt, /<workspace_name>我的小说项目<\/workspace_name>/);
+
+    // Validation errors: empty name -> 400, default workspace -> 400, unknown -> 404, traversal -> 403
+    const emptyRes = await fetch(`${env.baseUrl}/api/workspaces/${encodeURIComponent(wsId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '   ' }),
+    });
+    assert.equal(emptyRes.status, 400);
+
+    const defRes = await fetch(`${env.baseUrl}/api/workspaces/app_root`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'blocked' }),
+    });
+    assert.equal(defRes.status, 400);
+
+    const missingRes = await fetch(`${env.baseUrl}/api/workspaces/ws_does_not_exist`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'nope' }),
+    });
+    assert.equal(missingRes.status, 404);
+
+    const traversalRes = await rawRequest(env.port, 'PATCH', '/api/workspaces/%2e%2e');
+    assert.equal(traversalRes.status, 403);
+
+    // Persists renamed alias across runtime restart
+    await env.closeServerAndRuntime();
+    const restarted = createAgentRuntime({
+      config: env.buildConfig(),
+      model: createWorkspaceMockModel(),
+      appRoot: env.appRoot,
+      workspaceRoot: env.appRoot,
+      enabledPacks: ['files', 'data'],
+    });
+    extraCleanups.push(async () => { await restarted.close(); });
+    await restarted.init();
+    const afterRestart = restarted.getWorkspacesState();
+    assert.equal(afterRestart.activeWorkspaceName, '我的小说项目');
+    assert.equal(afterRestart.workspaces.find((w) => w.id === wsId)?.name, '我的小说项目');
+  });
+
+  it('annotates background processes with workspaceId, workspaceName, and inActiveWorkspace across workspace switches', async () => {
+    env = await createTestEnv();
+
+    const p1 = await env.runtime.createWorkspace({
+      name: 'proc-ws-a',
+      parentDir: env.externalParent,
+      activate: true,
+    });
+    const p2 = await env.runtime.createWorkspace({
+      name: 'proc-ws-b',
+      parentDir: env.externalParent,
+      activate: false,
+    });
+
+    const started = env.runtime.processManager.start({
+      command: 'echo hello-proc',
+      cwd: p1.workspace.path,
+      label: 'ws-a-task',
+    });
+
+    const listInA = await (await fetch(`${env.baseUrl}/api/processes`)).json();
+    const recInA = listInA.processes.find((p) => p.id === started.id);
+    assert.ok(recInA);
+    assert.equal(recInA.workspaceId, p1.workspace.id);
+    assert.equal(recInA.workspaceName, 'proc-ws-a');
+    assert.equal(recInA.inActiveWorkspace, true);
+
+    await env.runtime.activateWorkspace(p2.workspace.id);
+    const listInB = await (await fetch(`${env.baseUrl}/api/processes`)).json();
+    const recInB = listInB.processes.find((p) => p.id === started.id);
+    assert.ok(recInB);
+    assert.equal(recInB.workspaceId, p1.workspace.id);
+    assert.equal(recInB.workspaceName, 'proc-ws-a');
+    assert.equal(recInB.inActiveWorkspace, false);
+  });
 });
