@@ -177,7 +177,18 @@ describe('Runtime v2 APIs (settings, context breakdown, traces, deferred tools, 
       maxToolRounds: 88,
       deferredToolsEnabled: false,
       apiProtocol: 'chat_completions',
-      execPolicyRules: []
+      execPolicyRules: [],
+      modelRouting: {
+        researchProfileId: null,
+        workerProfileId: null,
+        utilityProfileId: null
+      },
+      dockerSandbox: {
+        enabled: false,
+        image: 'node:22-slim',
+        networkDisabled: true,
+        readOnlyRoot: false
+      }
     });
 
     const healthUpdated = await fetchJson(`${baseUrl1}/api/health`);

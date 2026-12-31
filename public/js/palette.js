@@ -3,13 +3,16 @@ import {
   compactSession,
   getCdpStatus,
   getHealth,
+  getModels,
   getPermissions,
   getRuntimeSettings,
   getWorkspaceTree,
+  listExtensions,
   listMcpServers,
   listSessions,
   saveRuntimeSettings,
   setPermissionMode,
+  toggleExtension,
 } from './api.js';
 import { getState, setState, showToast, subscribe } from './state.js';
 import { normalizeCdpStatus } from './agent-modals.js';
@@ -117,7 +120,7 @@ const SETTINGS_NAV_GROUPS = [
         label: '权限与策略',
         title: '权限与运行策略',
         subtitle: '配置工具审批档位、轮数上限、接口协议与 ExecPolicy 命令规则',
-        keywords: '权限 只读 询问 自动 工作模式 计划 执行 轮数 maxToolRounds 延迟加载 接口协议 protocol responses chat execpolicy 命令规则 白名单',
+        keywords: '权限 只读 询问 自动 工作模式 计划 执行 轮数 maxToolRounds 延迟加载 接口协议 protocol responses chat execpolicy 命令规则 白名单 模型路由 routing research worker utility docker 扩展',
         icon: [
           ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }],
           ['path', { d: 'm9 12 2 2 4-4' }],
@@ -413,6 +416,7 @@ function normalizeActions(rawActions) {
     { key: 'openProcesses', id: 'open-processes', label: '查看后台进程', subtitle: '检查后台运行任务日志、输入 stdin 或停止进程', shortcut: '', keywords: 'process background task logs kill 后台 进程 任务' },
     { key: 'openCheckpoints', id: 'open-checkpoints', label: '查看文件快照与回滚', subtitle: '查看本会话各轮修改 diff 并一键撤销', shortcut: '', keywords: 'checkpoint snapshot rollback undo diff 快照 回滚 撤销' },
     { key: 'openWorktrees', id: 'open-worktrees', label: 'Git Worktree 隔离管理', subtitle: '创建隔离 worktree 执行重构、查看 Diff、合并或丢弃', shortcut: '', keywords: 'worktree git branch isolate merge diff 隔离 分支 合并' },
+    { key: 'openBestOfN', id: 'open-best-of-n', label: 'Best-of-N 多路并行方案对比', subtitle: '同时在多个隔离 Worktree 中运行候选方案并排对比 Diff 一键合入', shortcut: '', keywords: 'best of n compare parallel multi agent diff worktree 并行 对比 方案 竞速' },
     { key: 'openMcpServers', id: 'open-mcp-servers', label: 'MCP 服务器管理', subtitle: '配置、连接、断开或删除外部 stdio / HTTP / SSE MCP 工具服务', shortcut: '', keywords: 'mcp server stdio http sse tools 服务器 工具' },
     { key: 'openCdp', id: 'open-cdp', label: 'CDP 浏览器 / 连接 Chrome', subtitle: '连接本机 Chrome / Edge 远程调试端口，查看标签页与聊天模式授权', shortcut: '', keywords: 'cdp chrome edge browser debug port 9222 浏览器 调试 远程 连接 标签页' },
     { key: 'openUsage', id: 'open-usage', label: '用量与模型窗口', subtitle: '查看 Token 用量、估算费用与上下文窗口/单价覆写', shortcut: '', keywords: 'usage tokens cost price context window model meta 用量 费用 窗口 单价 模型' },
@@ -583,7 +587,16 @@ export function initOverlays({
   const API_PROTOCOL_OPTIONS = [
     { value: 'chat_completions', label: 'Chat Completions（默认）' },
     { value: 'responses', label: 'OpenAI Responses API（/v1/responses）' },
+    { value: 'anthropic_messages', label: 'Anthropic Messages API（/v1/messages · 自动缓存断点）' },
+    { value: 'gemini_native', label: 'Gemini Native API（streamGenerateContent）' },
   ];
+
+  const VALID_API_PROTOCOL_SET = new Set([
+    'chat_completions',
+    'responses',
+    'anthropic_messages',
+    'gemini_native',
+  ]);
 
   const EXEC_POLICY_MAX_RULES = 50;
   const EXEC_POLICY_DECISION_OPTIONS = [
@@ -593,8 +606,29 @@ export function initOverlays({
   ];
   const EXEC_POLICY_DECISION_SET = new Set(['allow', 'prompt', 'forbidden']);
 
+  const MODEL_ROUTING_ROLES = [
+    {
+      field: 'researchProfileId',
+      id: 'runtime-routing-research',
+      label: 'Research 子 Agent',
+      desc: '只读代码探索 / 并行调研',
+    },
+    {
+      field: 'workerProfileId',
+      id: 'runtime-routing-worker',
+      label: 'Worker 子 Agent',
+      desc: '隔离 Worktree 编码 / 重构',
+    },
+    {
+      field: 'utilityProfileId',
+      id: 'runtime-routing-utility',
+      label: 'Utility 辅助任务',
+      desc: '自动会话标题 / 智能上下文压缩',
+    },
+  ];
+
   function normalizeApiProtocol(value) {
-    return value === 'responses' ? 'responses' : 'chat_completions';
+    return VALID_API_PROTOCOL_SET.has(value) ? value : 'chat_completions';
   }
 
   function normalizeExecPolicyDecision(value) {
@@ -628,12 +662,68 @@ export function initOverlays({
     return out;
   }
 
+  function normalizeModelRouting(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const cleanId = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
+    return {
+      researchProfileId: cleanId(src.researchProfileId),
+      workerProfileId: cleanId(src.workerProfileId),
+      utilityProfileId: cleanId(src.utilityProfileId),
+    };
+  }
+
+  function normalizeDockerSandbox(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const image =
+      typeof src.image === 'string' && src.image.trim()
+        ? src.image.trim()
+        : 'node:22-slim';
+    return {
+      enabled: Boolean(src.enabled),
+      image,
+      networkDisabled: src.networkDisabled !== false,
+      readOnlyRoot: src.readOnlyRoot === true,
+    };
+  }
+
+  function normalizeModelProfiles(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((p) => p && typeof p === 'object' && typeof p.id === 'string' && p.id.trim())
+      .map((p) => {
+        const id = p.id.trim();
+        const model = typeof p.model === 'string' ? p.model.trim() : '';
+        const name = typeof p.name === 'string' && p.name.trim() ? p.name.trim() : (model || id);
+        return {
+          id,
+          name,
+          model,
+          baseUrl: typeof p.baseUrl === 'string' ? p.baseUrl.trim() : '',
+        };
+      });
+  }
+
   let runtimeSettings = {
     maxToolRounds: 0,
     deferredToolsEnabled: true,
     apiProtocol: 'chat_completions',
     execPolicyRules: [],
+    modelRouting: {
+      researchProfileId: null,
+      workerProfileId: null,
+      utilityProfileId: null,
+    },
+    dockerSandbox: {
+      enabled: false,
+      image: 'node:22-slim',
+      networkDisabled: true,
+      readOnlyRoot: false,
+    },
   };
+  let modelProfiles = [];
+  let modelProfilesLoaded = false;
+  let modelProfilesSeq = 0;
+  let runtimeDataSeq = 0;
   let runtimeDraft = {
     maxToolRounds: '0',
     deferredToolsEnabled: true,
@@ -648,25 +738,47 @@ export function initOverlays({
   let runtimeBusy = false;
   let runtimeMessage = '';
   let runtimeMessageIsError = false;
+  let routingMessage = '';
+  let routingMessageIsError = false;
   let execPolicyMessage = '';
   let execPolicyMessageIsError = false;
 
+  function applyModelProfiles(rawProfiles) {
+    const nextProfiles = normalizeModelProfiles(rawProfiles);
+    const changed = !modelProfilesLoaded || JSON.stringify(nextProfiles) !== JSON.stringify(modelProfiles);
+    modelProfiles = nextProfiles;
+    modelProfilesLoaded = true;
+    return changed;
+  }
+
   function syncRuntimeDraft(data) {
     if (!data || typeof data !== 'object') return;
-    const maxRounds = Number(data.maxToolRounds);
+    const maxRounds = data.maxToolRounds !== undefined
+      ? Number(data.maxToolRounds)
+      : runtimeSettings.maxToolRounds;
     const normalizedRounds = Number.isFinite(maxRounds) && maxRounds >= 0 ? Math.round(maxRounds) : 0;
-    const deferred = data.deferredToolsEnabled !== false;
+    const deferred = data.deferredToolsEnabled !== undefined
+      ? data.deferredToolsEnabled !== false
+      : runtimeSettings.deferredToolsEnabled;
     const apiProtocol = data.apiProtocol !== undefined
       ? normalizeApiProtocol(data.apiProtocol)
       : runtimeSettings.apiProtocol;
     const execPolicyRules = data.execPolicyRules !== undefined
       ? normalizeExecPolicyRules(data.execPolicyRules)
       : runtimeSettings.execPolicyRules;
+    const modelRouting = data.modelRouting !== undefined
+      ? normalizeModelRouting(data.modelRouting)
+      : runtimeSettings.modelRouting;
+    const dockerSandbox = data.dockerSandbox !== undefined
+      ? normalizeDockerSandbox(data.dockerSandbox)
+      : runtimeSettings.dockerSandbox;
     runtimeSettings = {
       maxToolRounds: normalizedRounds,
       deferredToolsEnabled: deferred,
       apiProtocol,
       execPolicyRules,
+      modelRouting,
+      dockerSandbox,
     };
     if (!runtimeDraftDirty) {
       runtimeDraft.maxToolRounds = String(normalizedRounds);
@@ -675,11 +787,55 @@ export function initOverlays({
     runtimeDraft.apiProtocol = apiProtocol;
   }
 
+  async function refreshRuntimeTabData() {
+    const runtimeReqSeq = ++runtimeDataSeq;
+    const modelsReqSeq = ++modelProfilesSeq;
+    const [runtimeRes, modelsRes] = await Promise.allSettled([
+      getRuntimeSettings(),
+      getModels(),
+    ]);
+    let changed = false;
+    if (
+      runtimeReqSeq === runtimeDataSeq &&
+      runtimeRes.status === 'fulfilled' &&
+      runtimeRes.value &&
+      typeof runtimeRes.value === 'object'
+    ) {
+      const prevSnapshot = JSON.stringify(runtimeSettings);
+      syncRuntimeDraft(runtimeRes.value);
+      if (JSON.stringify(runtimeSettings) !== prevSnapshot) {
+        changed = true;
+      }
+    }
+    if (modelsReqSeq === modelProfilesSeq) {
+      if (modelsRes.status === 'fulfilled' && modelsRes.value && typeof modelsRes.value === 'object') {
+        if (applyModelProfiles(modelsRes.value.profiles)) {
+          changed = true;
+        }
+      } else if (!modelProfilesLoaded) {
+        modelProfiles = [];
+        modelProfilesLoaded = true;
+        changed = true;
+      }
+    }
+    if (changed && getState('settingsOpen') && activeSettingsTab === 'runtime' && !runtimeBusy) {
+      const activeEl = document.activeElement;
+      const editingInRuntime =
+        activeEl &&
+        settingsBody?.contains(activeEl) &&
+        /^(INPUT|SELECT|TEXTAREA)$/.test(activeEl.tagName);
+      if (!editingInRuntime) {
+        renderSettings();
+      }
+    }
+  }
+
   async function persistExecPolicyRules(
     nextRules,
     successText,
     { clearDraft = false, refocusPrefix = false } = {}
   ) {
+    runtimeDataSeq += 1;
     runtimeBusy = true;
     execPolicyMessage = '';
     execPolicyMessageIsError = false;
@@ -687,9 +843,7 @@ export function initOverlays({
     try {
       const res = await saveRuntimeSettings({ execPolicyRules: nextRules });
       syncRuntimeDraft(res || {
-        maxToolRounds: runtimeSettings.maxToolRounds,
-        deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
-        apiProtocol: runtimeSettings.apiProtocol,
+        ...runtimeSettings,
         execPolicyRules: nextRules,
       });
       if (clearDraft) {
@@ -2449,6 +2603,7 @@ export function initOverlays({
         if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
         return;
       }
+      runtimeDataSeq += 1;
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
@@ -2457,10 +2612,8 @@ export function initOverlays({
         const res = await saveRuntimeSettings({ maxToolRounds: parsed });
         runtimeDraftDirty = false;
         syncRuntimeDraft(res || {
+          ...runtimeSettings,
           maxToolRounds: parsed,
-          deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
-          apiProtocol: runtimeSettings.apiProtocol,
-          execPolicyRules: runtimeSettings.execPolicyRules,
         });
         runtimeMessage = runtimeSettings.maxToolRounds === 0
           ? '已保存：单轮最大工具轮数 不限'
@@ -2497,6 +2650,7 @@ export function initOverlays({
     deferCb.setAttribute('aria-label', '按需延迟加载低频工具包（cs-demo / cdp）');
     deferCb.addEventListener('change', async () => {
       const nextVal = deferCb.checked;
+      runtimeDataSeq += 1;
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
@@ -2504,10 +2658,8 @@ export function initOverlays({
       try {
         const res = await saveRuntimeSettings({ deferredToolsEnabled: nextVal });
         syncRuntimeDraft(res || {
-          maxToolRounds: runtimeSettings.maxToolRounds,
+          ...runtimeSettings,
           deferredToolsEnabled: nextVal,
-          apiProtocol: runtimeSettings.apiProtocol,
-          execPolicyRules: runtimeSettings.execPolicyRules,
         });
         runtimeMessage = runtimeSettings.deferredToolsEnabled
           ? '已开启按需延迟加载低频工具包。'
@@ -2551,6 +2703,7 @@ export function initOverlays({
     protocolSelect.value = normalizeApiProtocol(runtimeSettings.apiProtocol);
     protocolSelect.addEventListener('change', async () => {
       const nextVal = normalizeApiProtocol(protocolSelect.value);
+      runtimeDataSeq += 1;
       runtimeBusy = true;
       runtimeMessage = '';
       runtimeMessageIsError = false;
@@ -2558,14 +2711,11 @@ export function initOverlays({
       try {
         const res = await saveRuntimeSettings({ apiProtocol: nextVal });
         syncRuntimeDraft(res || {
-          maxToolRounds: runtimeSettings.maxToolRounds,
-          deferredToolsEnabled: runtimeSettings.deferredToolsEnabled,
+          ...runtimeSettings,
           apiProtocol: nextVal,
-          execPolicyRules: runtimeSettings.execPolicyRules,
         });
-        runtimeMessage = runtimeSettings.apiProtocol === 'responses'
-          ? '已切换接口协议：OpenAI Responses API（/v1/responses）。'
-          : '已切换接口协议：Chat Completions（默认）。';
+        const protoOption = API_PROTOCOL_OPTIONS.find((o) => o.value === runtimeSettings.apiProtocol);
+        runtimeMessage = `已切换接口协议：${protoOption ? protoOption.label : runtimeSettings.apiProtocol}。`;
         runtimeMessageIsError = false;
         showToast(runtimeMessage, 'success', 1800);
       } catch (err) {
@@ -2592,7 +2742,133 @@ export function initOverlays({
     runtimeSection.appendChild(runtimeCard);
     settingsBody.appendChild(runtimeSection);
 
-    // Section 3: Custom ExecPolicy Command Rules
+    // Section 3: Multi-Role Model Routing
+    const routingSection = createEl('section', 'settings-section');
+    const routingHead = createEl('div', 'settings-group-head');
+    routingHead.appendChild(createEl('h4', 'settings-group-title', '多角色模型路由（Model Routing）'));
+    routingSection.appendChild(routingHead);
+    routingSection.appendChild(
+      createEl(
+        'div',
+        'settings-row-desc',
+        '将不同子 Agent 与辅助任务分别绑定到已保存的模型配置（Profile），未指定时自动跟随当前主模型。'
+      )
+    );
+
+    if (modelProfilesLoaded && modelProfiles.length === 0) {
+      const emptyCallout = createEl('div', 'settings-callout is-info');
+      const emptyInfo = createEl('div', 'settings-row-info');
+      emptyInfo.append(
+        createEl('div', 'settings-callout-title', '尚未保存任何模型配置（Profile）'),
+        createEl(
+          'div',
+          'settings-callout-desc',
+          '当前所有角色均跟随主模型。可在模型配置弹窗中保存多个模型 Profile，再回到此处按角色分别路由。'
+        )
+      );
+      emptyCallout.appendChild(emptyInfo);
+      if (typeof actionMap.openModelConfig === 'function') {
+        const cfgBtn = createEl('button', 'settings-btn', '配置模型');
+        cfgBtn.type = 'button';
+        cfgBtn.addEventListener('click', () => {
+          closeSettings();
+          actionMap.openModelConfig();
+        });
+        emptyCallout.appendChild(cfgBtn);
+      }
+      routingSection.appendChild(emptyCallout);
+    }
+
+    const routingCard = createEl('div', 'settings-card');
+    const currentRouting = normalizeModelRouting(runtimeSettings.modelRouting);
+    const profileById = new Map(modelProfiles.map((p) => [p.id, p]));
+
+    for (const role of MODEL_ROUTING_ROLES) {
+      const roleRow = createEl('div', 'settings-row runtime-settings-row');
+      const roleInfo = createEl('div', 'settings-row-info');
+      const roleLabel = createEl('label', 'settings-row-label', role.label);
+      roleLabel.htmlFor = role.id;
+      roleInfo.append(roleLabel, createEl('div', 'settings-row-desc', role.desc));
+
+      const roleControl = createEl('div', 'settings-row-control');
+      const roleSelect = createEl('select', 'runtime-settings-select');
+      roleSelect.id = role.id;
+      roleSelect.disabled = runtimeBusy;
+      roleSelect.setAttribute('aria-label', `${role.label}（${role.desc}）`);
+
+      const defaultOpt = document.createElement('option');
+      defaultOpt.value = '';
+      defaultOpt.textContent = '跟随主模型（默认）';
+      roleSelect.appendChild(defaultOpt);
+
+      for (const profile of modelProfiles) {
+        const opt = document.createElement('option');
+        opt.value = profile.id;
+        opt.textContent = profile.model ? `${profile.name} · ${profile.model}` : profile.name;
+        roleSelect.appendChild(opt);
+      }
+
+      const currentId = currentRouting[role.field] || '';
+      if (currentId && !profileById.has(currentId)) {
+        const fallbackOpt = document.createElement('option');
+        fallbackOpt.value = currentId;
+        fallbackOpt.textContent = `已保存配置（${currentId} · 未在当前列表中）`;
+        roleSelect.appendChild(fallbackOpt);
+      }
+
+      roleSelect.value = currentId;
+      roleSelect.addEventListener('change', async () => {
+        const nextProfileId = roleSelect.value.trim() || null;
+        const nextRouting = {
+          ...normalizeModelRouting(runtimeSettings.modelRouting),
+          [role.field]: nextProfileId,
+        };
+        runtimeDataSeq += 1;
+        runtimeBusy = true;
+        routingMessage = '';
+        routingMessageIsError = false;
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
+        try {
+          const res = await saveRuntimeSettings({ modelRouting: nextRouting });
+          syncRuntimeDraft(res || {
+            ...runtimeSettings,
+            modelRouting: nextRouting,
+          });
+          const savedId = runtimeSettings.modelRouting?.[role.field] || null;
+          const savedProfile = savedId ? modelProfiles.find((p) => p.id === savedId) : null;
+          const targetLabel = savedProfile
+            ? (savedProfile.model ? `${savedProfile.name} · ${savedProfile.model}` : savedProfile.name)
+            : (savedId || '跟随主模型（默认）');
+          routingMessage = `已保存 ${role.label} 路由：${targetLabel}`;
+          routingMessageIsError = false;
+          showToast(routingMessage, 'success', 1800);
+        } catch (err) {
+          routingMessage = `保存 ${role.label} 路由失败：${err?.message || '未知错误'}`;
+          routingMessageIsError = true;
+          showToast(routingMessage, 'error');
+        } finally {
+          runtimeBusy = false;
+          if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
+        }
+      });
+
+      roleControl.appendChild(roleSelect);
+      roleRow.append(roleInfo, roleControl);
+      routingCard.appendChild(roleRow);
+    }
+
+    if (routingMessage) {
+      const fbRow = createEl('div', 'settings-row-feedback');
+      fbRow.appendChild(
+        createEl('div', `runtime-settings-feedback${routingMessageIsError ? ' is-error' : ''}`, routingMessage)
+      );
+      routingCard.appendChild(fbRow);
+    }
+
+    routingSection.appendChild(routingCard);
+    settingsBody.appendChild(routingSection);
+
+    // Section 4: Custom ExecPolicy Command Rules
     const policyWrap = createEl('section', 'settings-section');
     const currentRules = Array.isArray(runtimeSettings.execPolicyRules)
       ? runtimeSettings.execPolicyRules
@@ -2736,6 +3012,95 @@ export function initOverlays({
 
     policyWrap.appendChild(execPolicySection);
     settingsBody.appendChild(policyWrap);
+
+    // Section 4: Optional Docker Sandbox & Dynamic Extensions
+    const advSection = createEl('section', 'settings-section');
+    advSection.appendChild(createEl('h4', 'settings-group-title', '容器沙箱与动态扩展'));
+    const advCard = createEl('div', 'settings-card');
+
+    const dockerRow = createEl('div', 'settings-row');
+    const dockerInfo = createEl('div', 'settings-row-info');
+    dockerInfo.append(
+      createEl('div', 'settings-row-title', 'Docker 命令沙箱（实验性）'),
+      createEl('div', 'settings-row-desc', '开启后 run_command 将在 --network=none --cap-drop=ALL 的隔离容器内执行（需本机运行 Docker）。')
+    );
+    const dockerControl = createEl('div', 'settings-row-control');
+    const dockerEnabled = Boolean(runtimeSettings.dockerSandbox?.enabled);
+    const dockerToggle = createEl('button', `settings-btn${dockerEnabled ? ' is-active' : ''}`, dockerEnabled ? '已开启' : '未开启');
+    dockerToggle.type = 'button';
+    dockerToggle.disabled = runtimeBusy;
+    dockerToggle.addEventListener('click', async () => {
+      runtimeDataSeq += 1;
+      runtimeBusy = true;
+      try {
+        const nextDocker = {
+          ...normalizeDockerSandbox(runtimeSettings.dockerSandbox),
+          enabled: !dockerEnabled,
+        };
+        const res = await saveRuntimeSettings({
+          dockerSandbox: nextDocker,
+        });
+        syncRuntimeDraft(res || {
+          ...runtimeSettings,
+          dockerSandbox: nextDocker,
+        });
+        showToast(!dockerEnabled ? '已启用 Docker 命令沙箱' : '已关闭 Docker 命令沙箱', 'success', 1800);
+      } catch (err) {
+        showToast(`更新 Docker 沙箱设置失败：${err?.message || '未知错误'}`, 'error');
+      } finally {
+        runtimeBusy = false;
+        if (getState('settingsOpen') && activeSettingsTab === 'runtime') renderSettings();
+      }
+    });
+    dockerControl.appendChild(dockerToggle);
+    dockerRow.append(dockerInfo, dockerControl);
+    advCard.appendChild(dockerRow);
+
+    const extListHost = createEl('div', 'settings-row');
+    const extInfo = createEl('div', 'settings-row-info');
+    extInfo.append(
+      createEl('div', 'settings-row-title', '动态扩展模块 (extensions/*.js)'),
+      createEl('div', 'settings-row-desc', '自动发现并热启停项目扩展钩子（无需重启服务）。')
+    );
+    const extControl = createEl('div', 'settings-row-control');
+    extControl.style.flexWrap = 'wrap';
+    extControl.style.gap = '6px';
+    extControl.textContent = '加载中…';
+    listExtensions().then((res) => {
+      extControl.textContent = '';
+      const list = Array.isArray(res?.extensions) ? res.extensions : [];
+      if (!list.length) {
+        extControl.appendChild(createEl('span', 'settings-row-desc', '未发现扩展文件'));
+        return;
+      }
+      for (const ext of list) {
+        const btn = createEl('button', `settings-btn${ext.enabled ? ' is-active' : ''}`, `${ext.id} · ${ext.enabled ? '开' : '关'}`);
+        btn.type = 'button';
+        btn.title = ext.description || ext.id;
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const toggled = await toggleExtension(ext.id, !ext.enabled);
+            ext.enabled = Boolean(toggled?.extension?.enabled);
+            btn.className = `settings-btn${ext.enabled ? ' is-active' : ''}`;
+            btn.textContent = `${ext.id} · ${ext.enabled ? '开' : '关'}`;
+            showToast(`扩展 ${ext.id} 已${ext.enabled ? '启用' : '停用'}`, 'success', 1600);
+          } catch (err) {
+            showToast(`切换扩展失败：${err?.message || '未知错误'}`, 'error');
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        extControl.appendChild(btn);
+      }
+    }).catch(() => {
+      extControl.textContent = '加载失败';
+    });
+    extListHost.append(extInfo, extControl);
+    advCard.appendChild(extListHost);
+
+    advSection.appendChild(advCard);
+    settingsBody.appendChild(advSection);
   }
 
   function renderShortcutsTab() {
@@ -2830,6 +3195,8 @@ export function initOverlays({
     renderSettings({ forceRemount: forceRemount || changed });
     if (nextTab === 'updates') {
       refreshUpdaterState();
+    } else if (nextTab === 'runtime') {
+      refreshRuntimeTabData();
     }
   }
 
@@ -2837,14 +3204,17 @@ export function initOverlays({
     if (settingsLoading) return;
     settingsLoading = true;
     settingsError = '';
+    const runtimeReqSeq = ++runtimeDataSeq;
+    const modelsReqSeq = ++modelProfilesSeq;
     if (getState('settingsOpen') && activeSettingsTab === 'general') renderSettings();
     try {
-      const [healthRes, permRes, mcpRes, cdpRes, runtimeRes] = await Promise.allSettled([
+      const [healthRes, permRes, mcpRes, cdpRes, runtimeRes, modelsRes] = await Promise.allSettled([
         getHealth(),
         getPermissions(),
         listMcpServers(),
         getCdpStatus(),
         getRuntimeSettings(),
+        getModels(),
       ]);
       const nextPatch = {};
       if (healthRes.status === 'fulfilled' && healthRes.value && typeof healthRes.value === 'object') {
@@ -2864,8 +3234,21 @@ export function initOverlays({
       if (cdpRes.status === 'fulfilled' && cdpRes.value && typeof cdpRes.value === 'object') {
         nextPatch.cdpStatus = normalizeCdpStatus(cdpRes.value);
       }
-      if (runtimeRes.status === 'fulfilled' && runtimeRes.value && typeof runtimeRes.value === 'object') {
+      if (
+        runtimeReqSeq === runtimeDataSeq &&
+        runtimeRes.status === 'fulfilled' &&
+        runtimeRes.value &&
+        typeof runtimeRes.value === 'object'
+      ) {
         syncRuntimeDraft(runtimeRes.value);
+      }
+      if (modelsReqSeq === modelProfilesSeq) {
+        if (modelsRes.status === 'fulfilled' && modelsRes.value && typeof modelsRes.value === 'object') {
+          applyModelProfiles(modelsRes.value.profiles);
+        } else if (!modelProfilesLoaded) {
+          modelProfiles = [];
+          modelProfilesLoaded = true;
+        }
       }
       if (Object.keys(nextPatch).length > 0) {
         setState(nextPatch);
@@ -2904,6 +3287,8 @@ export function initOverlays({
       resetSettingsNavFilter();
       if (targetTab !== activeSettingsTab) {
         selectSettingsTab(targetTab);
+      } else if (targetTab === 'runtime') {
+        refreshRuntimeTabData();
       }
       return;
     }

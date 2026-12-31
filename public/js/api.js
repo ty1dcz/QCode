@@ -111,6 +111,10 @@ export function getModels() {
   return requestJson('/api/models');
 }
 
+export function discoverLocalModels() {
+  return requestJson('/api/models/discover');
+}
+
 export function updateModels({ model, thinkingLevel, baseUrl, apiKey, clearApiKey, useCurrentKey } = {}) {
   const body = {};
   if (model !== undefined) body.model = model;
@@ -171,7 +175,33 @@ export function listSessions(limit = 50, filter = {}) {
     limit,
     mode: opts.mode,
     workspaceId: opts.workspaceId,
+    archived: opts.archived,
   })}`);
+}
+
+export function deleteSession(sessionId, { force = false } = {}) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}${buildQuery({ force: force ? '1' : '' })}`, {
+    method: 'DELETE',
+  });
+}
+
+export function updateSessionMeta(sessionId, { pinned, archived, tags } = {}) {
+  const body = {};
+  if (pinned !== undefined) body.pinned = Boolean(pinned);
+  if (archived !== undefined) body.archived = Boolean(archived);
+  if (tags !== undefined) body.tags = tags;
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/meta`, {
+    method: 'PATCH',
+    body,
+  });
+}
+
+export function getExportSessionUrl(sessionId, { format = 'markdown', download = true, includeThinking = false } = {}) {
+  return `/api/sessions/${encodeId(sessionId)}/export${buildQuery({
+    format,
+    download: download ? '1' : '0',
+    includeThinking: includeThinking ? '1' : '',
+  })}`;
 }
 
 export function createSession(opts) {
@@ -483,6 +513,13 @@ export function getWorkspaceFile(path) {
   return requestJson(`/api/workspace/file${buildQuery({ path })}`);
 }
 
+export function saveWorkspaceFile(path, content, { expectedMtimeMs = null } = {}) {
+  return requestJson('/api/workspace/file', {
+    method: 'POST',
+    body: { path, content, expectedMtimeMs },
+  });
+}
+
 export function searchWorkspace(query, limit) {
   return requestJson(`/api/workspace/search${buildQuery({ q: query, limit })}`);
 }
@@ -628,6 +665,47 @@ export function getCheckpointDetail(checkpointId) {
 
 export function rollbackCheckpoint(checkpointId) {
   return requestJson(`/api/checkpoints/${encodeId(checkpointId)}/rollback`, {
+    method: 'POST',
+  });
+}
+
+export function listExtensions() {
+  return requestJson('/api/extensions');
+}
+
+export function toggleExtension(id, enabled) {
+  return requestJson(`/api/extensions/${encodeId(id)}/toggle`, {
+    method: 'POST',
+    body: { enabled: Boolean(enabled) },
+  });
+}
+
+export function createTerminalSession({ cols = 100, rows = 28 } = {}) {
+  return requestJson('/api/terminal/sessions', {
+    method: 'POST',
+    body: { cols, rows },
+  });
+}
+
+export function sendTerminalInput(sessionId, data) {
+  return requestJson(`/api/terminal/sessions/${encodeId(sessionId)}/input`, {
+    method: 'POST',
+    body: { data: String(data ?? '') },
+  });
+}
+
+export function killTerminalSession(sessionId) {
+  return requestJson(`/api/terminal/sessions/${encodeId(sessionId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listSubagents() {
+  return requestJson('/api/subagents');
+}
+
+export function abortSubagent(subagentId) {
+  return requestJson(`/api/subagents/${encodeId(subagentId)}/abort`, {
     method: 'POST',
   });
 }
@@ -869,6 +947,12 @@ export function saveRuntimeSettings(patch = {}) {
     if (patch.execPolicyRules !== undefined) {
       body.execPolicyRules = patch.execPolicyRules;
     }
+    if (patch.modelRouting !== undefined) {
+      body.modelRouting = patch.modelRouting;
+    }
+    if (patch.dockerSandbox !== undefined) {
+      body.dockerSandbox = patch.dockerSandbox;
+    }
   }
   return requestJson('/api/runtime/settings', {
     method: 'POST',
@@ -927,5 +1011,48 @@ export function activateWorktree(id) {
 export function discardWorktree(id) {
   return requestJson(`/api/worktrees/${encodeId(id)}`, {
     method: 'DELETE',
+  });
+}
+
+// --- Multi-Agent Best-of-N Parallel Comparison API ---
+
+export function listBestOfNRuns() {
+  return requestJson('/api/best-of-n');
+}
+
+export function startBestOfNRun({ task, count, candidates, maxRounds, repoRoot } = {}) {
+  const body = { task };
+  if (count !== undefined) body.count = count;
+  if (Array.isArray(candidates)) body.candidates = candidates;
+  if (maxRounds !== undefined) body.maxRounds = maxRounds;
+  if (repoRoot) body.repoRoot = repoRoot;
+  return requestJson('/api/best-of-n', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function getBestOfNRun(runId) {
+  return requestJson(`/api/best-of-n/${encodeId(runId)}`);
+}
+
+export function pickBestOfNWinner(runId, { candidateId, message, discardOthers = true } = {}) {
+  const body = { candidateId, discardOthers };
+  if (message) body.message = message;
+  return requestJson(`/api/best-of-n/${encodeId(runId)}/pick`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function discardBestOfNRun(runId) {
+  return requestJson(`/api/best-of-n/${encodeId(runId)}/discard`, {
+    method: 'POST',
+  });
+}
+
+export function abortBestOfNRun(runId) {
+  return requestJson(`/api/best-of-n/${encodeId(runId)}/abort`, {
+    method: 'POST',
   });
 }

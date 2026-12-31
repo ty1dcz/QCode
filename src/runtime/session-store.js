@@ -217,8 +217,17 @@ export class JsonlSessionStore {
         const header = tree.getHeader();
         const mode = header.mode === 'chat' ? 'chat' : 'project';
         const workspaceId = mode === 'chat' ? null : (header.workspaceId ?? null);
+        const meta = tree.getMeta();
         if (filterMode && mode !== filterMode) continue;
         if (filterWorkspaceId && workspaceId !== filterWorkspaceId) continue;
+        const archivedFilter = typeof opts.archived === 'string'
+          ? opts.archived.trim().toLowerCase()
+          : (opts.includeArchived ? 'all' : 'exclude');
+        if (archivedFilter === 'only' || archivedFilter === 'true') {
+          if (!meta.archived) continue;
+        } else if (archivedFilter !== 'all' && meta.archived) {
+          continue;
+        }
         sessions.push({
           sessionId: header.id,
           title: tree.getTitle(),
@@ -228,15 +237,55 @@ export class JsonlSessionStore {
           entryCount: tree.entries.length,
           mode,
           workspaceId,
-          cwd: mode === 'chat' ? '' : (header.cwd || '')
+          cwd: mode === 'chat' ? '' : (header.cwd || ''),
+          pinned: meta.pinned,
+          archived: meta.archived,
+          tags: meta.tags
         });
       } catch {
         // Skip unreadable or corrupted files during listing.
       }
     }
 
-    sessions.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+    sessions.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0;
+    });
     return sessions.slice(0, safeLimit);
+  }
+
+  /**
+   * Update session header metadata (`pinned`, `archived`, `tags`).
+   * @param {string} sessionId
+   * @param {{ pinned?: boolean, archived?: boolean, tags?: string[] }} patch
+   */
+  async updateSessionMeta(sessionId, patch = {}) {
+    const id = String(sessionId);
+    if (!(await this.exists(id))) {
+      return { updated: false, sessionId: id, reason: 'not_found' };
+    }
+    const tree = await this.load(id);
+    const meta = tree.setMeta(patch);
+    await this.saveTree(tree);
+    return { updated: true, sessionId: id, ...meta };
+  }
+
+  /**
+   * Permanently delete a session JSONL file.
+   * @param {string} sessionId
+   * @returns {Promise<{ deleted: boolean, sessionId: string }>}
+   */
+  async deleteSession(sessionId) {
+    const id = String(sessionId);
+    try {
+      await unlink(this._filePath(id));
+      return { deleted: true, sessionId: id };
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        return { deleted: false, sessionId: id };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -244,11 +293,7 @@ export class JsonlSessionStore {
    * @returns {Promise<void>}
    */
   async clearSession(sessionId) {
-    try {
-      await unlink(this._filePath(sessionId));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
+    await this.deleteSession(sessionId);
   }
 
   async close() {

@@ -1,7 +1,7 @@
 // 聊天视图模块：负责欢迎页、历史消息回放、Pi SSE 流式渲染（rAF 平滑 + 多轮拆分）、
 // 分组可折叠工具时间线、消息悬停操作栏（复制/分叉/切换分支）以及每条回复的遥测指标底栏。
 
-import { renderMarkdown, attachCopyHandler } from './markdown.js';
+import { renderMarkdown, splitStableMarkdownBlocks, attachCopyHandler } from './markdown.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -741,6 +741,8 @@ export function initChat({
   onQuickPrompt,
   onForkFromEntry,
   onBranchToEntry,
+  onEditUserMessage,
+  onRegenerateAssistant,
   onPreviewArtifact,
   onResolveApproval,
   onRollbackCheckpoint,
@@ -825,7 +827,14 @@ export function initChat({
     messagesEl.appendChild(welcome);
   }
 
-  function createHoverActionBar({ getText, entryId = null, showBranch = true } = {}) {
+  function createHoverActionBar({
+    getText,
+    entryId = null,
+    parentId = null,
+    role = 'assistant',
+    showBranch = true,
+    onStartInlineEdit = null
+  } = {}) {
     const bar = document.createElement('div');
     bar.className = 'message-actions';
 
@@ -888,9 +897,27 @@ export function initChat({
 
     let forkBtn = null;
     let branchBtn = null;
+    let editBtn = null;
+    let regenBtn = null;
 
     const mountEntryButtons = (id) => {
       if (!id) return;
+      if (role === 'user' && !editBtn && typeof onStartInlineEdit === 'function') {
+        editBtn = makeBtn(
+          '编辑并重新发送（自动分叉保留原分支）',
+          ['M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z', 'm15 5 4 4'],
+          () => onStartInlineEdit(bar.dataset.entryId, parentId)
+        );
+        bar.appendChild(editBtn);
+      }
+      if (role === 'assistant' && !regenBtn && typeof onRegenerateAssistant === 'function') {
+        regenBtn = makeBtn(
+          '重新生成此回复（自动分叉保留原分支）',
+          ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
+          () => onRegenerateAssistant(bar.dataset.entryId)
+        );
+        bar.appendChild(regenBtn);
+      }
       if (!forkBtn && typeof onForkFromEntry === 'function') {
         forkBtn = makeBtn(
           '从此处分叉新会话',
@@ -963,7 +990,62 @@ export function initChat({
 
     const actions = createHoverActionBar({
       getText: () => rawText || attachments.map((a) => a?.name || '').filter(Boolean).join(', '),
-      entryId: options.entryId || null
+      entryId: options.entryId || null,
+      parentId: options.parentId ?? null,
+      role: 'user',
+      onStartInlineEdit: typeof onEditUserMessage === 'function'
+        ? (entryId, parentId) => {
+            if (activeStream || bubble.querySelector('.user-inline-edit')) return;
+            const editor = document.createElement('div');
+            editor.className = 'user-inline-edit';
+            const ta = document.createElement('textarea');
+            ta.className = 'user-inline-edit-input';
+            ta.value = rawText;
+            ta.rows = Math.min(8, Math.max(2, rawText.split('\n').length));
+            const row = document.createElement('div');
+            row.className = 'user-inline-edit-actions';
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'ghost-button small-button';
+            cancelBtn.textContent = '取消';
+            const saveBtn = document.createElement('button');
+            saveBtn.type = 'button';
+            saveBtn.className = 'primary-button small-button';
+            saveBtn.textContent = '发送新分支';
+            const prevTextEl = bubble.querySelector('.user-bubble-text');
+            if (prevTextEl) prevTextEl.hidden = true;
+            cancelBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              editor.remove();
+              if (prevTextEl) prevTextEl.hidden = false;
+            });
+            const submit = () => {
+              const nextText = ta.value.trim();
+              if (!nextText) return;
+              editor.remove();
+              if (prevTextEl) prevTextEl.hidden = false;
+              onEditUserMessage({ entryId, parentId, text: nextText });
+            };
+            saveBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              submit();
+            });
+            ta.addEventListener('keydown', (e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelBtn.click();
+              } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                submit();
+              }
+            });
+            row.append(cancelBtn, saveBtn);
+            editor.append(ta, row);
+            bubble.appendChild(editor);
+            ta.focus();
+            ta.setSelectionRange(ta.value.length, ta.value.length);
+          }
+        : null
     });
 
     stack.append(bubble, actions.el);
@@ -996,6 +1078,7 @@ export function initChat({
 
     const summary = document.createElement('summary');
     summary.className = 'tool-timeline-summary';
+    summary.title = '点击展开或收起工具调用详情';
 
     const dot = document.createElement('span');
     dot.className = 'tool-timeline-dot';
@@ -1045,18 +1128,17 @@ export function initChat({
     }
 
     const total = chips.length;
-    let stateClass = 'status-done';
+    let stateClass = 'status-done is-done';
     if (runningCount > 0) {
-      stateClass = 'status-running';
+      stateClass = 'status-running is-running';
       assistantMsg.timeline.title.textContent = latestRunningName
         ? `正在调用 ${latestRunningName}`
         : '正在执行工具…';
       assistantMsg.timeline.count.textContent = `${doneCount + errorCount}/${total}`;
-      assistantMsg.timeline.wrapper.open = true;
     } else if (errorCount > 0) {
-      stateClass = 'status-error';
+      stateClass = 'status-error is-error';
       assistantMsg.timeline.title.textContent = `工具 · ${errorCount} 失败`;
-      assistantMsg.timeline.count.textContent = `${total} 次`;
+      assistantMsg.timeline.count.textContent = `· ${total} 次`;
     } else {
       assistantMsg.timeline.title.textContent = '已完成工具调用';
       assistantMsg.timeline.count.textContent = `· ${total} 次`;
@@ -1151,10 +1233,6 @@ export function initChat({
         ? '失败'
         : '完成';
 
-    if (visualState === 'error') {
-      entry.chipEl.open = true;
-    }
-
     const tipParts = [name];
     if (entry.args !== undefined) tipParts.push(`参数: ${formatTooltip(entry.args, 120)}`);
     if (entry.result !== undefined) {
@@ -1203,8 +1281,9 @@ export function initChat({
         const chunk = String(delta ?? '');
         if (!chunk) return;
         if (this.startedAt === null) this.startedAt = performance.now();
-        this.text += chunk;
-        this.body.textContent += chunk;
+        const sep = this.text && !this.isLive && !this.text.endsWith('\n') ? '\n\n' : '';
+        this.text += sep + chunk;
+        this.body.textContent += sep + chunk;
         this.wrapper.hidden = false;
         this.isLive = true;
         this.wrapper.classList.add('is-live');
@@ -2392,38 +2471,94 @@ export function initChat({
 
   function createStreamRenderer(assistantMsg) {
     const node = assistantMsg.content;
-    let queue = '';
     let fullText = '';
+    let displayedLen = 0;
     let running = false;
     let hasContent = false;
     let finalized = false;
+    let committedHost = null;
+    let tailHost = null;
+    /** @type {string[]} */
+    let committedSources = [];
+    let lastTailSource = '';
+
+    const ensureStreamHosts = () => {
+      if (!committedHost || !tailHost || !node.contains(committedHost)) {
+        node.textContent = '';
+        committedHost = document.createElement('div');
+        committedHost.className = 'md-stream-committed';
+        tailHost = document.createElement('div');
+        tailHost.className = 'md-stream-tail';
+        node.append(committedHost, tailHost);
+        committedSources = [];
+        lastTailSource = '';
+      }
+    };
+
+    const renderIncremental = (visibleText) => {
+      ensureStreamHosts();
+      const { committed, tail } = splitStableMarkdownBlocks(visibleText);
+      // Sync already-committed prefix (only append newly finalized blocks without touching existing DOM!)
+      let mismatchIdx = -1;
+      for (let i = 0; i < committedSources.length; i += 1) {
+        if (i >= committed.length || committedSources[i] !== committed[i]) {
+          mismatchIdx = i;
+          break;
+        }
+      }
+      if (mismatchIdx >= 0) {
+        while (committedHost.children.length > mismatchIdx) {
+          committedHost.lastElementChild?.remove();
+        }
+        committedSources.length = mismatchIdx;
+      }
+      for (let i = committedSources.length; i < committed.length; i += 1) {
+        const blockEl = document.createElement('div');
+        blockEl.className = 'md-stream-block';
+        blockEl.innerHTML = renderMarkdown(committed[i]);
+        committedHost.appendChild(blockEl);
+        committedSources.push(committed[i]);
+      }
+      if (tail !== lastTailSource) {
+        tailHost.innerHTML = tail ? renderMarkdown(tail) : '';
+        lastTailSource = tail;
+      }
+    };
 
     const renderNextFrame = () => {
       if (finalized) {
         running = false;
         return;
       }
-      if (!queue) {
+      const remaining = fullText.length - displayedLen;
+      if (remaining <= 0) {
         running = false;
         return;
       }
       if (!hasContent) {
         node.classList.remove('is-thinking', 'is-error');
-        node.textContent = '';
         hasContent = true;
       }
-      const step = queue.length > 240 ? 32 : queue.length > 100 ? 16 : 6;
-      node.textContent += queue.slice(0, step);
-      queue = queue.slice(step);
+      const step = remaining > 400 ? Math.ceil(remaining / 4) : remaining > 120 ? 32 : 14;
+      displayedLen = Math.min(fullText.length, displayedLen + step);
+      renderIncremental(fullText.slice(0, displayedLen));
       scrollToBottom(false);
-      requestAnimationFrame(renderNextFrame);
+      if (displayedLen < fullText.length) {
+        requestAnimationFrame(renderNextFrame);
+      } else {
+        running = false;
+      }
     };
 
     const commitMarkdown = () => {
       assistantMsg.setRawMarkdown(fullText);
       if (fullText) {
         node.classList.remove('is-thinking');
-        node.innerHTML = renderMarkdown(fullText);
+        if (committedHost && tailHost && node.contains(committedHost)) {
+          renderIncremental(fullText);
+        } else {
+          node.innerHTML = renderMarkdown(fullText);
+        }
         renderArtifactCards(assistantMsg, fullText);
       }
       scrollToBottom(false);
@@ -2439,9 +2574,9 @@ export function initChat({
       push(text) {
         const chunk = String(text ?? '');
         if (!chunk) return;
+        finalized = false;
         fullText += chunk;
         assistantMsg.setRawMarkdown(fullText);
-        queue += chunk;
         if (!running) {
           running = true;
           requestAnimationFrame(renderNextFrame);
@@ -2450,24 +2585,19 @@ export function initChat({
       setFallbackText(text) {
         if (!fullText && text) {
           fullText = String(text);
+          displayedLen = fullText.length;
           hasContent = true;
           commitMarkdown();
         }
       },
       finish() {
-        const renderFinal = () => {
-          if (queue && !finalized) {
-            requestAnimationFrame(renderFinal);
-            return;
-          }
-          finalized = true;
-          commitMarkdown();
-        };
-        renderFinal();
+        finalized = true;
+        displayedLen = fullText.length;
+        commitMarkdown();
       },
       flushNow() {
         finalized = true;
-        queue = '';
+        displayedLen = fullText.length;
         commitMarkdown();
       }
     };
@@ -2518,6 +2648,91 @@ export function initChat({
     return bar;
   }
 
+  /**
+   * Merge consecutive intermediate tool-only assistant turns (empty text, only tools/thinking)
+   * into a single assistant display entry so multi-round tool executions show ONE compact
+   * collapsed tool-timeline bar instead of repeating N stacked bubbles.
+   * @param {Array<Record<string, any>>} items
+   */
+  function coalesceHistoryItems(items) {
+    const out = [];
+    let synthIdx = 0;
+    const getToolsList = (item) => {
+      if (Array.isArray(item?.tools) && item.tools.length) return item.tools;
+      if (Array.isArray(item?.toolCalls) && item.toolCalls.length) return item.toolCalls;
+      if (Array.isArray(item?.toolNames) && item.toolNames.length) {
+        return item.toolNames.map((name) => {
+          synthIdx += 1;
+          return {
+            toolCallId: `name-${synthIdx}-${name}`,
+            toolName: name,
+            isError: false
+          };
+        });
+      }
+      return [];
+    };
+
+    for (const rawItem of items) {
+      if (!rawItem) continue;
+      // Tool results are already attached onto their parent assistant entry's `tools` array
+      // by formatSessionHistoryEntries and are not rendered as standalone chat bubbles.
+      if (rawItem.role === 'toolResult') continue;
+
+      const prev = out.length > 0 ? out[out.length - 1] : null;
+      const prevIsEmptyToolAssistant =
+        prev &&
+        prev.role === 'assistant' &&
+        !String(prev.content || '').trim() &&
+        !prev.metrics?.limitReached;
+
+      if (rawItem.role === 'assistant' && prevIsEmptyToolAssistant) {
+        const prevTools = getToolsList(prev);
+        const currTools = getToolsList(rawItem);
+        const mergedTools = [...prevTools, ...currTools];
+        const thinkingParts = [prev.thinking, rawItem.thinking]
+          .map((t) => String(t || '').trim())
+          .filter(Boolean);
+        const prevRoundCount = Number(prev._coalescedToolRounds) || (prevTools.length > 0 ? 1 : 0);
+        const nextRoundCount = prevRoundCount + (currTools.length > 0 ? 1 : 0);
+        const rawCurrRounds = Number(rawItem.metrics?.toolRounds) || 0;
+        const rawPrevRounds = Number(prev.metrics?.toolRounds) || 0;
+        const resolvedToolRounds = Math.max(rawCurrRounds, rawPrevRounds, nextRoundCount);
+        const baseMetrics = rawItem.metrics || prev.metrics;
+        const mergedMetrics = baseMetrics
+          ? {
+              ...baseMetrics,
+              ...(resolvedToolRounds > 0 ? { toolRounds: resolvedToolRounds } : {})
+            }
+          : (resolvedToolRounds > 0 ? { toolRounds: resolvedToolRounds } : undefined);
+        out[out.length - 1] = {
+          ...prev,
+          ...rawItem,
+          thinking: thinkingParts.join('\n\n'),
+          tools: mergedTools,
+          toolCalls: undefined,
+          toolNames: undefined,
+          metrics: mergedMetrics,
+          usage: rawItem.usage || prev.usage,
+          cacheHit: Boolean(rawItem.cacheHit || prev.cacheHit),
+          _coalescedToolRounds: nextRoundCount
+        };
+        continue;
+      }
+
+      if (rawItem.role === 'assistant') {
+        const initialTools = getToolsList(rawItem);
+        out.push({
+          ...rawItem,
+          _coalescedToolRounds: initialTools.length > 0 ? 1 : 0
+        });
+      } else {
+        out.push(rawItem);
+      }
+    }
+    return out;
+  }
+
   function renderHistory(history = []) {
     if (!messagesEl) return;
     if (!Array.isArray(history) || !history.length) {
@@ -2526,7 +2741,8 @@ export function initChat({
     }
 
     clear();
-    for (const item of history) {
+    const displayHistory = coalesceHistoryItems(history);
+    for (const item of displayHistory) {
       if (!item) continue;
       const entryId = item.entryId || item.id || null;
 
@@ -2534,6 +2750,7 @@ export function initChat({
         addUserMessage(item.content, {
           queuedKind: item.queuedKind || null,
           entryId,
+          parentId: item.parentId ?? null,
           attachments: item.attachments
         });
       } else if (item.role === 'assistant') {
@@ -2657,7 +2874,7 @@ export function initChat({
       turnThinkingCheckpoint: 0,
       subagentCards: new Map(),
       ensureFreshAssistant() {
-        if (this.renderer.hasContent()) {
+        if (this.renderer.getText().trim().length > 0) {
           this.assistantMsg.thinking.finalize();
           this.renderer.flushNow();
           this.assistantMsg = addAssistantMessage('正在思考…');
@@ -2798,7 +3015,9 @@ export function initChat({
             s.runOutputChars += fallbackContent.length;
             s.renderer.setFallbackText(fallbackContent);
           }
-          s.renderer.finish();
+          if (s.renderer.hasContent()) {
+            s.renderer.finish();
+          }
           if (Number.isFinite(data.message?.metrics?.toolRounds)) {
             s.lastToolRounds = Math.max(s.lastToolRounds, data.message.metrics.toolRounds);
           }
@@ -2822,6 +3041,10 @@ export function initChat({
         }
         break;
       case 'tool_execution_start':
+        if (!s.renderer.hasContent() && s.assistantMsg.content.classList.contains('is-thinking')) {
+          s.assistantMsg.content.classList.remove('is-thinking');
+          s.assistantMsg.content.textContent = '';
+        }
         upsertToolChip(s.assistantMsg, {
           toolCallId: data.toolCallId,
           toolName: data.toolName,
@@ -2940,6 +3163,9 @@ export function initChat({
           if (!s.renderer.hasContent() && s.assistantMsg.content.textContent === '正在思考…') {
             s.assistantMsg.content.textContent = '已停止生成';
           }
+        } else if (!s.renderer.hasContent() && s.assistantMsg.content.classList.contains('is-thinking')) {
+          s.assistantMsg.content.classList.remove('is-thinking');
+          s.assistantMsg.content.textContent = '';
         }
         if (data.limitReached === true) {
           renderLimitContinueBar(s.assistantMsg, {

@@ -9,6 +9,7 @@
     "dev": "node --watch src/server.js",
     "cli": "node src/cli.js",
     "cs-demo": "node scripts/cs-demo.js",
+    "check": "node scripts/check-syntax.mjs",
     "test": "node --test test/*.test.js",
     "smoke": "node scripts/smoke-check.js",
     "build:installer": "node scripts/prepare-installer.mjs && npm --prefix desktop run dist"

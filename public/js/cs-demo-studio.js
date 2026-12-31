@@ -4,6 +4,7 @@
 
 import { showToast } from './state.js';
 import { resumeCsDemoJob, clearCsDemoJobs } from './api.js';
+import { mountCsReplayViewer } from './cs-replay-viewer.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const API_BASE = '/api/cs-demo';
@@ -42,6 +43,7 @@ const TAG_LABELS = {
 
 const STAGE_LABELS = {
   queued: '排队中',
+  plan: '规划集锦',
   detect_env: '检测环境',
   env: '检测环境',
   parse: '解析 Demo',
@@ -57,6 +59,7 @@ const STAGE_LABELS = {
   compose_bgm: '原创编曲',
   apply_bgm: '合成配乐',
   remix: '合成配乐',
+  vertical: '9:16 竖屏',
   thumbnail: '生成封面',
   probe: '校验成片',
   done: '渲染完成',
@@ -434,6 +437,18 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     outputsLoading: false,
     outputsError: '',
     activeOutputName: '',
+    montageOpen: false,
+    montageSelectedDemoPaths: new Set(),
+    montageSelectionInit: false,
+    montagePlayer: '',
+    montageMinKills: 3,
+    montageMaxClips: 6,
+    montageBgmChoice: 'compose:auto',
+    montageAspect: '16:9',
+    montagePlanLoading: false,
+    montagePlanError: '',
+    montagePlan: null,
+    montageSubmitting: false,
   };
 
   let destroyed = false;
@@ -736,8 +751,20 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   askAgentBtn.type = 'button';
   askAgentBtn.append(ICONS.sparkles(12), el('span', '', '交给 Q 分析'));
 
-  actionsRow.append(previewPlanBtn, startRenderBtn, askAgentBtn);
+  const replay2dBtn = el('button', 'csd-btn');
+  replay2dBtn.type = 'button';
+  replay2dBtn.title = '在浏览器内免渲染交互回看 2D 战术雷达与击杀轨迹';
+  replay2dBtn.append(el('span', '', '2D 战术回放'));
 
+  const coachReportBtn = el('button', 'csd-btn');
+  coachReportBtn.type = 'button';
+  coachReportBtn.title = '生成本局 AI 电竞教练复盘报告（首杀、补枪率、热区、失误 Top 3）';
+  coachReportBtn.append(el('span', '', 'AI 教练复盘'));
+
+  actionsRow.append(previewPlanBtn, startRenderBtn, askAgentBtn, replay2dBtn, coachReportBtn);
+
+  const replaySlot = el('div');
+  const coachSlot = el('div');
   const planSlot = el('div');
   const jobSlot = el('div');
   const hlToolbarSlot = el('div');
@@ -751,12 +778,140 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     bgmRow,
     composePanel,
     actionsRow,
+    replaySlot,
+    coachSlot,
     planSlot,
     jobSlot,
     hlErrSlot,
     hlToolbarSlot,
     clipListSlot
   );
+
+  // 5. Multi-Demo Season Montage (Collapsible)
+  const montageSection = el('section', 'csd-section csd-montage-section');
+  montageSection.setAttribute('aria-label', '跨 Demo 赛季集锦');
+
+  const montagePanel = el('div', 'csd-montage-panel');
+  const montageHead = el('div', 'csd-montage-head');
+  const montageToggleBtn = el('button', 'csd-compose-toggle');
+  montageToggleBtn.type = 'button';
+  montageToggleBtn.setAttribute('aria-expanded', 'false');
+  const montageChevron = el('span', 'csd-compose-chevron');
+  montageChevron.appendChild(ICONS.chevronDown(12));
+  const montageTitleEl = el('span', 'csd-compose-title', '跨 Demo 赛季集锦（Multi-Demo Montage）');
+  const montageCountBadge = el('span', 'csd-montage-badge csd-mono csd-num', '0/0');
+  montageToggleBtn.append(montageChevron, montageTitleEl, montageCountBadge);
+  montageHead.appendChild(montageToggleBtn);
+
+  const montageBody = el('div', 'csd-montage-body');
+  montageBody.hidden = true;
+
+  const montageDemoToolbar = el('div', 'csd-clip-toolbar');
+  const montageSelectedCounter = el('span', 'csd-mono csd-num', '已选 0 / 0 个 Demo');
+  const montageToolbarActions = el('div', 'csd-clip-toolbar-actions');
+  const montageSelectAllBtn = el('button', 'csd-link-btn', '全选');
+  montageSelectAllBtn.type = 'button';
+  const montageClearAllBtn = el('button', 'csd-link-btn', '清空');
+  montageClearAllBtn.type = 'button';
+  montageToolbarActions.append(
+    montageSelectAllBtn,
+    el('span', 'csd-summary-sep', '/'),
+    montageClearAllBtn
+  );
+  montageDemoToolbar.append(montageSelectedCounter, montageToolbarActions);
+
+  const montageDemoListSlot = el('div');
+
+  const montageFilterRow = el('div', 'csd-montage-filters');
+
+  const montagePlayerInput = el('input', 'csd-input');
+  montagePlayerInput.type = 'text';
+  montagePlayerInput.placeholder = '全部玩家 / 昵称或 SteamID';
+  montagePlayerInput.setAttribute('aria-label', '赛季集锦玩家筛选');
+
+  const montageMinKillsSelect = el('select', 'csd-select');
+  montageMinKillsSelect.setAttribute('aria-label', '赛季集锦最少击杀');
+  for (const [val, label] of [
+    ['2', '2K+'],
+    ['3', '3K+'],
+    ['4', '4K+'],
+    ['5', '5K / ACE'],
+  ]) {
+    const opt = el('option', '', label);
+    opt.value = val;
+    montageMinKillsSelect.appendChild(opt);
+  }
+  montageMinKillsSelect.value = String(state.montageMinKills);
+
+  const montageMaxClipsSelect = el('select', 'csd-select');
+  montageMaxClipsSelect.setAttribute('aria-label', '赛季集锦片段上限');
+  for (const n of [4, 6, 8, 12]) {
+    const opt = el('option', '', `${n} 段`);
+    opt.value = String(n);
+    montageMaxClipsSelect.appendChild(opt);
+  }
+  montageMaxClipsSelect.value = String(state.montageMaxClips);
+
+  const montageBgmSelect = el('select', 'csd-select');
+  montageBgmSelect.setAttribute('aria-label', '赛季集锦配乐风格');
+  for (const [val, label] of [
+    ['compose:auto', '原创卡点 (自动)'],
+    ['compose:epic', 'epic (史诗电音)'],
+    ['compose:phonk', 'phonk (暗黑卡点)'],
+    ['compose:trap', 'trap (燃系节拍)'],
+    ['compose:synthwave', 'synthwave (复古合成波)'],
+    ['none', 'none (无配乐)'],
+  ]) {
+    const opt = el('option', '', label);
+    opt.value = val;
+    montageBgmSelect.appendChild(opt);
+  }
+  montageBgmSelect.value = state.montageBgmChoice;
+
+  const montageAspectSelect = el('select', 'csd-select');
+  montageAspectSelect.setAttribute('aria-label', '赛季集锦画幅比例');
+  for (const [val, label] of [
+    ['16:9', '16:9 横屏'],
+    ['9:16', '9:16 竖屏'],
+  ]) {
+    const opt = el('option', '', label);
+    opt.value = val;
+    montageAspectSelect.appendChild(opt);
+  }
+  montageAspectSelect.value = state.montageAspect;
+
+  montageFilterRow.append(
+    makeField('玩家', montagePlayerInput),
+    makeField('最少击杀', montageMinKillsSelect),
+    makeField('片段上限', montageMaxClipsSelect),
+    makeField('配乐风格', montageBgmSelect),
+    makeField('画幅比例', montageAspectSelect)
+  );
+
+  const montageActionsRow = el('div', 'csd-actions-row');
+  const montagePreviewBtn = el('button', 'csd-btn');
+  montagePreviewBtn.type = 'button';
+  montagePreviewBtn.append(ICONS.code(12), el('span', '', '预览集锦时间线'));
+
+  const montageRenderBtn = el('button', 'csd-btn csd-btn-primary');
+  montageRenderBtn.type = 'button';
+  montageRenderBtn.append(ICONS.play(11), el('span', '', '一键渲染赛季集锦 MP4'));
+
+  montageActionsRow.append(montagePreviewBtn, montageRenderBtn);
+
+  const montageErrSlot = el('div');
+  const montageTimelineSlot = el('div');
+
+  montageBody.append(
+    montageDemoToolbar,
+    montageDemoListSlot,
+    montageFilterRow,
+    montageActionsRow,
+    montageErrSlot,
+    montageTimelineSlot
+  );
+  montagePanel.append(montageHead, montageBody);
+  montageSection.appendChild(montagePanel);
 
   // 6. Rendered Videos Library & Built-in Player
   const outputsSection = el('section', 'csd-section');
@@ -778,7 +933,7 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   const outputsListSlot = el('div');
   outputsSection.append(outputsHead, playerSlot, outputsErrSlot, outputsListSlot);
 
-  root.append(envBar, pickerSection, scoreboardSection, highlightsSection, outputsSection);
+  root.append(envBar, pickerSection, scoreboardSection, highlightsSection, montageSection, outputsSection);
   container.replaceChildren(root);
 
   // Persistent inline <video> element so list refreshes never interrupt playback.
@@ -795,7 +950,33 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   playerInfo.append(playerNameEl, playerMetaEl);
   const playerDlLink = el('a', 'csd-dl-link');
   playerDlLink.append(ICONS.download(12), el('span', '', '下载'));
-  playerFoot.append(playerInfo, playerDlLink);
+  const verticalShortsBtn = el('button', 'csd-btn');
+  verticalShortsBtn.type = 'button';
+  verticalShortsBtn.title = '一键转换为 1080×1920 9:16 竖屏短视频（适配抖音 / B站 / Shorts）';
+  verticalShortsBtn.textContent = '转 9:16 竖屏';
+  verticalShortsBtn.addEventListener('click', async () => {
+    const file = state.activeOutputName;
+    if (!file) return;
+    verticalShortsBtn.disabled = true;
+    verticalShortsBtn.textContent = '转换中...';
+    try {
+      const res = await fetch(`${API_BASE}/vertical-shorts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      showToast(`已生成竖屏版本：${data.fileName}`, 'success', 2600);
+      await loadOutputs?.();
+    } catch (err) {
+      showToast(`9:16 转换失败：${err?.message || '未知错误'}`, 'error');
+    } finally {
+      verticalShortsBtn.disabled = false;
+      verticalShortsBtn.textContent = '转 9:16 竖屏';
+    }
+  });
+  playerFoot.append(playerInfo, verticalShortsBtn, playerDlLink);
   playerCard.append(videoEl, playerFoot);
 
   // --- Rendering Functions ---
@@ -1117,7 +1298,351 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     }
 
     askAgentBtn.disabled = !hasDemo && !state.analyzed;
+    replay2dBtn.disabled = !hasDemo;
+    coachReportBtn.disabled = !hasDemo;
+
+    const selectedMontageCount = state.montageSelectedDemoPaths.size;
+    montagePreviewBtn.disabled = selectedMontageCount === 0 || state.montagePlanLoading;
+    const mPrevLabel = montagePreviewBtn.querySelector('span');
+    if (mPrevLabel) {
+      mPrevLabel.textContent = state.montagePlanLoading ? '规划中...' : '预览集锦时间线';
+    }
+    montageRenderBtn.disabled =
+      selectedMontageCount === 0 || isJobBusy || state.montageSubmitting || state.startingRender;
+    const mRenderLabel = montageRenderBtn.querySelector('span');
+    if (mRenderLabel) {
+      mRenderLabel.textContent = state.montageSubmitting
+        ? '提交中...'
+        : isJobBusy
+          ? '渲染中...'
+          : '一键渲染赛季集锦 MP4';
+    }
   }
+
+  function renderMontageSection() {
+    const entries = getAllDemoEntries();
+    const validPathSet = new Set(entries.map((d) => d.path));
+    for (const p of [...state.montageSelectedDemoPaths]) {
+      if (!validPathSet.has(p)) state.montageSelectedDemoPaths.delete(p);
+    }
+
+    const totalCount = entries.length;
+    const selectedCount = state.montageSelectedDemoPaths.size;
+    montagePanel.classList.toggle('is-open', state.montageOpen);
+    montageBody.hidden = !state.montageOpen;
+    montageToggleBtn.setAttribute('aria-expanded', String(state.montageOpen));
+    montageCountBadge.textContent = `已选 ${selectedCount}/${totalCount}`;
+    montageSelectedCounter.textContent = `已选 ${selectedCount} / ${totalCount} 个 Demo`;
+
+    if (totalCount === 0) {
+      montageDemoListSlot.replaceChildren(
+        el('div', 'csd-empty', state.demosLoading ? '正在扫描 Demo...' : '暂无可用 Demo（放入 demos/ 或 Steam replays/）')
+      );
+    } else {
+      const list = el('div', 'csd-montage-demo-list');
+      for (const d of entries) {
+        const checked = state.montageSelectedDemoPaths.has(d.path);
+        const row = el('label', `csd-montage-demo-item${checked ? ' is-selected' : ''}`);
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'csd-clip-check';
+        cb.checked = checked;
+        cb.setAttribute('aria-label', `选择 Demo ${d.fileName || d.name || d.path}`);
+        cb.addEventListener('change', () => {
+          if (cb.checked) state.montageSelectedDemoPaths.add(d.path);
+          else state.montageSelectedDemoPaths.delete(d.path);
+          renderMontageSection();
+        });
+
+        const src = sourceLabel(d.source);
+        const badge = el('span', `csd-source-badge${src.isSteam ? ' is-steam' : ''}`, src.text);
+        const nameEl = el('span', 'csd-montage-demo-name csd-mono', d.fileName || d.name || d.path);
+        nameEl.title = d.path;
+
+        const metaParts = [];
+        if (d.mapName) metaParts.push(d.mapName);
+        const sizeBytes = d.size ?? d.sizeBytes ?? 0;
+        if (sizeBytes) metaParts.push(formatBytes(sizeBytes));
+        const metaEl = el('span', 'csd-montage-demo-meta csd-mono csd-num', metaParts.join(' · '));
+
+        row.append(cb, badge, nameEl, metaEl);
+        list.appendChild(row);
+      }
+      montageDemoListSlot.replaceChildren(list);
+    }
+
+    if (state.montagePlanError) {
+      montageErrSlot.replaceChildren(el('div', 'csd-notice is-error', state.montagePlanError));
+    } else {
+      montageErrSlot.replaceChildren();
+    }
+
+    if (state.montagePlanLoading) {
+      montageTimelineSlot.replaceChildren(el('div', 'csd-empty', '正在跨场次扫描高光并生成时间线...'));
+    } else if (state.montagePlan) {
+      const plan = state.montagePlan;
+      const wrap = el('div', 'csd-montage-plan-wrap');
+
+      const summaryParts = [
+        `覆盖 ${plan.demoCount ?? 0} 场 Demo`,
+        `精选 ${plan.clipCount ?? 0} 段高光`,
+        `总时长 ${formatDuration(plan.totalDurationSec ?? 0)}`,
+      ];
+      if (Array.isArray(plan.globalKillTimestampsSec) && plan.globalKillTimestampsSec.length > 0) {
+        summaryParts.push(`${plan.globalKillTimestampsSec.length} 个卡点击杀`);
+      }
+      wrap.appendChild(el('div', 'csd-notice is-ok csd-mono csd-num', summaryParts.join(' · ')));
+
+      if (Array.isArray(plan.errors) && plan.errors.length > 0) {
+        const errMsg = `已跳过 ${plan.errors.length} 个无法解析的 Demo：${plan.errors
+          .slice(0, 3)
+          .map((e) => `${String(e.demoPath || '').replace(/^.*[/\\]/, '')}: ${e.error}`)
+          .join('；')}`;
+        wrap.appendChild(el('div', 'csd-notice is-warn', errMsg));
+      }
+
+      const timeline = Array.isArray(plan.timeline) ? plan.timeline : [];
+      if (timeline.length === 0) {
+        wrap.appendChild(
+          el('div', 'csd-empty', '所选 Demo 在当前筛选条件下暂无命中高光，请降低最少击杀或清空玩家筛选')
+        );
+      } else {
+        const tlList = el('div', 'csd-montage-timeline');
+        for (const clip of timeline) {
+          const item = el('article', 'csd-montage-clip-item');
+          const top = el('div', 'csd-montage-clip-top');
+          const left = el('div', 'csd-montage-clip-main');
+          left.append(
+            el('span', 'csd-montage-order csd-mono csd-num', `#${clip.order}`),
+            el(
+              'span',
+              'csd-montage-clip-title',
+              `${clip.mapName || 'unknown'} · R${clip.roundNum ?? '?'} · ${clip.playerName || 'Player'} · ${clip.killCount ?? 0}K`
+            )
+          );
+          const rangeText = `${formatDuration(clip.montageStartSec ?? 0)}–${formatDuration(clip.montageEndSec ?? 0)}`;
+          const right = el('span', 'csd-montage-clip-time csd-mono csd-num', rangeText);
+          right.title = `片段时长 ${formatDuration(clip.durationSec ?? 0)} · 分数 ${clip.score ?? 0}`;
+          top.append(left, right);
+
+          const bottom = el('div', 'csd-montage-clip-bottom');
+          const demoLabel = el(
+            'span',
+            'csd-montage-clip-demo csd-mono',
+            `${clip.demoName || ''} · ${formatDuration(clip.durationSec ?? 0)}`
+          );
+          demoLabel.title = clip.demoPath || clip.demoName || '';
+          const tagsWrap = el('div', 'csd-clip-tags');
+          for (const t of Array.isArray(clip.tags) ? clip.tags : []) {
+            const spec = TAG_LABELS[String(t).toUpperCase()];
+            if (spec && spec.label === null) continue;
+            const label = spec ? spec.label : String(t);
+            const tone = spec?.tone || '';
+            tagsWrap.appendChild(el('span', `csd-tag ${tone}`.trim(), label));
+          }
+          bottom.append(demoLabel, tagsWrap);
+
+          item.append(top, bottom);
+          tlList.appendChild(item);
+        }
+        wrap.appendChild(tlList);
+      }
+      montageTimelineSlot.replaceChildren(wrap);
+    } else {
+      montageTimelineSlot.replaceChildren();
+    }
+
+    updateActionButtons();
+  }
+
+  function resolveMontageBgmParams() {
+    const choice = String(state.montageBgmChoice || 'compose:auto');
+    if (choice === 'none') {
+      return { bgm: 'none' };
+    }
+    if (choice.startsWith('compose:')) {
+      return { bgm: 'compose', bgmStyle: choice.slice('compose:'.length) || 'auto' };
+    }
+    return { bgm: 'compose', bgmStyle: choice };
+  }
+
+  async function previewSeasonMontage() {
+    if (destroyed || state.montagePlanLoading) return;
+    const demoPaths = Array.from(state.montageSelectedDemoPaths);
+    if (demoPaths.length === 0) {
+      notify('请先勾选至少 1 个 Demo', 'warning');
+      return;
+    }
+    state.montagePlanLoading = true;
+    state.montagePlanError = '';
+    renderMontageSection();
+    try {
+      const body = {
+        demoPaths,
+        minKills: state.montageMinKills,
+        maxClips: state.montageMaxClips,
+      };
+      const cleanPlayer = state.montagePlayer.trim();
+      if (cleanPlayer) body.player = cleanPlayer;
+
+      const data = await fetchJson(`${API_BASE}/montage`, {
+        method: 'POST',
+        body,
+      });
+      if (destroyed) return;
+      state.montagePlan = data?.plan || data;
+      notify(
+        `集锦规划完成：${state.montagePlan?.clipCount ?? 0} 段高光（${formatDuration(state.montagePlan?.totalDurationSec ?? 0)}）`,
+        'success'
+      );
+    } catch (err) {
+      if (!destroyed) {
+        state.montagePlanError = `预览集锦失败: ${err.message}`;
+        state.montagePlan = null;
+        notify(state.montagePlanError, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        state.montagePlanLoading = false;
+        renderMontageSection();
+      }
+    }
+  }
+
+  async function startSeasonMontageRender() {
+    if (destroyed || state.montageSubmitting || state.startingRender) return;
+    const demoPaths = Array.from(state.montageSelectedDemoPaths);
+    if (demoPaths.length === 0) {
+      notify('请先勾选至少 1 个 Demo', 'warning');
+      return;
+    }
+    state.montageSubmitting = true;
+    state.montagePlanError = '';
+    renderMontageSection();
+    try {
+      const { width, height } = normalizeResolution(state.resolution);
+      const bgmParams = resolveMontageBgmParams();
+      const body = {
+        demoPaths,
+        minKills: state.montageMinKills,
+        maxClips: state.montageMaxClips,
+        aspect: state.montageAspect,
+        engine: 'radar',
+        width,
+        height,
+        fps: state.fps,
+        ...bgmParams,
+      };
+      const cleanPlayer = state.montagePlayer.trim();
+      if (cleanPlayer) body.player = cleanPlayer;
+
+      const data = await fetchJson(`${API_BASE}/montage/render`, {
+        method: 'POST',
+        body,
+      });
+      if (destroyed) return;
+      const job = data?.job || data;
+      stopPolling();
+      state.job = job;
+      renderJobBar();
+      notify(`已提交赛季集锦渲染任务（${demoPaths.length} 个 Demo）`, 'info');
+      if (jobSlot.isConnected && typeof jobSlot.scrollIntoView === 'function') {
+        jobSlot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      if (job?.id && ACTIVE_JOB_STATUSES.has(job.status)) {
+        schedulePoll(450);
+      } else if (job?.status === 'done') {
+        await loadOutputs();
+      }
+    } catch (err) {
+      if (!destroyed) {
+        state.montagePlanError = `提交赛季集锦渲染失败: ${err.message}`;
+        notify(state.montagePlanError, 'error');
+      }
+    } finally {
+      if (!destroyed) {
+        state.montageSubmitting = false;
+        renderMontageSection();
+      }
+    }
+  }
+
+  let activeReplayHandle = null;
+  replay2dBtn.addEventListener('click', async () => {
+    if (!state.demoPath) return;
+    if (activeReplayHandle) {
+      activeReplayHandle.destroy();
+      activeReplayHandle = null;
+      replaySlot.replaceChildren();
+      replay2dBtn.textContent = '2D 战术回放';
+      return;
+    }
+    const firstClip = state.highlights.find((c) => state.selectedClipIds.has(c.id)) || state.highlights[0] || null;
+    replay2dBtn.disabled = true;
+    replay2dBtn.textContent = '加载回放...';
+    try {
+      const res = await fetch(`${API_BASE}/replay-data`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          demoPath: state.demoPath,
+          roundNum: firstClip?.roundNum || 1,
+          ...(firstClip?.startTick && firstClip?.endTick
+            ? { startTick: firstClip.startTick, endTick: firstClip.endTick }
+            : {}),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      activeReplayHandle = mountCsReplayViewer({
+        hostEl: replaySlot,
+        replayData: data.replayData,
+        onSelectClipRange: ({ roundNum, startTick, endTick }) => {
+          showToast(`已标记 R${roundNum} 区间 (tick ${startTick}-${endTick})`, 'success', 2200);
+          onAskAgent?.(`请基于当前 Demo (${state.demoPath}) 的第 ${roundNum} 回合（tick ${startTick} 到 ${endTick}）生成高光剪辑方案。`);
+        },
+      });
+      replay2dBtn.textContent = '关闭 2D 回放';
+    } catch (err) {
+      showToast(`加载 2D 回放失败：${err?.message || '未知错误'}`, 'error');
+      replay2dBtn.textContent = '2D 战术回放';
+    } finally {
+      replay2dBtn.disabled = false;
+    }
+  });
+
+  coachReportBtn.addEventListener('click', async () => {
+    if (!state.demoPath) return;
+    if (coachSlot.childElementCount > 0) {
+      coachSlot.replaceChildren();
+      coachReportBtn.textContent = 'AI 教练复盘';
+      return;
+    }
+    coachReportBtn.disabled = true;
+    coachReportBtn.textContent = '分析中...';
+    try {
+      const res = await fetch(`${API_BASE}/coach-report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          demoPath: state.demoPath,
+          player: state.selectedPlayerSteamId || state.selectedPlayerName || '',
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      const panel = el('div', 'cs-coach-panel');
+      panel.textContent = data?.report?.markdown || '暂无复盘数据';
+      coachSlot.replaceChildren(panel);
+      coachReportBtn.textContent = '收起教练复盘';
+      showToast('AI 教练复盘已生成', 'success', 1800);
+    } catch (err) {
+      showToast(`生成教练复盘失败：${err?.message || '未知错误'}`, 'error');
+      coachReportBtn.textContent = 'AI 教练复盘';
+    } finally {
+      coachReportBtn.disabled = false;
+    }
+  });
 
   function renderHighlights() {
     renderHighlightsHeader();
@@ -1479,7 +2004,12 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     const head = el('div', 'csd-job-head');
     const statusGroup = el('div', 'csd-job-status');
     statusGroup.appendChild(el('span', 'csd-job-dot'));
-    const engineTag = job.engine === 'hlae' ? 'HLAE 3D' : '2D 雷达';
+    const isMontageJob = job.kind === 'montage' || String(job.demoName || '').startsWith('Season Montage');
+    const engineTag = isMontageJob
+      ? '赛季集锦'
+      : job.engine === 'hlae'
+        ? 'HLAE 3D'
+        : '2D 雷达';
     const stageText = el(
       'span',
       'csd-job-stage-text',
@@ -1736,12 +2266,19 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
       if (!state.demoPath && list.length > 0) {
         state.demoPath = list[0].path;
       }
+      if (!state.montageSelectionInit && list.length > 0) {
+        state.montageSelectionInit = true;
+        for (const d of list.slice(0, 6)) {
+          if (d?.path) state.montageSelectedDemoPaths.add(d.path);
+        }
+      }
     } catch (err) {
       if (!destroyed) notify(`读取 Demo 列表失败: ${err.message}`, 'error');
     } finally {
       if (!destroyed) {
         state.demosLoading = false;
         renderDemoPicker();
+        renderMontageSection();
         updateActionButtons();
       }
     }
@@ -2897,6 +3434,52 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
     }
   });
 
+  montageToggleBtn.addEventListener('click', () => {
+    state.montageOpen = !state.montageOpen;
+    renderMontageSection();
+  });
+
+  montageSelectAllBtn.addEventListener('click', () => {
+    const entries = getAllDemoEntries();
+    state.montageSelectedDemoPaths = new Set(entries.map((d) => d.path).filter(Boolean));
+    state.montageSelectionInit = true;
+    renderMontageSection();
+  });
+
+  montageClearAllBtn.addEventListener('click', () => {
+    state.montageSelectedDemoPaths = new Set();
+    state.montageSelectionInit = true;
+    renderMontageSection();
+  });
+
+  montagePlayerInput.addEventListener('input', () => {
+    state.montagePlayer = montagePlayerInput.value;
+  });
+
+  montageMinKillsSelect.addEventListener('change', () => {
+    state.montageMinKills = Math.max(2, Math.min(5, Number(montageMinKillsSelect.value) || 3));
+  });
+
+  montageMaxClipsSelect.addEventListener('change', () => {
+    state.montageMaxClips = Math.max(1, Math.min(24, Number(montageMaxClipsSelect.value) || 6));
+  });
+
+  montageBgmSelect.addEventListener('change', () => {
+    state.montageBgmChoice = montageBgmSelect.value || 'compose:auto';
+  });
+
+  montageAspectSelect.addEventListener('change', () => {
+    state.montageAspect = montageAspectSelect.value === '9:16' ? '9:16' : '16:9';
+  });
+
+  montagePreviewBtn.addEventListener('click', () => {
+    void previewSeasonMontage();
+  });
+
+  montageRenderBtn.addEventListener('click', () => {
+    void startSeasonMontageRender();
+  });
+
   const handleVisibilityChange = () => {
     if (document.hidden) {
       stopPolling();
@@ -2916,6 +3499,7 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   renderHighlights();
   renderPlanPanel();
   renderJobBar();
+  renderMontageSection();
   renderOutputs();
 
   // --- Public API ---

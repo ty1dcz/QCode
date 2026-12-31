@@ -487,10 +487,14 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     nextDeferred = patch.deferredToolsEnabled;
   }
 
-  let nextApiProtocol = currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions';
+  const VALID_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
+  const currentApiProtocol = VALID_PROTOCOLS.has(currentSettings.apiProtocol)
+    ? currentSettings.apiProtocol
+    : 'chat_completions';
+  let nextApiProtocol = currentApiProtocol;
   if (patch.apiProtocol !== undefined) {
-    if (patch.apiProtocol !== 'chat_completions' && patch.apiProtocol !== 'responses') {
-      const err = new Error('apiProtocol must be "chat_completions" or "responses".');
+    if (!VALID_PROTOCOLS.has(patch.apiProtocol)) {
+      const err = new Error('apiProtocol must be "chat_completions", "responses", "anthropic_messages", or "gemini_native".');
       err.statusCode = 400;
       err.code = 'INVALID_API_PROTOCOL_SETTING';
       throw err;
@@ -508,14 +512,51 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     execPolicyRulesChanged = JSON.stringify(nextExecPolicyRules) !== JSON.stringify(currentExecPolicyRules);
   }
 
+  // Role-based model routing (research / worker / utility profile IDs)
+  const sanitizeRouting = (raw) => {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const cleanId = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
+    return {
+      researchProfileId: cleanId(src.researchProfileId),
+      workerProfileId: cleanId(src.workerProfileId),
+      utilityProfileId: cleanId(src.utilityProfileId)
+    };
+  };
+  const currentRouting = sanitizeRouting(currentSettings.modelRouting);
+  let nextRouting = currentRouting;
+  if (patch.modelRouting !== undefined) {
+    nextRouting = sanitizeRouting({ ...currentRouting, ...(patch.modelRouting && typeof patch.modelRouting === 'object' ? patch.modelRouting : {}) });
+  }
+
+  // Optional Docker sandbox config
+  const sanitizeDocker = (raw) => {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const img = typeof src.image === 'string' && /^[a-zA-Z0-9._/:@-]{1,128}$/.test(src.image.trim())
+      ? src.image.trim()
+      : 'node:22-slim';
+    return {
+      enabled: Boolean(src.enabled),
+      image: img,
+      networkDisabled: src.networkDisabled !== false,
+      readOnlyRoot: src.readOnlyRoot === true
+    };
+  };
+  const currentDocker = sanitizeDocker(currentSettings.dockerSandbox);
+  let nextDocker = currentDocker;
+  if (patch.dockerSandbox !== undefined) {
+    nextDocker = sanitizeDocker({ ...currentDocker, ...(patch.dockerSandbox && typeof patch.dockerSandbox === 'object' ? patch.dockerSandbox : {}) });
+  }
+
   return {
     maxToolRounds: nextMaxToolRounds,
     deferredToolsEnabled: nextDeferred,
     deferredChanged: nextDeferred !== Boolean(currentSettings.deferredToolsEnabled),
     apiProtocol: nextApiProtocol,
-    apiProtocolChanged: nextApiProtocol !== (currentSettings.apiProtocol === 'responses' ? 'responses' : 'chat_completions'),
+    apiProtocolChanged: nextApiProtocol !== currentApiProtocol,
     execPolicyRules: nextExecPolicyRules,
-    execPolicyRulesChanged
+    execPolicyRulesChanged,
+    modelRouting: nextRouting,
+    dockerSandbox: nextDocker
   };
 }
 

@@ -22,6 +22,11 @@ contextBridge.exposeInMainWorld('desktopAPI', Object.freeze({
   restartServer: () => ipcRenderer.invoke('desktop:restart-server'),
   getLogs: () => ipcRenderer.invoke('desktop:get-logs'),
 
+  // Desktop UX helpers (Tray, global shortcut, native notifications)
+  notify: (payload) => ipcRenderer.invoke('desktop:notify', payload),
+  getDesktopPrefs: () => ipcRenderer.invoke('desktop:get-prefs'),
+  setDesktopPrefs: (patch) => ipcRenderer.invoke('desktop:set-prefs', patch),
+
   // In-app updater IPC bridge (GitHub Releases / Generic feed).
   getUpdaterState: () => ipcRenderer.invoke('desktop:updater-get-state'),
   saveUpdaterConfig: (patch) => ipcRenderer.invoke('desktop:updater-save-config', patch),

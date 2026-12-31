@@ -93,3 +93,20 @@ export {
   saveComposedBgm,
   analyzeStoryboardForBgm,
 } from './bgm-composer.js';
+
+export {
+  buildCoachReport,
+  formatCoachReportMarkdown,
+  formatCoachReportHtml,
+} from './coach-report.js';
+
+export {
+  buildInteractiveReplayData,
+} from './replay-data.js';
+
+export {
+  buildVerticalShortsFilterGraph,
+  convertVideoToVerticalShorts,
+  buildSeasonMontagePlan,
+  renderSeasonMontage,
+} from './montage.js';

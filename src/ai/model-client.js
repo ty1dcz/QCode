@@ -1,5 +1,15 @@
-// Layer 1 (pi-ai): OpenAI 兼容流式模型客户端。
+// Layer 1 (pi-ai): OpenAI 兼容、Anthropic Messages 与 Gemini Native 流式模型客户端。
 import { createAssistantMessage, createTurnContextMeta, normalizeUsage } from './types.js';
+import {
+  buildAnthropicRequest,
+  parseAnthropicSseStream,
+  buildGeminiRequest,
+  parseGeminiSseStream,
+  detectProviderProtocol,
+  discoverLocalModels
+} from './provider-adapters.js';
+
+export { detectProviderProtocol, discoverLocalModels };
 
 const MISSING_KEY_NOTICE = '尚未配置 API Key。请点击底部模型名称按钮 → 填入 Base URL、模型名与 API Key 后点「保存并切换」（本地回环地址如 Ollama 可留空；也支持在 .env 中设置 OPENAI_API_KEY）。';
 const VALID_REASONING_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
@@ -23,7 +33,7 @@ const MAX_BACKOFF_DELAY_MS = 8_000;
 const MAX_TURN_STATE_LENGTH = 512;
 const MAX_PROMPT_CACHE_KEY_LENGTH = 128;
 const MAX_RATE_LIMIT_TEXT_LENGTH = 64;
-const VALID_API_PROTOCOLS = new Set(['chat_completions', 'responses']);
+const VALID_API_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 800;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
@@ -958,11 +968,15 @@ export class ModelClient {
       ? normalizeApiProtocol(apiProtocol)
       : this.apiProtocol;
     const isResponses = effectiveProtocol === 'responses';
-    const openAiTools = isResponses ? undefined : toOpenAiTools(tools);
+    const isAnthropic = effectiveProtocol === 'anthropic_messages';
+    const isGemini = effectiveProtocol === 'gemini_native';
+    const openAiTools = (isResponses || isAnthropic || isGemini) ? undefined : toOpenAiTools(tools);
     const responsesTools = isResponses ? toResponsesTools(tools) : undefined;
     const toolCount = isResponses
       ? (responsesTools ? responsesTools.length : 0)
-      : (openAiTools ? openAiTools.length : 0);
+      : (isAnthropic || isGemini)
+        ? (Array.isArray(tools) ? tools.length : 0)
+        : (openAiTools ? openAiTools.length : 0);
     let lastHttpStatus = null;
     /** @type {string | null} */
     let lastTurnState = null;
@@ -1019,7 +1033,41 @@ export class ModelClient {
 
     /** @type {Record<string, any>} */
     let requestBody;
-    if (isResponses) {
+    /** @type {string} */
+    let url;
+    /** @type {Record<string, string>} */
+    let headers;
+    const validatedTurnState = sanitizeTurnState(turnState);
+
+    if (isAnthropic) {
+      const built = buildAnthropicRequest({
+        baseUrl: this.baseUrl,
+        apiKey: this.apiKey,
+        model: this.model,
+        systemPrompt,
+        messages: Array.isArray(messages) ? [...messages] : [],
+        tools,
+        temperature: this.temperature,
+        reasoningEffort: effectiveEffort
+      });
+      url = built.url;
+      headers = built.headers;
+      requestBody = built.body;
+    } else if (isGemini) {
+      const built = buildGeminiRequest({
+        baseUrl: this.baseUrl,
+        apiKey: this.apiKey,
+        model: this.model,
+        systemPrompt,
+        messages: Array.isArray(messages) ? [...messages] : [],
+        tools,
+        temperature: this.temperature,
+        reasoningEffort: effectiveEffort
+      });
+      url = built.url;
+      headers = built.headers;
+      requestBody = built.body;
+    } else if (isResponses) {
       requestBody = toResponsesApiRequest({
         model: this.model,
         systemPrompt,
@@ -1028,6 +1076,15 @@ export class ModelClient {
         parallelToolCalls,
         thinkingLevel: effectiveEffort
       });
+      if (effectivePromptCacheKey) {
+        requestBody.prompt_cache_key = effectivePromptCacheKey;
+      }
+      url = `${this.baseUrl}/responses`;
+      headers = {
+        'Content-Type': 'application/json',
+        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+        ...(validatedTurnState ? { [TURN_STATE_HEADER]: validatedTurnState } : {})
+      };
     } else {
       const wireMessages = Array.isArray(messages) ? [...messages] : [];
       if (systemPrompt && wireMessages[0]?.role !== 'system') {
@@ -1048,21 +1105,16 @@ export class ModelClient {
       if (typeof parallelToolCalls === 'boolean') {
         requestBody.parallel_tool_calls = parallelToolCalls;
       }
+      if (effectivePromptCacheKey) {
+        requestBody.prompt_cache_key = effectivePromptCacheKey;
+      }
+      url = `${this.baseUrl}/chat/completions`;
+      headers = {
+        'Content-Type': 'application/json',
+        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+        ...(validatedTurnState ? { [TURN_STATE_HEADER]: validatedTurnState } : {})
+      };
     }
-    if (effectivePromptCacheKey) {
-      requestBody.prompt_cache_key = effectivePromptCacheKey;
-    }
-
-    const url = isResponses
-      ? `${this.baseUrl}/responses`
-      : `${this.baseUrl}/chat/completions`;
-    const validatedTurnState = sanitizeTurnState(turnState);
-    /** @type {Record<string, string>} */
-    const headers = {
-      'Content-Type': 'application/json',
-      ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
-      ...(validatedTurnState ? { [TURN_STATE_HEADER]: validatedTurnState } : {})
-    };
 
     let serializedBody = JSON.stringify(requestBody);
     requestChars = serializedBody.length;
@@ -1183,6 +1235,21 @@ export class ModelClient {
 
             if (!response.body) {
               throw new Error('Model response did not include a readable stream body.');
+            }
+
+            if (isAnthropic) {
+              reportMeta();
+              for await (const ev of parseAnthropicSseStream(response)) {
+                yield ev;
+              }
+              return;
+            }
+            if (isGemini) {
+              reportMeta();
+              for await (const ev of parseGeminiSseStream(response)) {
+                yield ev;
+              }
+              return;
             }
 
             const reader = response.body.getReader();

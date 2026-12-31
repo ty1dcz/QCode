@@ -396,6 +396,7 @@ export function normalizeUsage(raw) {
     ?? raw.cached_prompt_tokens
     ?? raw.cached_input_tokens
     ?? raw.cached_tokens
+    ?? raw.cachedContentTokenCount
     ?? promptDetails.cache_read_input_tokens
     ?? promptDetails.prompt_cache_hit_tokens
     ?? promptDetails.cached_input_tokens
@@ -407,9 +408,9 @@ export function normalizeUsage(raw) {
     ?? promptDetails.cache_creation_input_tokens
     ?? null;
   const normalized = {
-    promptTokens: raw.prompt_tokens ?? raw.input_tokens ?? null,
-    completionTokens: raw.completion_tokens ?? raw.output_tokens ?? null,
-    totalTokens: raw.total_tokens ?? null,
+    promptTokens: raw.prompt_tokens ?? raw.input_tokens ?? raw.promptTokenCount ?? null,
+    completionTokens: raw.completion_tokens ?? raw.output_tokens ?? raw.candidatesTokenCount ?? null,
+    totalTokens: raw.total_tokens ?? raw.totalTokenCount ?? null,
     cachedTokens: cacheReadTokens,
     cacheReadTokens,
     cacheCreationTokens,

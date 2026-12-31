@@ -3158,12 +3158,15 @@ export async function renderHighlightReel({
 const PROGRESS_PERSIST_INTERVAL_MS = 400;
 const TERMINAL_STATUSES = new Set(['done', 'error', 'cancelled', 'interrupted']);
 const SERIALIZABLE_PARAM_KEYS = Object.freeze([
+  'kind',
   'demoPath',
+  'demoPaths',
   'engine',
   'mode',
   'player',
   'minKills',
   'types',
+  'tags',
   'clipIds',
   'maxClips',
   'preRollSec',
@@ -3178,6 +3181,7 @@ const SERIALIZABLE_PARAM_KEYS = Object.freeze([
   'slowMo',
   'radarPip',
   'transition',
+  'transitionSec',
   'titleCard',
   'aspect',
   'verticalMode',
@@ -3255,8 +3259,10 @@ export function createRenderJobManager({ workspaceRoot = process.cwd(), jobStore
    * @param {object} job
    */
   function cloneJob(job) {
+    const inferredKind = job.kind || (jobParams.get(job.id)?.kind === 'montage' ? 'montage' : 'highlight');
     return {
       id: job.id,
+      kind: inferredKind,
       status: job.status,
       engine: job.engine,
       demoName: job.demoName,
@@ -3390,26 +3396,54 @@ export function createRenderJobManager({ workspaceRoot = process.cwd(), jobStore
 
         job.status = 'running';
         job.stage = 'starting';
-        job.message = `Starting ${job.engine} render...`;
+        const isMontage = next.params?.kind === 'montage';
+        job.message = isMontage
+          ? `Starting multi-demo season montage (${Array.isArray(next.params?.demoPaths) ? next.params.demoPaths.length : 0} demos)...`
+          : `Starting ${job.engine} render...`;
         job.updatedAt = new Date().toISOString();
         persistJob(job, { force: true });
 
         try {
-          const result = await renderHighlightReel({
-            ...next.params,
-            workspaceRoot: root,
-            dryRun: false,
-            signal: controller.signal,
-            onProgress: (info) => {
-              if (!isCurrentAttempt() || job.status !== 'running') return;
-              const stageChanged = info.stage !== job.stage;
-              job.progress = info.percent;
-              job.stage = info.stage;
-              job.message = info.message;
-              job.updatedAt = new Date().toISOString();
-              persistJob(job, { force: stageChanged });
-            },
-          });
+          let result;
+          if (isMontage) {
+            const { renderSeasonMontage } = await import('./montage.js');
+            result = await renderSeasonMontage({
+              ...next.params,
+              workspaceRoot: root,
+              signal: controller.signal,
+              onProgress: (info) => {
+                if (!isCurrentAttempt() || job.status !== 'running') return;
+                const nextPct = Number.isFinite(Number(info?.percent))
+                  ? Number(info.percent)
+                  : Number.isFinite(Number(info?.progress))
+                    ? Number(info.progress)
+                    : job.progress;
+                const nextStage = info?.stage || job.stage;
+                const stageChanged = nextStage !== job.stage;
+                job.progress = nextPct;
+                job.stage = nextStage;
+                job.message = info?.message || job.message;
+                job.updatedAt = new Date().toISOString();
+                persistJob(job, { force: stageChanged });
+              },
+            });
+          } else {
+            result = await renderHighlightReel({
+              ...next.params,
+              workspaceRoot: root,
+              dryRun: false,
+              signal: controller.signal,
+              onProgress: (info) => {
+                if (!isCurrentAttempt() || job.status !== 'running') return;
+                const stageChanged = info.stage !== job.stage;
+                job.progress = info.percent;
+                job.stage = info.stage;
+                job.message = info.message;
+                job.updatedAt = new Date().toISOString();
+                persistJob(job, { force: stageChanged });
+              },
+            });
+          }
 
           if (!isCurrentAttempt()) continue;
           if (controller.signal.aborted) {
@@ -3511,6 +3545,64 @@ export function createRenderJobManager({ workspaceRoot = process.cwd(), jobStore
     pruneOldTerminalJobs();
 
     // Start asynchronously so callers always observe initial 'queued' snapshot cleanly.
+    queueMicrotask(() => {
+      void drainQueue();
+    });
+
+    return cloneJob(job);
+  }
+
+  /**
+   * Queue a new multi-demo season montage render job and return its initial snapshot immediately.
+   * @param {object} params
+   */
+  function startMontageJob(params = {}) {
+    if (
+      !Array.isArray(params?.demoPaths)
+      || params.demoPaths.length < 1
+      || !params.demoPaths.every((p) => typeof p === 'string' && p.trim().length > 0)
+    ) {
+      throw new Error('startMontageJob requires a non-empty params.demoPaths array');
+    }
+    const rawEngine = String(params.engine || 'radar').trim().toLowerCase();
+    if (rawEngine !== 'radar' && rawEngine !== 'hlae' && rawEngine !== 'auto') {
+      throw new Error(`Unsupported render engine "${params.engine}". Use "radar", "hlae", or "auto".`);
+    }
+    const resolvedEngine = rawEngine === 'auto' ? 'radar' : rawEngine;
+
+    const nowIso = new Date().toISOString();
+    const id = `csjob_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const controller = new AbortController();
+    const job = {
+      id,
+      kind: 'montage',
+      status: 'queued',
+      engine: resolvedEngine,
+      demoName: `Season Montage (${params.demoPaths.length} demos)`,
+      player: params.player || null,
+      progress: 0,
+      stage: 'queued',
+      message: `Queued season montage (${params.demoPaths.length} demos)`,
+      outputPath: null,
+      outputUrl: null,
+      thumbnailUrl: null,
+      storyboardUrl: null,
+      probe: null,
+      clips: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      finishedAt: null,
+      error: null,
+    };
+
+    const resolvedParams = { ...params, kind: 'montage', engine: resolvedEngine };
+    jobs.set(id, job);
+    jobParams.set(id, pickSerializableJobParams(resolvedParams));
+    controllers.set(id, controller);
+    queue.push({ id, params: resolvedParams });
+    persistJob(job, { force: true });
+    pruneOldTerminalJobs();
+
     queueMicrotask(() => {
       void drainQueue();
     });
@@ -3674,6 +3766,7 @@ export function createRenderJobManager({ workspaceRoot = process.cwd(), jobStore
 
   return {
     startJob,
+    startMontageJob,
     resumeJob,
     clearTerminalJobs,
     getJob,

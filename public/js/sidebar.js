@@ -305,6 +305,23 @@ const ICONS = {
       ],
       13
     ),
+  pin: () =>
+    createSvgIcon(
+      [
+        { d: 'M12 17v5' },
+        { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' },
+      ],
+      13
+    ),
+  download: () =>
+    createSvgIcon(
+      [
+        { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' },
+        { tag: 'polyline', points: '7 10 12 15 17 10' },
+        { tag: 'line', x1: 12, y1: 15, x2: 12, y2: 3 },
+      ],
+      13
+    ),
   check: () => createSvgIcon([{ tag: 'polyline', points: '20 6 9 17 4 12' }], 14, 2),
   search: () =>
     createSvgIcon(
@@ -1321,6 +1338,11 @@ export function initSidebar({
     } else {
       const titleSpan = el('span', 'session-item-title', titleText);
       titleRow.append(dot, titleSpan);
+      if (session?.pinned) {
+        const pinBadge = el('span', 'session-pin-badge', '置顶');
+        pinBadge.title = '已置顶会话';
+        titleRow.appendChild(pinBadge);
+      }
     }
 
     const metaRow = el('div', 'session-item-meta');
@@ -1368,11 +1390,45 @@ export function initSidebar({
       }
     });
 
+    const isPinned = Boolean(session?.pinned);
+    const pinBtn = el('button', `row-action-btn${isPinned ? ' is-pinned' : ''}`);
+    pinBtn.type = 'button';
+    pinBtn.title = isPinned ? '取消置顶' : '置顶会话';
+    pinBtn.setAttribute('aria-label', isPinned ? `取消置顶 ${titleText}` : `置顶会话 ${titleText}`);
+    pinBtn.appendChild(ICONS.pin());
+    pinBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api.updateSessionMeta(sid, { pinned: !isPinned });
+        showToast(isPinned ? '已取消置顶' : '已置顶会话', 'success', 1600);
+        await refreshSessions();
+      } catch (err) {
+        showToast(`更新置顶失败：${err.message}`, 'error');
+      }
+    });
+
+    const exportBtn = el('button', 'row-action-btn');
+    exportBtn.type = 'button';
+    exportBtn.title = '导出会话（点击导出 Markdown，Shift+点击导出 JSONL，Alt+点击导出 HTML）';
+    exportBtn.setAttribute('aria-label', `导出会话 ${titleText}`);
+    exportBtn.appendChild(ICONS.download());
+    exportBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const format = e.shiftKey ? 'jsonl' : (e.altKey ? 'html' : 'markdown');
+      const link = document.createElement('a');
+      link.href = api.getExportSessionUrl(sid, { format, download: true });
+      link.download = '';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      showToast(`正在导出 ${format.toUpperCase()}`, 'success', 1600);
+    });
+
     const isConfirming = confirmingDeleteId === sid;
     const delBtn = el('button', `row-action-btn danger-hover${isConfirming ? ' is-confirming' : ''}`);
     delBtn.type = 'button';
-    delBtn.title = isConfirming ? '再次点击确认清空此会话' : '清空/删除会话';
-    delBtn.setAttribute('aria-label', isConfirming ? '确认清空会话' : `清空会话 ${titleText}`);
+    delBtn.title = isConfirming ? '再次点击确认删除此会话' : '删除会话';
+    delBtn.setAttribute('aria-label', isConfirming ? '确认删除会话' : `删除会话 ${titleText}`);
     delBtn.appendChild(ICONS.trash());
     delBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -1385,13 +1441,13 @@ export function initSidebar({
           renderSessions(getState('sessions'));
         }, 3200);
         renderSessions(getState('sessions'));
-        showToast('再次点击垃圾桶图标确认清空该会话', 'warning', 2800);
+        showToast('再次点击垃圾桶图标确认删除该会话', 'warning', 2800);
         return;
       }
       const wasActive = sid === getState('sessionId');
       if (wasActive && getState('isStreaming')) {
         clearDeleteConfirm();
-        showToast('请先停止当前生成后再清空', 'warning');
+        showToast('请先停止当前生成后再删除', 'warning');
         return;
       }
       const deletedSessionMode =
@@ -1400,18 +1456,26 @@ export function initSidebar({
           : (wasActive && getState('sessionMode') === 'chat' ? 'chat' : 'project');
       clearDeleteConfirm();
       try {
-        await api.resetSession(sid);
-        showToast('会话已清空', 'success');
+        try {
+          await api.deleteSession(sid);
+        } catch (delErr) {
+          if (delErr?.status === 404) {
+            await api.resetSession(sid);
+          } else {
+            throw delErr;
+          }
+        }
+        showToast('会话已删除', 'success');
         await refreshSessions();
         if (wasActive && sid === getState('sessionId')) {
           await onNewSession?.({ mode: deletedSessionMode, quiet: true });
         }
       } catch (err) {
-        showToast(`清空失败：${err.message}`, 'error');
+        showToast(`删除失败：${err.message}`, 'error');
       }
     });
 
-    actions.append(renameBtn, forkBtn, delBtn);
+    actions.append(pinBtn, exportBtn, renameBtn, forkBtn, delBtn);
     row.append(mainEl, actions);
     return row;
   }

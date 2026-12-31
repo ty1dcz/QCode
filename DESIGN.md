@@ -1,6 +1,8 @@
 # Q Architecture
 
-This document describes the architecture of **Q**. Inspired by [badlogic/pi-mono](https://github.com/badlogic/pi-mono) and aligned with the official `pi-web` single-sidebar workbench UI, it uses a strict 3-layer architecture in **vanilla JavaScript ESM + JSDoc**, with **zero build step**, **local-only JSONL tree sessions**, and only `playwright-core` as a runtime npm dependency.
+This document describes the architecture of **Q** (`v1.0.11+`). Inspired by [badlogic/pi-mono](https://github.com/badlogic/pi-mono) and aligned with the official `pi-web` single-sidebar workbench UI, it uses a strict 3-layer architecture in **vanilla JavaScript ESM + JSDoc**, with **zero build step**, built-in Node **SQLite** (`.agent-data/q.db` with FTS5 + hybrid semantic memory) plus JSONL v3 fallback, and only `playwright-core` + `@laihoe/demoparser2` as runtime npm dependencies.
+
+> Use `npm.cmd run check` (`scripts/check-syntax.mjs`) to verify both syntax and strict 3-layer dependency boundaries (`src/ai/` → `src/core/` → `src/runtime/` + `src/routes/` + `src/tools/` + `src/cs-demo/`).
 
 ---
 

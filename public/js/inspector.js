@@ -12,6 +12,7 @@ import {
 } from './state.js';
 import {
   getWorkspaceFile,
+  saveWorkspaceFile,
   getGitDiff,
   getGitOverview,
   getTree,
@@ -734,7 +735,14 @@ function buildSparklineCard({
  *   onTabChange?: (tab: string) => void,
  * }} [callbacks]
  */
-export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabChange } = {}) {
+export function initInspector({
+  onBranch,
+  onFork,
+  onOpenFile,
+  onOpenDiff,
+  onTabChange,
+  onSendToChat,
+} = {}) {
   const panes = {
     preview: document.getElementById('pane-preview'),
     diff: document.getElementById('pane-diff'),
@@ -1066,6 +1074,25 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
     if (fileData.isBinary) copyContentBtn.disabled = true;
     actions.appendChild(copyContentBtn);
 
+    let editBtn = null;
+    if (!fileData.isBinary && !fileData.truncated && !fileData.isArtifact && relPath) {
+      editBtn = el('button', 'ghost-button small-button', '编辑');
+      editBtn.type = 'button';
+      editBtn.title = '在检视器中直接编辑并保存此文件 (Ctrl+S)';
+      actions.appendChild(editBtn);
+
+      if (typeof onSendToChat === 'function') {
+        const sendSelBtn = el('button', 'ghost-button small-button', '引用到对话');
+        sendSelBtn.type = 'button';
+        sendSelBtn.title = '将选中代码片段（或文件引用）插入输入框';
+        sendSelBtn.addEventListener('click', () => {
+          const selText = typeof window !== 'undefined' ? String(window.getSelection?.()?.toString() || '').trim() : '';
+          onSendToChat({ path: relPath, selection: selText });
+        });
+        actions.appendChild(sendSelBtn);
+      }
+    }
+
     const gitChanges = getState('git')?.changes || [];
     const normalizedRel = relPath.replace(/\\/g, '/');
     const hasGitChange = Array.isArray(gitChanges)
@@ -1105,6 +1132,71 @@ export function initInspector({ onBranch, onFork, onOpenFile, onOpenDiff, onTabC
 
     const { body, viewer, lineCount: renderedLines } = buildLineNumberedViewer(content, highlightLine);
     pane.appendChild(body);
+
+    if (editBtn) {
+      let editing = false;
+      editBtn.addEventListener('click', () => {
+        if (editing) return;
+        editing = true;
+        editBtn.disabled = true;
+        body.hidden = true;
+
+        const editorWrap = el('div', 'preview-editor-wrap');
+        const toolbar = styleFlexRow(el('div', 'preview-editor-bar'), '6px');
+        const statusEl = el('span', 'pane-meta', '编辑中 · Ctrl+S 保存');
+        statusEl.style.flex = '1 1 auto';
+        const cancelBtn = el('button', 'ghost-button small-button', '取消');
+        cancelBtn.type = 'button';
+        const saveBtn = el('button', 'primary-button small-button', '保存');
+        saveBtn.type = 'button';
+        toolbar.append(statusEl, cancelBtn, saveBtn);
+
+        const textarea = el('textarea', 'preview-editor-textarea');
+        textarea.spellcheck = false;
+        textarea.value = content;
+        editorWrap.append(toolbar, textarea);
+        pane.appendChild(editorWrap);
+        textarea.focus();
+
+        const exitEdit = () => {
+          editing = false;
+          editBtn.disabled = false;
+          editorWrap.remove();
+          body.hidden = false;
+        };
+
+        const doSave = async () => {
+          saveBtn.disabled = true;
+          statusEl.textContent = '正在保存…';
+          try {
+            const saved = await saveWorkspaceFile(relPath, textarea.value, {
+              expectedMtimeMs: fileData.mtimeMs ?? null,
+            });
+            showToast(`已保存 ${relPath}`, 'success', 1800);
+            setState({ previewFile: saved });
+            renderPreviewObject(saved, highlightLine);
+          } catch (err) {
+            saveBtn.disabled = false;
+            statusEl.textContent = err?.code === 'FILE_CONFLICT'
+              ? '保存失败：文件已在外部被修改'
+              : `保存失败：${err?.message || '未知错误'}`;
+            showToast(statusEl.textContent, 'error');
+          }
+        };
+
+        cancelBtn.addEventListener('click', exitEdit);
+        saveBtn.addEventListener('click', () => void doSave());
+        textarea.addEventListener('keydown', (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            void doSave();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            exitEdit();
+          }
+        });
+      });
+    }
 
     if (highlightLine && highlightLine > 0 && highlightLine <= renderedLines) {
       const targetRow = viewer.querySelector(`[data-line="${highlightLine}"]`);

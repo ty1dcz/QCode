@@ -19,6 +19,7 @@ import { initWorkspacePopover } from './workspace-popover.js';
 import { initModelPopover } from './model-popover.js';
 import { initSessionController } from './session-controller.js';
 import { initWorktreeModal } from './worktree-modal.js';
+import { initBestOfNModal } from './best-of-n-modal.js';
 
 const STORAGE_KEYS = {
   theme: 'js-agent-theme',
@@ -717,6 +718,8 @@ function boot() {
     },
     onForkFromEntry: (entryId) => sessionController.handleFork(entryId),
     onBranchToEntry: (entryId) => sessionController.handleBranch(entryId),
+    onEditUserMessage: (payload) => sessionController.handleEditUserMessage(payload),
+    onRegenerateAssistant: (entryId) => sessionController.handleRegenerateAssistant(entryId),
     onPreviewArtifact: (artifact) => {
       setState({ rightOpen: true });
       inspector.setTab('preview');
@@ -782,6 +785,18 @@ function boot() {
     },
     onTabChange: (tab) => {
       if (tab === 'cs-demo') ensureCsDemoMounted();
+    },
+    onSendToChat: ({ path: filePath, selection }) => {
+      if (!composer) return;
+      if (filePath) composer.insertMention?.(filePath);
+      if (selection) {
+        const snippet = `\n\`\`\`\n${selection.slice(0, 4000)}\n\`\`\`\n`;
+        const current = composer.getValue?.() || '';
+        composer.setValue?.(`${current}${current && !current.endsWith('\n') ? '\n' : ''}${snippet}`, { focus: true });
+      } else {
+        composer.focus?.();
+      }
+      showToast('已引用到对话输入框', 'success', 1400);
     },
   });
 
@@ -893,6 +908,14 @@ function boot() {
           }
         },
       }).openWorktreeModal(),
+      openBestOfN: () => initBestOfNModal({
+        openAgentModal: agentModals.openAgentModal,
+        apiClient: api,
+        onMerged: () => {
+          sidebar?.refreshGit?.();
+          sidebar?.markExplorerDirty?.();
+        },
+      }).openBestOfNModal(),
       openMcpServers: () => overlays.openSettings({ tab: 'mcp' }),
       openCdp: () => overlays.openSettings({ tab: 'cdp' }),
       openUsage: () => overlays.openSettings({ tab: 'usage' }),

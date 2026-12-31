@@ -1,43 +1,33 @@
 // Layer 3: AgentRuntime — integrates config, AI client, agent core, JSONL session tree/store,
 // AGENTS.md prompt loading, uploads/vision hydration, and modular tools/extensions.
-import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { loadConfig } from '../config.js';
 import { createUserMessage } from '../ai/types.js';
 import { ModelClient, isLoopbackBaseUrl } from '../ai/model-client.js';
+import { fetchRemoteEmbedding } from './memory-semantic.js';
 import { createCompactingTransform } from '../core/context.js';
-import { SessionTree } from './session-tree.js';
 import { createSessionStore, SqliteSessionStore } from './session-store.js';
-import {
-  normalizeManualTitle,
-  extractFirstUserSummaryInput,
-  generateSessionTitle
-} from './session-title.js';
 import { openAppDatabase } from './sqlite-db.js';
 import { createMemoryRepository, createRenderJobStore } from './sqlite-store.js';
-import { createMemoryExtension, formatMemoriesPromptSection } from './memory.js';
-import { assembleSystemPrompt, formatEnvironmentContext, loadContextFiles } from './prompt-loader.js';
-import { createSkillsExtension } from './skills.js';
-import { createTools } from '../tools/index.js';
 import {
   PERMISSION_MODES,
-  createPermissionManager,
-  createSafetyGuardExtension
+  createPermissionManager
 } from './permissions.js';
-import { createCheckpointStore, captureToolBefore, captureToolAfter } from './checkpoints.js';
+import { createCheckpointStore } from './checkpoints.js';
 import { createProcessManager } from './process-manager.js';
-import { SESSION_WORK_MODES, createPlanTodoManager, createPlanTodoTools } from './plan-todo.js';
+import { SESSION_WORK_MODES, createPlanTodoManager } from './plan-todo.js';
 import { createMcpManager } from './mcp-client.js';
-import { createSubagentTool } from './subagent.js';
 import { findRipgrepBinary } from '../tools/pack-coding.js';
-import { buildExtractiveSummary, summarizeWithLlm } from './compactor.js';
 import { resolveSearchProvider } from '../tools/pack-web.js';
 import { DEFAULT_CDP_ENDPOINT, createCdpManager } from '../tools/pack-cdp.js';
 import { createUsageTracker } from './usage-tracker.js';
 import { sealSecret, openSecret } from './secret-box.js';
 import { createLspManager } from './lsp-client.js';
-import { buildRepoMap } from './repo-map.js';
 import { createWorktreeManager } from './worktree-manager.js';
+import { createBestOfNManager } from './best-of-n.js';
+import { createTools } from '../tools/index.js';
+import { createExtensionManager } from './extension-loader.js';
+import { createTerminalSessionManager } from './terminal-session.js';
 import { executeRunStream } from './run-stream.js';
 import { parseUnifiedDiffHunks, applySingleHunkRevert } from './hunk-patcher.js';
 import {
@@ -49,36 +39,13 @@ import {
   getTracesFromMap,
   clearTracesInMap
 } from './redaction-trace.js';
+import { resolveCompactMaxTokens } from './context-metrics.js';
 import {
-  resolveCompactMaxTokens,
-  computeCompactionSlice,
-  formatSessionHistoryEntries,
-  calculateContextBreakdown
-} from './context-metrics.js';
-import {
-  LEGACY_ALIAS_TOOLS,
-  CDP_TOOLS,
-  CHAT_MODE_ALLOWED_TOOLS,
-  classifyToolPack,
-  extractPatchFilePaths,
-  createRuntimeApprovalExtension,
-  createPatchGuardExtension,
-  createToolSearchExtension
-} from './tool-guards.js';
-import {
-  VALID_THINKING_LEVELS,
-  META_MODEL_SETTINGS_KEY,
-  META_MODEL_PROFILES_KEY,
   META_PERMISSION_MODE_KEY,
   META_WEB_SEARCH_CONFIG_KEY,
   META_CDP_CONFIG_KEY,
   META_RUNTIME_SETTINGS_KEY,
   SEARCH_PROVIDER_SET,
-  normalizeBaseUrl,
-  urlOriginKey,
-  maskApiKey,
-  sanitizeProfilePublic,
-  normalizeOptionalSessionMode,
   normalizeThinkingLevel,
   clampMaxToolRounds,
   readMetaJson,
@@ -86,10 +53,7 @@ import {
   normalizeValidatedCdpEndpoint,
   buildPublicSearchConfig,
   applySearchConfigPatch,
-  applyRuntimeSettingsPatch,
-  parsePersistedModelProfiles,
-  buildModelProfileRecord,
-  probeModelConnection
+  applyRuntimeSettingsPatch
 } from './runtime-settings.js';
 import {
   APP_ROOT_WORKSPACE_ID,
@@ -111,6 +75,9 @@ import {
   readWorkspaceFallbackFile,
   writeWorkspaceFallbackFile
 } from './workspace-manager.js';
+import { createModelService } from './services/model-service.js';
+import { createSessionService } from './services/session-service.js';
+import { createToolRuntimeService } from './services/tool-runtime.js';
 
 /**
  * @typedef {Object} SessionState
@@ -171,7 +138,23 @@ export class AgentRuntime {
     this._envBaseUrl = this.config.openAiBaseUrl;
     this._envApiKey = this.config.openAiApiKey;
 
-    this._apiProtocol = options.config?.apiProtocol === 'responses' ? 'responses' : 'chat_completions';
+    const VALID_INIT_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
+    this._apiProtocol = VALID_INIT_PROTOCOLS.has(options.config?.apiProtocol)
+      ? options.config.apiProtocol
+      : 'chat_completions';
+    this._modelRouting = { researchProfileId: null, workerProfileId: null, utilityProfileId: null };
+    this._dockerSandbox = { enabled: false, image: 'node:22-slim', networkDisabled: true, readOnlyRoot: false };
+    /** @type {Map<string, any>} */
+    this._activeSubagents = new Map();
+    this.terminalSessions = createTerminalSessionManager({
+      getWorkspaceRoot: () => this.workspaceRoot
+    });
+    this.extensionManager = createExtensionManager({
+      appRoot: this.appRoot,
+      getWorkspaceRoot: () => this.workspaceRoot,
+      readMetaJson: (key, fallback) => this._readMetaJson(key, fallback),
+      writeMetaJson: (key, value) => this._writeMetaJson(key, value)
+    });
     this._execPolicyRules = [];
 
     this.model = options.model ?? new ModelClient({
@@ -326,6 +309,32 @@ export class AgentRuntime {
     /** @type {Promise<this> | null} */
     this._initPromise = null;
     this._closed = false;
+
+    this.modelService = createModelService(this);
+    this.sessionService = createSessionService(this);
+    this.toolRuntime = createToolRuntimeService(this);
+    this.bestOfNManager = createBestOfNManager({
+      getWorkspaceRoot: () => this.workspaceRoot,
+      getWorktreeManager: () => this.worktreeManager,
+      resolveModel: (profileId) => this.resolveModelForRole('worker', profileId),
+      getToolsForCwd: (targetCwd) => createTools({
+        workspaceRoot: targetCwd,
+        enabledPacks: ['files', 'coding', 'data', 'intel'],
+        gitPath: this.config.gitPath
+      }).tools,
+      getThinkingLevel: () => this.thinkingLevel,
+      getPermissionCheck: () => async (toolName, args, ctx) => {
+        const sid = ctx?.sessionId ?? this._lastActiveSessionId;
+        const planMode = this.planTodoManager.getWorkMode(sid) === 'plan';
+        return this.permissionManager.checkAndAwaitApproval({
+          sessionId: sid,
+          toolName,
+          args,
+          planMode,
+          signal: ctx?.signal
+        });
+      }
+    });
   }
 
   /**
@@ -363,6 +372,7 @@ export class AgentRuntime {
       this._loadPersistedWebSearchConfig();
       this._loadPersistedCdpConfig();
       this._loadPersistedRuntimeSettings();
+    this.extensionManager?.reloadPersisted?.();
       await this._rebuildWorkspaceContext();
 
       this._initialized = true;
@@ -377,391 +387,12 @@ export class AgentRuntime {
     }
   }
 
-  /**
-   * Build context files, tools, extensions, outputDir, and systemPrompt locally for `targetRoot`
-   * without mutating runtime state so failed rebuilds leave the current workspace intact.
-   * CS2 Demo tools stay rooted at `appRoot` so `tools-bin/`, `demos/`, `renders/`, and `bgm/` stay shared.
-   * @param {string} targetRoot
-   * @param {{ workspaceName?: string }} [options]
-   */
-  async _buildWorkspaceContext(targetRoot, options = {}) {
-    const resolvedRoot = path.resolve(targetRoot);
-    const outputDir = path.resolve(resolvedRoot, this.config.outputDir || 'outputs');
-    const outputDirLabel = (path.relative(resolvedRoot, outputDir) || outputDir).replace(/\\/g, '/');
-    const isExternalWorkspace = !sameFsPath(resolvedRoot, this.appRoot);
-
-    const contextFiles = await loadContextFiles(resolvedRoot, {
-      stopAtDir: isExternalWorkspace ? resolvedRoot : undefined
-    });
-
-    const extraSkillDirs = [];
-    if (isExternalWorkspace) {
-      extraSkillDirs.push(path.join(this.appRoot, 'skills'), path.join(this.appRoot, '.pi', 'skills'));
-    }
-    const builtinSkillsDir = (process.env.Q_BUILTIN_SKILLS_DIR || '').trim();
-    if (builtinSkillsDir && isExistingDirectory(builtinSkillsDir)) {
-      const resolvedBuiltin = path.resolve(builtinSkillsDir);
-      if (!extraSkillDirs.some((d) => sameFsPath(d, resolvedBuiltin))) {
-        extraSkillDirs.push(resolvedBuiltin);
-      }
-    }
-
-    const approvalExtension = createRuntimeApprovalExtension({
-      permissionManager: this.permissionManager,
-      getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId,
-      getEmit: (ctx) => this._activeSessionEmit.get(ctx?.sessionId ?? this._lastActiveSessionId) || null,
-      getPlanMode: (ctx) => this.planTodoManager.getWorkMode(ctx?.sessionId ?? this._lastActiveSessionId) === 'plan'
-    });
-
-    const patchGuardExtension = createPatchGuardExtension(resolvedRoot);
-
-    const toolSearchExtension = createToolSearchExtension({
-      getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId,
-      getSessionState: (sessionId) => this._sessions.get(sessionId) || null,
-      getHookedToolMap: () => this._hookedToolMap,
-      getToolPackMap: () => this._toolPackMap,
-      getDeferredToolNames: () => this._deferredToolNames
-    });
-
-    const planTodoExtension = ({ registerTool }) => {
-      const planTodoTools = createPlanTodoTools({
-        manager: this.planTodoManager,
-        getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId,
-        getEmit: (ctx) => this._activeSessionEmit.get(ctx?.sessionId ?? this._lastActiveSessionId) || null
-      });
-      for (const tool of planTodoTools) {
-        registerTool(tool);
-      }
-    };
-
-    const subagentExtension = ({ registerTool }) => {
-      registerTool(createSubagentTool({
-        getModel: () => this.model,
-        getTools: () => this._hookedTools,
-        getWorkspaceRoot: () => this.workspaceRoot,
-        getThinkingLevel: () => this.thinkingLevel,
-        getEmit: (ctx) => this._activeSessionEmit.get(ctx?.sessionId ?? this._lastActiveSessionId) || null,
-        getPermissionCheck: () => async (toolName, args, ctx) => {
-          const sid = ctx?.sessionId ?? this._lastActiveSessionId;
-          const emitFn = this._activeSessionEmit.get(sid) || undefined;
-          const planMode = this.planTodoManager.getWorkMode(sid) === 'plan';
-          const result = await this.permissionManager.checkAndAwaitApproval({
-            sessionId: sid,
-            toolName,
-            args,
-            planMode,
-            emitEvent: emitFn,
-            signal: ctx?.signal
-          });
-          if (result.allowed && ctx && typeof ctx === 'object') {
-            this._approvedSubagentCtxs.add(ctx);
-          }
-          return result;
-        }
-      }));
-    };
-
-    const mcpExtension = ({ registerTool }) => {
-      for (const tool of this.mcpManager.getRegisteredTools()) {
-        registerTool(tool);
-      }
-    };
-
-    const repoMapExtension = ({ registerTool }) => {
-      registerTool({
-        name: 'repo_map',
-        description: 'Build a compact ranked code structure index (Repo Map) of files and key symbols (JS/TS, Java/Spring, MyBatis XML, Python, Go, Rust) for the workspace. Use this early when exploring an unfamiliar or large repository.',
-        parameters: {
-          type: 'object',
-          properties: {
-            focusQuery: {
-              type: 'string',
-              description: 'Optional keywords, class/method/file names to boost in ranking.'
-            },
-            subpath: {
-              type: 'string',
-              description: 'Optional relative subdirectory inside the workspace to scope indexing.'
-            },
-            maxTokens: {
-              type: 'number',
-              description: 'Token budget for the returned outline (200-8000, default 1600).'
-            },
-            maxFiles: {
-              type: 'number',
-              description: 'Maximum number of ranked files to include (default 60).'
-            }
-          }
-        },
-        execute: async (args = {}) => {
-          try {
-            const map = await buildRepoMap({
-              workspaceRoot: resolvedRoot,
-              lspManager: this.lspManager,
-              focusQuery: typeof args?.focusQuery === 'string' ? args.focusQuery : '',
-              subpath: typeof args?.subpath === 'string' ? args.subpath : '',
-              ...(Number.isFinite(Number(args?.maxTokens)) ? { maxTokens: Number(args.maxTokens) } : {}),
-              ...(Number.isFinite(Number(args?.maxFiles)) ? { maxFiles: Number(args.maxFiles) } : {})
-            });
-            return {
-              content: map.markdown,
-              details: {
-                fileCount: map.fileCount,
-                totalFilesScanned: map.totalFilesScanned,
-                truncated: map.truncated,
-                cached: map.cached,
-                estimatedTokens: map.estimatedTokens
-              },
-              isError: false
-            };
-          } catch (error) {
-            return {
-              content: `repo_map failed: ${error instanceof Error ? error.message : String(error)}`,
-              details: { code: error?.code || 'REPO_MAP_ERROR' },
-              isError: true
-            };
-          }
-        }
-      });
-    };
-
-    const effectiveExtensions = [
-      createSafetyGuardExtension({ allowedRoots: [resolvedRoot] }),
-      patchGuardExtension,
-      approvalExtension,
-      planTodoExtension,
-      subagentExtension,
-      mcpExtension,
-      repoMapExtension,
-      toolSearchExtension,
-      createSkillsExtension({ workspaceRoot: resolvedRoot, extraDirs: extraSkillDirs }),
-      ...(this.memoryStore
-        ? [createMemoryExtension({ memoryStore: this.memoryStore, getSessionId: (ctx) => ctx?.sessionId ?? this._lastActiveSessionId })]
-        : []),
-      ...this.extensions
-    ];
-
-    const { registry, host, tools, enabledPacks } = createTools({
-      workspaceRoot: resolvedRoot,
-      csDemoRoot: this.appRoot,
-      enabledPacks: this.enabledPacks,
-      gitPath: this.config.gitPath || undefined,
-      chromePath: this.config.chromePath || undefined,
-      getSearchConfig: () => this._getEffectiveSearchConfig(),
-      includeLegacyAliases: this.includeLegacyAliases,
-      processManager: this.processManager,
-      cdpManager: this.cdpManager,
-      uploadsRoot: this.appRoot,
-      extensions: effectiveExtensions
-    });
-
-    const hookedTools = this._buildHookedTools(registry, host);
-    const hookedToolMap = new Map(hookedTools.map((t) => [t.name, t]));
-    const toolPackMap = new Map(tools.map((t) => [t.name, classifyToolPack(t.name)]));
-    const cdpConnected = Boolean(
-      typeof this.cdpManager?.isConnected === 'function'
-        ? this.cdpManager.isConnected()
-        : this.cdpManager?.getStatus?.()?.connected
-    );
-    const deferredToolNames = new Set();
-    if (this._deferredToolsEnabled) {
-      for (const tool of tools) {
-        if (tool.name === 'tool_search' || tool.name === 'apply_patch') continue;
-        const pack = toolPackMap.get(tool.name);
-        if (pack === 'cs-demo') {
-          deferredToolNames.add(tool.name);
-        } else if (pack === 'cdp' && !cdpConnected) {
-          deferredToolNames.add(tool.name);
-        } else if (LEGACY_ALIAS_TOOLS.has(tool.name)) {
-          deferredToolNames.add(tool.name);
-        }
-      }
-    }
-    const activeProjectTools = tools.filter((t) => !deferredToolNames.has(t.name));
-    const activeProjectHookedTools = hookedTools.filter((t) => !deferredToolNames.has(t.name));
-    const deferredTools = tools.filter((t) => deferredToolNames.has(t.name));
-
-    const allowCdpInChat = Boolean(this._cdpConfig.allowInChat);
-    const isAllowedInChat = (tool) => (
-      CHAT_MODE_ALLOWED_TOOLS.has(tool.name) ||
-      (allowCdpInChat && CDP_TOOLS.has(tool.name))
-    );
-    const chatTools = tools.filter(isAllowedInChat);
-    const chatHookedTools = hookedTools.filter(isAllowedInChat);
-    const rendersLine = isExternalWorkspace
-      ? `- CS2 highlight videos, thumbnails, and storyboards stay in \`${path.join(this.appRoot, 'renders')}\` (handled automatically by \`cs_demo_render\`).`
-      : '- CS2 highlight videos, thumbnails, and storyboards stay in `renders/` (handled automatically by `cs_demo_render`).';
-    const bgmLine = isExternalWorkspace
-      ? `- Original and uploaded BGM audio files stay in \`${path.join(this.appRoot, 'bgm')}\` (handled automatically by \`cs_demo_compose_bgm\`).`
-      : '- Original and uploaded BGM audio files stay in `bgm/` (handled automatically by `cs_demo_compose_bgm`).';
-
-    const outputPolicySection = {
-      title: 'Default Output Directory',
-      content: [
-        `When generating any new standalone output file (reports, markdown, text, JSON, CSV, summaries, exported data, etc.) and the user did NOT specify an output path, ALWAYS save it under \`${outputDirLabel}/\` (for example \`${outputDirLabel}/report.md\` or \`${outputDirLabel}/export.json\`). Never scatter generated output files into the workspace root.`,
-        rendersLine,
-        bgmLine,
-        '- Only write outside these folders when the user explicitly gives a target path or asks to edit existing project files.',
-      ].join('\n'),
-    };
-
-    const explorationEfficiencySection = {
-      title: 'Large Repository Exploration',
-      content: [
-        '- Use `repo_map` (with optional `focusQuery` / `subpath`) first on unfamiliar or large repositories to locate key files and symbols.',
-        '- Prefer `search_files` / `glob` over blind recursive directory dumps to locate relevant files and symbols quickly.',
-        '- Read targeted line ranges (`offset`/`limit`) instead of loading entire large files into context.',
-        '- Batch independent read-only tool calls in parallel to minimize round trips and token growth.'
-      ].join('\n'),
-    };
-
-    const extraPromptSections = [outputPolicySection, explorationEfficiencySection];
-    if (deferredTools.length > 0) {
-      /** @type {Map<string, string[]>} */
-      const byPack = new Map();
-      for (const tool of deferredTools) {
-        const pack = toolPackMap.get(tool.name) || 'other';
-        if (!byPack.has(pack)) byPack.set(pack, []);
-        byPack.get(pack).push(tool.name);
-      }
-      const packLines = [...byPack.entries()].map(([pack, names]) => `- ${pack}: ${names.join(', ')}`);
-      extraPromptSections.push({
-        title: 'Deferred Tools (On-Demand)',
-        content: [
-          'The following domain/legacy tools are deferred to save context tokens. Call `tool_search({ query, pack, activate: true })` to inspect and activate them when needed:',
-          ...packLines
-        ].join('\n')
-      });
-    }
-    extraPromptSections.push(...host.getPromptSections());
-
-    const codexPolicy = this.permissionManager.getCodexPolicy();
-    const resolvedWorkspaceName =
-      typeof options?.workspaceName === 'string' && options.workspaceName.trim()
-        ? options.workspaceName.trim()
-        : this._getActiveWorkspaceName();
-    const projectEnvContext = formatEnvironmentContext({
-      cwd: resolvedRoot,
-      platform: process.platform,
-      shell: process.platform === 'win32' ? 'powershell' : (process.env.SHELL || 'sh'),
-      approvalPolicy: codexPolicy.approvalPolicy,
-      sandboxMode: codexPolicy.sandboxMode,
-      currentDate: new Date().toISOString().slice(0, 10),
-      workspaceName: resolvedWorkspaceName,
-      sessionMode: 'project'
-    });
-
-    const systemPrompt = assembleSystemPrompt({
-      basePrompt: this.config.systemPrompt,
-      contextFiles,
-      tools: activeProjectTools,
-      cwd: resolvedRoot,
-      environmentContext: projectEnvContext,
-      extraSections: extraPromptSections
-    });
-
-    const chatSystemPrompt = assembleSystemPrompt({
-      basePrompt: this.config.systemPrompt,
-      contextFiles: [],
-      tools: chatTools,
-      cwd: '',
-      extraSections: [
-        {
-          title: 'Session Mode',
-          content: allowCdpInChat
-            ? 'You are in standalone chat mode (聊天). This conversation is NOT bound to any project workspace. Local filesystem, terminal, Git, data-file, and CS2 demo tools are disabled. CDP browser control tools (`cdp_*`) are enabled by user setting alongside web search/fetch, weather, time, calculator, and cross-session long-term memory tools. Do not claim to have read or modified local project files.'
-            : 'You are in standalone chat mode (聊天). This conversation is NOT bound to any project workspace. Local filesystem, terminal, Git, data-file, and CS2 demo tools are disabled. Use only web search/fetch, weather, time, calculator, and cross-session long-term memory tools when helpful. Do not claim to have read or modified local project files.'
-        }
-      ]
-    });
-
-    return {
-      workspaceRoot: resolvedRoot,
-      outputDir,
-      outputDirLabel,
-      contextFiles,
-      toolRegistry: registry,
-      extensionHost: host,
-      tools,
-      resolvedEnabledPacks: enabledPacks,
-      hookedTools,
-      hookedToolMap,
-      toolPackMap,
-      activeProjectTools,
-      activeProjectHookedTools,
-      deferredTools,
-      deferredToolNames,
-      chatHookedTools,
-      systemPrompt,
-      chatSystemPrompt,
-    };
-  }
-
-  _commitWorkspaceContext(built) {
-    this.outputDir = built.outputDir;
-    this.outputDirLabel = built.outputDirLabel;
-    this.contextFiles = built.contextFiles;
-    this.toolRegistry = built.toolRegistry;
-    this.extensionHost = built.extensionHost;
-    this.tools = built.tools;
-    this.resolvedEnabledPacks = built.resolvedEnabledPacks;
-    this._hookedTools = built.hookedTools;
-    this._hookedToolMap = built.hookedToolMap;
-    this._toolPackMap = built.toolPackMap;
-    this._activeProjectTools = built.activeProjectTools;
-    this._activeProjectHookedTools = built.activeProjectHookedTools;
-    this._deferredTools = built.deferredTools;
-    this._deferredToolNames = built.deferredToolNames;
-    this._chatHookedTools = built.chatHookedTools;
-    this.systemPrompt = built.systemPrompt;
-    this._chatSystemPrompt = built.chatSystemPrompt;
-    if (built.workspaceRoot && !sameFsPath(this._lspWorkspaceRoot, built.workspaceRoot)) {
-      const oldLsp = this.lspManager;
-      this.lspManager = createLspManager({ workspaceRoot: built.workspaceRoot });
-      this._lspWorkspaceRoot = built.workspaceRoot;
-      oldLsp?.shutdownAll?.().catch(() => {});
-    }
-  }
-
-  /**
-   * Serialize context rebuilds and workspace switches so concurrent MCP events
-   * and `activateWorkspace` calls never race or commit a stale workspace root.
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
-   */
-  _runWithContextRebuildLock(fn) {
-    const run = this._contextRebuildChain.then(fn, fn);
-    this._contextRebuildChain = run.catch(() => {});
-    return run;
-  }
-
-  /**
-   * Reload context files, tools, extensions, outputDir, and systemPrompt for the active `workspaceRoot`.
-   */
-  async _rebuildWorkspaceContext(targetRoot) {
-    return this._runWithContextRebuildLock(async () => {
-      if (this._closed) return;
-      const effectiveRoot = targetRoot ?? this.workspaceRoot;
-      const built = await this._buildWorkspaceContext(effectiveRoot);
-      if (this._closed) return;
-      this._commitWorkspaceContext(built);
-    });
-  }
-
-  /**
-   * Schedule a serialized context rebuild after an MCP server update or unexpected exit.
-   */
-  _scheduleMcpContextRebuild() {
-    if (this._closed) return;
-    this._runWithContextRebuildLock(async () => {
-      if (this._closed || !this._initialized) return;
-      const built = await this._buildWorkspaceContext(this.workspaceRoot);
-      if (this._closed) return;
-      this._commitWorkspaceContext(built);
-    }).catch((err) => {
-      console.warn(`[runtime] Failed to rebuild workspace context after MCP change: ${err?.message || err}`);
-    });
-  }
+  // --- Tool runtime & workspace context facades (delegated to this.toolRuntime) ---
+  _buildWorkspaceContext(targetRoot, options) { return this.toolRuntime._buildWorkspaceContext(targetRoot, options); }
+  _commitWorkspaceContext(built) { return this.toolRuntime._commitWorkspaceContext(built); }
+  _runWithContextRebuildLock(fn) { return this.toolRuntime._runWithContextRebuildLock(fn); }
+  _rebuildWorkspaceContext(targetRoot) { return this.toolRuntime._rebuildWorkspaceContext(targetRoot); }
+  _scheduleMcpContextRebuild() { return this.toolRuntime._scheduleMcpContextRebuild(); }
 
   /** @returns {Promise<void>} */
   async _ensureInitialized() {
@@ -770,139 +401,16 @@ export class AgentRuntime {
     }
   }
 
-  /**
-   * Wrap registered tools so `tool_call` and `tool_result` extension hooks run cleanly.
-   * @param {import('./extensions.js').ToolRegistry} registry
-   * @param {import('./extensions.js').ExtensionHost} host
-   */
-  _buildHookedTools(registry, host) {
-    return registry.list().map((tool) => ({
-      name: tool.name,
-      label: tool.label,
-      description: tool.description,
-      promptSnippet: tool.promptSnippet,
-      parameters: tool.parameters,
-      execute: async (args, ctx = {}) => {
-        const cwd = ctx?.cwd ?? this.workspaceRoot;
-        const sessionId = ctx?.sessionId ?? this._lastActiveSessionId;
-        const isSubagentPreApproved = Boolean(ctx && this._approvedSubagentCtxs.has(ctx));
-        if (isSubagentPreApproved) {
-          this._approvedSubagentCtxs.delete(ctx);
-        }
+  _buildHookedTools(registry, host) { return this.toolRuntime._buildHookedTools(registry, host); }
 
-        const callHook = await host.emitHook('tool_call', {
-          toolName: tool.name,
-          args,
-          cwd,
-          sessionId,
-          signal: ctx?.signal,
-          ...(isSubagentPreApproved ? { _subagentPreApproved: true } : {})
-        });
-
-        if (callHook?.block === true || callHook?.cancelled === true) {
-          return {
-            content: callHook.reason || `Tool call blocked by extension: ${tool.name}`,
-            details: { blocked: true, toolName: tool.name },
-            isError: true
-          };
-        }
-
-        const effectiveArgs = callHook?.args !== undefined ? callHook.args : args;
-        const sessionState = sessionId ? this._sessions.get(sessionId) : null;
-        const sessionMode = sessionState?.tree?.getHeader?.()?.mode === 'chat' ? 'chat' : 'project';
-        const activeCheckpoint = sessionId && sessionMode !== 'chat'
-          ? (this._activeCheckpoints.get(sessionId) || null)
-          : null;
-        const activeEmit = sessionId ? (this._activeSessionEmit.get(sessionId) || null) : null;
-
-        const beforeStates = [];
-        if (activeCheckpoint) {
-          if (tool.name === 'apply_patch') {
-            for (const patchPath of extractPatchFilePaths(effectiveArgs)) {
-              const bs = captureToolBefore({
-                checkpointStore: this.checkpointStore,
-                activeCheckpoint,
-                toolName: 'edit',
-                args: { path: patchPath },
-                cwd
-              });
-              if (bs) beforeStates.push(bs);
-            }
-          } else {
-            const bs = captureToolBefore({
-              checkpointStore: this.checkpointStore,
-              activeCheckpoint,
-              toolName: tool.name,
-              args: effectiveArgs,
-              cwd
-            });
-            if (bs) beforeStates.push(bs);
-          }
-        }
-
-        const result = await registry.execute(tool.name, effectiveArgs, {
-          ...ctx,
-          ...(sessionId ? { sessionId } : {})
-        });
-
-        for (const bs of beforeStates) {
-          captureToolAfter({
-            checkpointStore: this.checkpointStore,
-            beforeState: bs,
-            isError: Boolean(result?.isError),
-            onEvent: activeEmit
-          });
-        }
-
-        const resultHook = await host.emitHook('tool_result', {
-          toolName: tool.name,
-          args: effectiveArgs,
-          result,
-          isError: result.isError,
-          cwd,
-          sessionId
-        });
-
-        return resultHook?.result !== undefined ? resultHook.result : result;
-      }
-    }));
-  }
-
-  /**
-   * Build display history entries along the active branch of a SessionTree.
-   * @param {SessionTree} tree
-   * @returns {{ sessionId: string, history: Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], isError?: boolean, timestamp?: number }>, leafId: string | null, mode: 'chat' | 'project', workspaceId: string | null, workspaceName: string, title: string, titleSource: 'auto' | 'llm' | 'manual' }}
-   */
-  _formatHistory(tree) {
-    const history = formatSessionHistoryEntries(tree);
-    const meta = this._getSessionMetaFromTree(tree);
-    return {
-      sessionId: tree.getHeader().id,
-      history,
-      leafId: tree.getLeafId(),
-      mode: meta.mode,
-      workspaceId: meta.workspaceId,
-      workspaceName: meta.workspaceName,
-      title: typeof tree.getTitle === 'function' ? tree.getTitle() : '新对话',
-      titleSource: typeof tree.getTitleSource === 'function' ? tree.getTitleSource() : 'auto'
-    };
-  }
+  // --- Session lifecycle facades (delegated to this.sessionService) ---
+  _formatHistory(tree) { return this.sessionService._formatHistory(tree); }
 
   _resolveWorkspaceDisplayName(mode, workspaceId, cwd = '') {
     return resolveWorkspaceDisplayName(this._workspaces, mode, workspaceId, cwd);
   }
 
-  _getSessionMetaFromTree(tree) {
-    const header = tree?.getHeader?.() || {};
-    const mode = header.mode === 'chat' ? 'chat' : 'project';
-    const workspaceId = mode === 'chat' ? null : (header.workspaceId ?? null);
-    const cwd = mode === 'chat' ? '' : (header.cwd || '');
-    return {
-      mode,
-      workspaceId,
-      workspaceName: this._resolveWorkspaceDisplayName(mode, workspaceId, cwd)
-    };
-  }
+  _getSessionMetaFromTree(tree) { return this.sessionService._getSessionMetaFromTree(tree); }
 
   _validateProjectWorkspaceId(rawWorkspaceId) {
     return validateProjectWorkspaceId(this._workspaces, rawWorkspaceId);
@@ -917,253 +425,13 @@ export class AgentRuntime {
     return this.workspaceRoot;
   }
 
-  _createUnpersistedSessionTree(sessionId, defaults = {}) {
-    const mode = defaults?.mode === 'chat' ? 'chat' : 'project';
-    let workspaceId = null;
-    if (mode === 'project') {
-      if (defaults?.workspaceId !== undefined && defaults?.workspaceId !== null) {
-        workspaceId = this._validateProjectWorkspaceId(defaults.workspaceId);
-      } else {
-        workspaceId = this._activeWorkspaceId;
-      }
-    }
-    const sessionCwd = mode === 'chat' ? '' : this._resolveWorkspacePath(workspaceId);
-    return SessionTree.create(sessionId, sessionCwd, undefined, { mode, workspaceId });
-  }
-
-  /**
-   * Return resolved mode and workspace metadata for a session without mutating in-memory state or firing hooks.
-   * @param {string} sessionId
-   * @returns {Promise<{ mode: 'chat' | 'project', workspaceId: string | null, workspaceName: string }>}
-   */
-  async getSessionMeta(sessionId) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim();
-    const defaultMeta = () => {
-      const workspaceId = this._activeWorkspaceId;
-      return {
-        mode: 'project',
-        workspaceId,
-        workspaceName: this._resolveWorkspaceDisplayName('project', workspaceId, this.workspaceRoot)
-      };
-    };
-    if (!id) {
-      return defaultMeta();
-    }
-    const existing = this._sessions.get(id);
-    if (existing) {
-      return this._getSessionMetaFromTree(existing.tree);
-    }
-    const existsInStore = typeof this.sessionStore.exists === 'function'
-      ? await this.sessionStore.exists(id)
-      : null;
-    if (existsInStore === false) {
-      return defaultMeta();
-    }
-    if (this.sessionStore instanceof SqliteSessionStore && this.dbHandle?.db) {
-      const row = this.dbHandle.db
-        .prepare('SELECT cwd, mode, workspace_id FROM sessions WHERE id = ?')
-        .get(id);
-      if (!row) {
-        return defaultMeta();
-      }
-      const mode = row.mode === 'chat' ? 'chat' : 'project';
-      const workspaceId = mode === 'chat' ? null : (row.workspace_id ?? null);
-      const cwd = mode === 'chat' ? '' : (row.cwd || '');
-      return {
-        mode,
-        workspaceId,
-        workspaceName: this._resolveWorkspaceDisplayName(mode, workspaceId, cwd)
-      };
-    }
-    const tree = await this.sessionStore.load(id);
-    return this._getSessionMetaFromTree(tree);
-  }
-
-  /**
-   * Ensure a session state exists in memory, loading from sessionStore if needed.
-   * `defaults` are applied ONLY when the session does not yet exist in memory or storage.
-   * @param {string} [sessionId]
-   * @param {{ mode?: 'chat' | 'project', workspaceId?: string | null }} [defaults]
-   * @returns {Promise<SessionState>}
-   */
-  async _getSessionState(sessionId, defaults = {}) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim() || randomUUID();
-    const existing = this._sessions.get(id);
-    if (existing) {
-      const isEmptyTree = (tree) => (
-        typeof tree?.getEntries === 'function'
-          ? tree.getEntries().length === 0
-          : (tree?.entries?.length ?? 0) === 0
-      );
-      if (isEmptyTree(existing.tree) && !existing.isStreaming && defaults?.mode) {
-        const existsInStore = typeof this.sessionStore.exists === 'function'
-          ? await this.sessionStore.exists(id)
-          : null;
-        if (
-          existsInStore === false &&
-          this._sessions.get(id) === existing &&
-          isEmptyTree(existing.tree) &&
-          !existing.isStreaming
-        ) {
-          existing.tree = this._createUnpersistedSessionTree(id, defaults);
-          existing.agent = null;
-        }
-      }
-      return existing;
-    }
-
-    const existsInStore = typeof this.sessionStore.exists === 'function'
-      ? await this.sessionStore.exists(id)
-      : null;
-
-    let tree;
-    let isNew;
-    if (existsInStore === false) {
-      tree = this._createUnpersistedSessionTree(id, defaults);
-      isNew = true;
-    } else {
-      tree = await this.sessionStore.load(id);
-      if (existsInStore === null && tree.entries.length === 0 && (defaults?.mode || defaults?.workspaceId !== undefined)) {
-        tree = this._createUnpersistedSessionTree(id, defaults);
-      }
-      isNew = tree.entries.length === 0;
-    }
-
-    /** @type {SessionState} */
-    const state = {
-      sessionId: id,
-      tree,
-      agent: null,
-      controller: null,
-      isStreaming: false,
-      abortedByReset: false,
-      activeRunPromise: null,
-      persistChain: Promise.resolve(),
-      queueCounts: { steering: 0, followUp: 0 },
-      activatedToolNames: new Set(),
-      onEvent: null
-    };
-    this._sessions.set(id, state);
-
-    if (this.extensionHost) {
-      await this.extensionHost.emitHook('session_start', {
-        sessionId: id,
-        tree,
-        isNew
-      });
-    }
-    return state;
-  }
-
-  /**
-   * Retrieve an existing session or initialize a new in-memory SessionTree.
-   * @param {string} [sessionId]
-   * @returns {Promise<{ sessionId: string, tree: SessionTree }>}
-   */
-  async getOrCreateSession(sessionId) {
-    const state = await this._getSessionState(sessionId);
-    return { sessionId: state.sessionId, tree: state.tree };
-  }
-
-  /**
-   * Create and persist a brand new session.
-   * @param {string} [cwd]
-   * @param {{ mode?: 'chat' | 'project', workspaceId?: string | null }} [opts]
-   * @returns {Promise<{ sessionId: string, mode: 'chat' | 'project', workspaceId: string | null, workspaceName: string, tree: SessionTree }>}
-   */
-  async createSession(cwd, opts = {}) {
-    await this._ensureInitialized();
-    const sessionId = randomUUID();
-    const mode = normalizeOptionalSessionMode(opts?.mode) ?? 'project';
-    let workspaceId = null;
-    if (mode === 'project') {
-      if (opts?.workspaceId === undefined) {
-        workspaceId = this._activeWorkspaceId;
-      } else if (opts.workspaceId === null) {
-        workspaceId = null;
-      } else {
-        workspaceId = this._validateProjectWorkspaceId(opts.workspaceId);
-      }
-    }
-    const sessionCwd = mode === 'chat' ? '' : (cwd || this._resolveWorkspacePath(workspaceId));
-    const tree = SessionTree.create(sessionId, sessionCwd, undefined, { mode, workspaceId });
-    await this.sessionStore.saveTree(tree);
-
-    /** @type {SessionState} */
-    const state = {
-      sessionId,
-      tree,
-      agent: null,
-      controller: null,
-      isStreaming: false,
-      abortedByReset: false,
-      activeRunPromise: null,
-      persistChain: Promise.resolve(),
-      queueCounts: { steering: 0, followUp: 0 },
-      activatedToolNames: new Set(),
-      onEvent: null
-    };
-    this._sessions.set(sessionId, state);
-
-    if (this.extensionHost) {
-      await this.extensionHost.emitHook('session_start', {
-        sessionId,
-        tree,
-        isNew: true
-      });
-    }
-
-    const workspaceName = this._resolveWorkspaceDisplayName(mode, workspaceId, sessionCwd);
-    return { sessionId, mode, workspaceId, workspaceName, tree };
-  }
-
-  /**
-   * List recent sessions from the configured session store.
-   * @param {number} [limit]
-   * @param {{ mode?: 'all' | 'chat' | 'project', workspaceId?: string }} [filter]
-   * @returns {Promise<Array<{ sessionId: string, title: string, updatedAt: string, leafId?: string | null, entryCount?: number, mode: 'chat' | 'project', workspaceId: string | null, workspaceName: string }>>}
-   */
-  async listSessions(limit = 50, filter = {}) {
-    await this._ensureInitialized();
-    const items = await this.sessionStore.listSessions(limit, filter);
-    return items.map((item) => {
-      const mode = item.mode === 'chat' ? 'chat' : 'project';
-      const workspaceId = mode === 'chat' ? null : (item.workspaceId ?? null);
-      const workspaceName = this._resolveWorkspaceDisplayName(mode, workspaceId, item.cwd || '');
-      return {
-        ...item,
-        mode,
-        workspaceId,
-        workspaceName
-      };
-    });
-  }
-
-  /**
-   * Full-text search across persisted session entries (FTS5 trigram + LIKE fallback).
-   * @param {string} query
-   * @param {{ sessionId?: string, mode?: 'all' | 'chat' | 'project', workspaceId?: string, limit?: number }} [options]
-   */
-  async searchMessages(query, options = {}) {
-    await this._ensureInitialized();
-    if (typeof this.sessionStore.searchMessages !== 'function') {
-      return [];
-    }
-    const results = await this.sessionStore.searchMessages(query, options);
-    return results.map((item) => {
-      const mode = item.mode === 'chat' ? 'chat' : 'project';
-      const workspaceId = mode === 'chat' ? null : (item.workspaceId ?? null);
-      const workspaceName = this._resolveWorkspaceDisplayName(mode, workspaceId, item.cwd || '');
-      return {
-        ...item,
-        mode,
-        workspaceId,
-        workspaceName
-      };
-    });
-  }
+  _createUnpersistedSessionTree(sessionId, defaults) { return this.sessionService._createUnpersistedSessionTree(sessionId, defaults); }
+  getSessionMeta(sessionId) { return this.sessionService.getSessionMeta(sessionId); }
+  _getSessionState(sessionId, defaults) { return this.sessionService._getSessionState(sessionId, defaults); }
+  getOrCreateSession(sessionId) { return this.sessionService.getOrCreateSession(sessionId); }
+  createSession(cwd, opts) { return this.sessionService.createSession(cwd, opts); }
+  listSessions(limit, filter) { return this.sessionService.listSessions(limit, filter); }
+  searchMessages(query, options) { return this.sessionService.searchMessages(query, options); }
 
   /**
    * List persisted cross-session long-term memories.
@@ -1175,19 +443,33 @@ export class AgentRuntime {
     return this.memoryStore.list(options);
   }
 
+  discoverLocalModels() { return this.modelService.discoverLocalModels(); }
+
   /**
-   * Search persisted cross-session long-term memories.
+   * Search persisted cross-session long-term memories (hybrid lexical + semantic).
    * @param {string} query
-   * @param {{ category?: string, limit?: number }} [options]
+   * @param {{ category?: string, limit?: number, hybrid?: boolean }} [options]
    */
   async searchMemories(query, options = {}) {
     await this._ensureInitialized();
     if (!this.memoryStore) return [];
+    if (options.hybrid !== false && typeof this.memoryStore.searchHybrid === 'function') {
+      let queryEmbedding = null;
+      if (this.config?.embeddingModel && this.model instanceof ModelClient && (this.model.apiKey || isLoopbackBaseUrl(this.model.baseUrl))) {
+        const emb = await fetchRemoteEmbedding(query, {
+          baseUrl: this.model.baseUrl,
+          apiKey: this.model.apiKey,
+          model: this.config.embeddingModel
+        });
+        if (emb?.vector) queryEmbedding = emb.vector;
+      }
+      return this.memoryStore.searchHybrid(query, { ...options, queryEmbedding });
+    }
     return this.memoryStore.search(query, options);
   }
 
   /**
-   * Save or update a persistent long-term memory entry.
+   * Save or update a persistent long-term memory entry (and asynchronously embed if configured).
    * @param {{ key?: string, content: string, category?: string, tags?: string[], sourceSessionId?: string | null }} input
    */
   async saveMemory(input = {}) {
@@ -1197,10 +479,29 @@ export class AgentRuntime {
       err.statusCode = 501;
       throw err;
     }
-    return this.memoryStore.save({
+    const saved = this.memoryStore.save({
       ...input,
       sourceSessionId: input.sourceSessionId ?? this._lastActiveSessionId ?? null,
     });
+    if (
+      saved?.id &&
+      this.config?.embeddingModel &&
+      typeof this.memoryStore.saveEmbedding === 'function' &&
+      this.model instanceof ModelClient &&
+      (this.model.apiKey || isLoopbackBaseUrl(this.model.baseUrl))
+    ) {
+      const text = [saved.key, saved.content, saved.category, ...(saved.tags || [])].filter(Boolean).join(' ');
+      fetchRemoteEmbedding(text, {
+        baseUrl: this.model.baseUrl,
+        apiKey: this.model.apiKey,
+        model: this.config.embeddingModel
+      }).then((emb) => {
+        if (emb?.vector && !this._closed) {
+          this.memoryStore.saveEmbedding(saved.id, emb.vector, emb.model);
+        }
+      }).catch(() => {});
+    }
+    return saved;
   }
 
   /**
@@ -1217,402 +518,17 @@ export class AgentRuntime {
     return this.memoryStore.remove(idOrKey);
   }
 
-  /**
-   * Return formatted branch history for a session.
-   * @param {string} sessionId
-   * @returns {Promise<{ sessionId: string, history: Array<{ role: string, content: string, entryId: string, parentId: string | null, toolNames?: string[], isError?: boolean, timestamp?: number }>, leafId: string | null }>}
-   */
-  async getHistory(sessionId) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim();
-    if (id) {
-      const existing = this._sessions.get(id);
-      if (existing) {
-        return this._formatHistory(existing.tree);
-      }
-      const existsInStore = typeof this.sessionStore.exists === 'function'
-        ? await this.sessionStore.exists(id)
-        : null;
-      if (existsInStore === false) {
-        return this._formatHistory(this._createUnpersistedSessionTree(id));
-      }
-    }
-    const state = await this._getSessionState(sessionId);
-    return this._formatHistory(state.tree);
-  }
-
-  /**
-   * Return the full session tree snapshot.
-   * @param {string} sessionId
-   * @returns {Promise<{ sessionId: string, header: Object, leafId: string | null, entries: Array<Object> }>}
-   */
-  async getTree(sessionId) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim();
-    if (id) {
-      const existing = this._sessions.get(id);
-      if (existing) {
-        return existing.tree.getTree();
-      }
-      const existsInStore = typeof this.sessionStore.exists === 'function'
-        ? await this.sessionStore.exists(id)
-        : null;
-      if (existsInStore === false) {
-        return this._createUnpersistedSessionTree(id).getTree();
-      }
-    }
-    const state = await this._getSessionState(sessionId);
-    return state.tree.getTree();
-  }
-
-  /**
-   * Switch the active branch leaf of a session and persist the updated tree.
-   * @param {string} sessionId
-   * @param {string | null} leafId
-   */
-  async branchSession(sessionId, leafId) {
-    const state = await this._getSessionState(sessionId);
-    if (state.isStreaming) {
-      const err = new Error('Cannot switch branch while session is streaming.');
-      err.code = 'SESSION_BUSY';
-      err.statusCode = 409;
-      throw err;
-    }
-    state.tree.setLeaf(leafId);
-    state.agent = null;
-    await this.sessionStore.saveTree(state.tree);
-    return this._formatHistory(state.tree);
-  }
-
-  /**
-   * Fork a session branch at `entryId` into a new independent session.
-   * @param {string} sessionId
-   * @param {string | null} entryId
-   * @returns {Promise<{ sessionId: string, history: Array<any>, leafId: string | null }>}
-   */
-  async forkSession(sessionId, entryId) {
-    const state = await this._getSessionState(sessionId);
-    const newSessionId = randomUUID();
-    const forkedTree = state.tree.fork(entryId, newSessionId);
-    await this.sessionStore.saveTree(forkedTree);
-
-    this._sessions.set(newSessionId, {
-      sessionId: newSessionId,
-      tree: forkedTree,
-      agent: null,
-      controller: null,
-      isStreaming: false,
-      abortedByReset: false,
-      activeRunPromise: null,
-      persistChain: Promise.resolve(),
-      queueCounts: { steering: 0, followUp: 0 },
-      activatedToolNames: new Set(),
-      onEvent: null
-    });
-
-    if (this.extensionHost) {
-      await this.extensionHost.emitHook('session_start', {
-        sessionId: newSessionId,
-        tree: forkedTree,
-        isNew: false,
-        forkedFrom: sessionId
-      });
-    }
-
-    return this._formatHistory(forkedTree);
-  }
-
-  /**
-   * Compact older turns on the active branch into a `compaction` entry preserving recent tool pairs.
-   * @param {string} sessionId
-   * @param {{ keepRecent?: number, summary?: string, useLlm?: boolean }} [options]
-   * @returns {Promise<{ compacted: boolean, entry: Object | null, history: Array<any>, leafId: string | null, source: string, warning?: string }>}
-   */
-  async compactSession(sessionId, { keepRecent = 8, summary, useLlm = true } = {}) {
-    const state = await this._getSessionState(sessionId);
-    if (state.isStreaming) {
-      const err = new Error('Cannot compact while session is streaming.');
-      err.code = 'SESSION_BUSY';
-      err.statusCode = 409;
-      throw err;
-    }
-
-    const explicitSummary = typeof summary === 'string' && summary.trim() ? summary.trim() : undefined;
-    let finalSummary = explicitSummary;
-    let source = explicitSummary ? 'custom' : 'extractive';
-    let warning;
-
-    const leafBefore = state.tree.getLeafId();
-    if (!finalSummary) {
-      const slice = computeCompactionSlice(state.tree, keepRecent);
-      if (slice.hasSafeCut && slice.droppedMessages.length > 0) {
-        if (useLlm === false) {
-          finalSummary = buildExtractiveSummary(slice.droppedMessages, slice.previousSummary);
-          source = 'extractive';
-        } else {
-          const llmRes = await summarizeWithLlm({
-            model: this._wrapModelForUsage(this.model, {
-              sessionId: state.sessionId,
-              modelName: this.config.openAiModel,
-              source: 'compact'
-            }),
-            modelName: this.config.openAiModel,
-            droppedMessages: slice.droppedMessages,
-            previousSummary: slice.previousSummary
-          });
-          if (state.isStreaming || state.abortedByReset || state.tree.getLeafId() !== leafBefore) {
-            const err = new Error('Session changed while compaction summary was running.');
-            err.code = 'SESSION_BUSY';
-            err.statusCode = 409;
-            throw err;
-          }
-          finalSummary = llmRes.summary;
-          source = llmRes.source;
-          warning = llmRes.warning;
-        }
-      }
-    }
-
-    const entry = state.tree.compact({ keepRecent, summary: finalSummary });
-    if (entry) {
-      state.agent = null;
-      await this.sessionStore.appendEntry(state.sessionId, entry, { header: state.tree.getHeader() });
-      if (this.extensionHost) {
-        await this.extensionHost.emitHook('session_compact', {
-          sessionId: state.sessionId,
-          entry,
-          tree: state.tree
-        });
-      }
-    }
-
-    const { history, leafId } = this._formatHistory(state.tree);
-    return {
-      compacted: Boolean(entry),
-      entry,
-      history,
-      leafId,
-      source: entry ? source : 'none',
-      ...(entry && warning ? { warning } : {})
-    };
-  }
-
-  /**
-   * Manually rename a session, locking its title against automatic LLM updates.
-   * @param {string} sessionId
-   * @param {string} rawTitle
-   * @returns {Promise<{ ok: true, sessionId: string, title: string, titleSource: 'manual' }>}
-   */
-  async renameSession(sessionId, rawTitle) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim();
-    if (!id) {
-      const err = new Error('sessionId is required.');
-      err.statusCode = 400;
-      err.code = 'INVALID_SESSION_ID';
-      throw err;
-    }
-
-    const cleanTitle = normalizeManualTitle(rawTitle, 60);
-    if (!cleanTitle) {
-      const err = new Error('title must be a non-empty string.');
-      err.statusCode = 400;
-      err.code = 'INVALID_SESSION_TITLE';
-      throw err;
-    }
-
-    this._titleGenInFlight.get(id)?.abort();
-
-    const state = this._sessions.get(id);
-    if (state) {
-      state.tree.setTitle(cleanTitle, 'manual');
-      if (state.persistChain) {
-        await state.persistChain.catch(() => {});
-      }
-    }
-
-    const res = typeof this.sessionStore.updateTitle === 'function'
-      ? await this.sessionStore.updateTitle(id, cleanTitle, { source: 'manual', onlyIfAuto: false })
-      : { updated: false, reason: 'not_found' };
-
-    if (!res?.updated && res?.reason === 'not_found') {
-      const targetState = await this._getSessionState(id);
-      targetState.tree.setTitle(cleanTitle, 'manual');
-      await this.sessionStore.saveTree(targetState.tree);
-    }
-
-    const emitFn = this._activeSessionEmit.get(id);
-    if (typeof emitFn === 'function') {
-      try {
-        emitFn({ type: 'session_title', sessionId: id, title: cleanTitle, titleSource: 'manual' });
-      } catch {
-        // Ignore observer errors.
-      }
-    }
-
-    return { ok: true, sessionId: id, title: cleanTitle, titleSource: 'manual' };
-  }
-
-  /**
-   * Schedule non-blocking LLM session title summarization for sessions whose titleSource is still `'auto'`.
-   * Never throws or disrupts an active turn.
-   * @param {{ sessionId: string, state: SessionState, userText?: string, attachments?: Array<any> }} [params]
-   * @returns {Promise<void> | null}
-   */
-  _scheduleAutoSessionTitle({ sessionId, state, userText = '', attachments = [] } = {}) {
-    if (!this._autoTitleEnabled || this._closed) return null;
-    if (!sessionId || !state || state.abortedByReset) return null;
-    if (this._titleGenInFlight.has(sessionId)) return null;
-    if (state.tree?.getTitleSource?.() !== 'auto') return null;
-    if (!this.model || typeof this.model.stream !== 'function') return null;
-    if (
-      this.model instanceof ModelClient &&
-      !this.model.apiKey &&
-      !isLoopbackBaseUrl(this.model.baseUrl)
-    ) {
-      return null;
-    }
-
-    const fallbackAttachmentNames = Array.isArray(attachments)
-      ? attachments
-          .map((att) => (typeof att === 'string' ? att : att?.name || att?.fileName || ''))
-          .map((name) => String(name || '').trim())
-          .filter(Boolean)
-      : [];
-    const fallbackUserText = typeof userText === 'string' ? userText.trim() : String(userText ?? '').trim();
-
-    const extracted = extractFirstUserSummaryInput(state.tree) || { userText: '', attachmentNames: [] };
-    const extractedText = typeof extracted.userText === 'string' ? extracted.userText.trim() : '';
-    const extractedAttachments = Array.isArray(extracted.attachmentNames)
-      ? extracted.attachmentNames.map((name) => String(name || '').trim()).filter(Boolean)
-      : [];
-
-    const input = (extractedText || extractedAttachments.length > 0)
-      ? { userText: extractedText, attachmentNames: extractedAttachments }
-      : { userText: fallbackUserText, attachmentNames: fallbackAttachmentNames };
-
-    if (!input.userText && input.attachmentNames.length === 0) {
-      return null;
-    }
-
-    const titleController = new AbortController();
-    this._titleGenInFlight.set(sessionId, titleController);
-
-    /** @type {Promise<void>} */
-    let task;
-    task = (async () => {
-      await Promise.resolve();
-      try {
-        if (
-          this._closed ||
-          titleController.signal.aborted ||
-          state.abortedByReset ||
-          state.tree?.getTitleSource?.() !== 'auto'
-        ) {
-          return;
-        }
-
-        const generated = await generateSessionTitle({
-          model: this.model,
-          userText: input.userText,
-          attachmentNames: input.attachmentNames,
-          signal: titleController.signal,
-          timeoutMs: 15000
-        });
-
-        if (
-          !generated ||
-          this._closed ||
-          titleController.signal.aborted ||
-          state.abortedByReset ||
-          state.tree?.getTitleSource?.() !== 'auto'
-        ) {
-          return;
-        }
-
-        if (state.persistChain) {
-          await state.persistChain.catch(() => {});
-        }
-
-        if (
-          this._closed ||
-          titleController.signal.aborted ||
-          state.abortedByReset ||
-          state.tree?.getTitleSource?.() !== 'auto'
-        ) {
-          return;
-        }
-
-        const res = typeof this.sessionStore.updateTitle === 'function'
-          ? await this.sessionStore.updateTitle(sessionId, generated, { source: 'llm', onlyIfAuto: true })
-          : null;
-
-        if (
-          res?.updated &&
-          !this._closed &&
-          !titleController.signal.aborted &&
-          !state.abortedByReset &&
-          state.tree?.getTitleSource?.() === 'auto'
-        ) {
-          const finalTitle = typeof res.title === 'string' && res.title ? res.title : generated;
-          state.tree.setTitle(finalTitle, 'llm');
-          const emitFn = this._activeSessionEmit.get(sessionId);
-          if (typeof emitFn === 'function') {
-            try {
-              emitFn({ type: 'session_title', sessionId, title: finalTitle, titleSource: 'llm' });
-            } catch {
-              // Ignore observer errors.
-            }
-          }
-        }
-      } catch {
-        // Swallow all errors silently — auto-title must never crash a turn.
-      } finally {
-        if (this._titleGenInFlight.get(sessionId) === titleController) {
-          this._titleGenInFlight.delete(sessionId);
-        }
-        this._pendingTitleTasks.delete(task);
-      }
-    })();
-
-    this._pendingTitleTasks.add(task);
-    return task;
-  }
-
-  /**
-   * Clear a session from storage and evict its in-memory state.
-   * @param {string} sessionId
-   * @returns {Promise<{ ok: true }>}
-   */
-  async resetSession(sessionId) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim();
-    if (!id) return { ok: true };
-
-    this._titleGenInFlight.get(id)?.abort();
-    this.permissionManager.cancelSessionPending(id);
-    this.permissionManager.clearSessionApprovals(id);
-    this._sessionTraces.delete(id);
-
-    const state = this._sessions.get(id);
-    if (state) {
-      state.abortedByReset = true;
-      if (state.isStreaming) {
-        state.controller?.abort(new DOMException('Session reset', 'AbortError'));
-        state.agent?.abort();
-      }
-      const pending = [state.activeRunPromise, state.persistChain].filter(Boolean);
-      if (pending.length > 0) {
-        await Promise.allSettled(pending);
-      }
-      if (this._sessions.get(id) === state) {
-        this._sessions.delete(id);
-      }
-    }
-
-    await this.sessionStore.clearSession(id);
-    return { ok: true };
-  }
+  getHistory(sessionId) { return this.sessionService.getHistory(sessionId); }
+  getTree(sessionId) { return this.sessionService.getTree(sessionId); }
+  branchSession(sessionId, leafId) { return this.sessionService.branchSession(sessionId, leafId); }
+  forkSession(sessionId, entryId) { return this.sessionService.forkSession(sessionId, entryId); }
+  compactSession(sessionId, options) { return this.sessionService.compactSession(sessionId, options); }
+  renameSession(sessionId, rawTitle) { return this.sessionService.renameSession(sessionId, rawTitle); }
+  _scheduleAutoSessionTitle(params) { return this.sessionService._scheduleAutoSessionTitle(params); }
+  updateSessionMeta(sessionId, patch) { return this.sessionService.updateSessionMeta(sessionId, patch); }
+  deleteSession(sessionId, options) { return this.sessionService.deleteSession(sessionId, options); }
+  exportSession(sessionId, options) { return this.sessionService.exportSession(sessionId, options); }
+  resetSession(sessionId) { return this.sessionService.resetSession(sessionId); }
 
   /**
    * Non-streaming chat convenience wrapping `runStream`.
@@ -1686,43 +602,7 @@ export class AgentRuntime {
     return { ok: true, queued: 'followUp', counts };
   }
 
-  _wrapModelForUsage(baseModel, { sessionId, modelName, source }) {
-    if (!baseModel || typeof baseModel.stream !== 'function') return baseModel;
-    const tracker = this.usageTracker;
-    const startedAt = performance.now();
-    let recorded = false;
-    const record = (usage) => {
-      if (recorded || !usage || typeof usage !== 'object') return;
-      recorded = true;
-      try {
-        tracker.recordUsage({
-          sessionId: sessionId || this._lastActiveSessionId || 'default',
-          model: modelName || baseModel.model || this.config.openAiModel,
-          usage,
-          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-          source
-        });
-      } catch (err) {
-        console.warn(`[runtime] Failed to record ${source} usage: ${err?.message || err}`);
-      }
-    };
-    return {
-      stream: async function* (opts = {}) {
-        const inner = baseModel.stream(opts);
-        for await (const ev of inner) {
-          if (ev?.type === 'usage' && ev.usage && typeof ev.usage === 'object') {
-            record(ev.usage);
-          } else if (ev?.type === 'done') {
-            const doneUsage = ev.usage ?? ev.message?.usage;
-            if (doneUsage && typeof doneUsage === 'object') {
-              record(doneUsage);
-            }
-          }
-          yield ev;
-        }
-      }
-    };
-  }
+  _wrapModelForUsage(baseModel, meta) { return this.modelService._wrapModelForUsage(baseModel, meta); }
 
   /**
    * Classify whether a mid-stream user message should interrupt remaining tool calls (`steering`)
@@ -2305,51 +1185,10 @@ export class AgentRuntime {
     }
   }
 
-  async getUsageSummary(opts = {}) {
-    await this._ensureInitialized();
-    return this.usageTracker.getUsageSummary(opts);
-  }
-
-  async listModelMeta() {
-    await this._ensureInitialized();
-    return this.usageTracker.listModelMeta();
-  }
-
-  async setModelMeta(model, patch) {
-    await this._ensureInitialized();
-    try {
-      return this.usageTracker.setModelMeta(model, patch);
-    } catch (err) {
-      if (err instanceof TypeError || err instanceof RangeError) {
-        err.statusCode = 400;
-        err.code = 'INVALID_MODEL_META';
-      }
-      throw err;
-    }
-  }
-
-  async getRepoMap(opts = {}) {
-    await this._ensureInitialized();
-    try {
-      return await buildRepoMap({
-        workspaceRoot: this.workspaceRoot,
-        lspManager: this.lspManager,
-        subpath: typeof opts?.subpath === 'string' ? opts.subpath : '',
-        focusQuery: typeof opts?.focusQuery === 'string' ? opts.focusQuery : '',
-        ...(opts?.maxTokens !== undefined && opts?.maxTokens !== '' ? { maxTokens: Number(opts.maxTokens) } : {}),
-        ...(opts?.maxFiles !== undefined && opts?.maxFiles !== '' ? { maxFiles: Number(opts.maxFiles) } : {})
-      });
-    } catch (error) {
-      if (
-        !error?.statusCode &&
-        (error?.code === 'PATH_TRAVERSAL' || /escapes workspace root|null byte/i.test(String(error?.message || '')))
-      ) {
-        error.code = 'PATH_TRAVERSAL';
-        error.statusCode = 403;
-      }
-      throw error;
-    }
-  }
+  getUsageSummary(opts) { return this.modelService.getUsageSummary(opts); }
+  listModelMeta() { return this.modelService.listModelMeta(); }
+  setModelMeta(model, patch) { return this.modelService.setModelMeta(model, patch); }
+  getRepoMap(opts) { return this.toolRuntime.getRepoMap(opts); }
 
   async listWorktrees({ repoRoot } = {}) {
     await this._ensureInitialized();
@@ -2516,16 +1355,7 @@ export class AgentRuntime {
     }
   }
 
-  async setFallbackChain(profileIds) {
-    await this._ensureInitialized();
-    try {
-      return this.automationManager.setFallbackChain(profileIds);
-    } catch (err) {
-      err.statusCode = 400;
-      err.code = err.code || 'INVALID_FALLBACK_CHAIN';
-      throw err;
-    }
-  }
+  setFallbackChain(profileIds) { return this.modelService.setFallbackChain(profileIds); }
 
   async _handleScheduledTask(task) {
     if (this._closed) {
@@ -2640,314 +1470,17 @@ export class AgentRuntime {
     writeMetaJson(this.dbHandle, key, value);
   }
 
-  _applyModelConnection({ baseUrl, model, thinkingLevel, apiKey, apiProtocol } = {}) {
-    if (baseUrl !== undefined) {
-      const normalized = normalizeBaseUrl(baseUrl);
-      this.config.openAiBaseUrl = normalized;
-      if (typeof this.model?.setBaseUrl === 'function') {
-        this.model.setBaseUrl(normalized);
-      }
-    }
-    if (model !== undefined) {
-      const nextModel = String(model ?? '').trim();
-      if (!nextModel) {
-        const err = new Error('Model name must not be empty.');
-        err.code = 'INVALID_MODEL';
-        err.statusCode = 400;
-        throw err;
-      }
-      this.config.openAiModel = nextModel;
-      this._customModels.add(nextModel);
-      if (typeof this.model?.setModel === 'function') {
-        this.model.setModel(nextModel);
-      }
-    }
-    if (thinkingLevel !== undefined) {
-      const nextLevel = String(thinkingLevel ?? '').trim().toLowerCase();
-      if (!VALID_THINKING_LEVELS.has(nextLevel)) {
-        const err = new Error(`Invalid thinkingLevel: ${thinkingLevel}. Must be one of ${[...VALID_THINKING_LEVELS].join(', ')}.`);
-        err.code = 'INVALID_THINKING_LEVEL';
-        err.statusCode = 400;
-        throw err;
-      }
-      this.thinkingLevel = nextLevel;
-      if (typeof this.model?.setReasoningEffort === 'function') {
-        this.model.setReasoningEffort(nextLevel);
-      }
-    }
-    if (apiKey !== undefined) {
-      const nextKey = String(apiKey ?? '').trim();
-      this.config.openAiApiKey = nextKey;
-      if (typeof this.model?.setApiKey === 'function') {
-        this.model.setApiKey(nextKey);
-      }
-    }
-    if (apiProtocol !== undefined) {
-      if (apiProtocol !== 'chat_completions' && apiProtocol !== 'responses') {
-        const err = new Error('apiProtocol must be "chat_completions" or "responses".');
-        err.code = 'INVALID_API_PROTOCOL_SETTING';
-        err.statusCode = 400;
-        throw err;
-      }
-      this._apiProtocol = apiProtocol;
-    }
-    if (this.model && typeof this.model === 'object' && ('apiProtocol' in this.model || apiProtocol !== undefined)) {
-      this.model.apiProtocol = this._apiProtocol;
-    }
-  }
-
-  _loadPersistedModelState() {
-    const savedProfiles = this._readMetaJson(META_MODEL_PROFILES_KEY, []);
-    this._modelProfiles = parsePersistedModelProfiles(savedProfiles);
-
-    const saved = this._readMetaJson(META_MODEL_SETTINGS_KEY, null);
-    if (!saved || typeof saved !== 'object') return;
-    if (Array.isArray(saved.customModels)) {
-      for (const m of saved.customModels) {
-        if (typeof m === 'string' && m.trim()) this._customModels.add(m.trim());
-      }
-    }
-    if (typeof saved.activeProfileId === 'string' && this._modelProfiles.some((p) => p.id === saved.activeProfileId)) {
-      this._activeProfileId = saved.activeProfileId;
-    }
-
-    try {
-      const patch = {};
-      if (typeof saved.baseUrl === 'string' && saved.baseUrl.trim()) patch.baseUrl = saved.baseUrl;
-      if (typeof saved.model === 'string' && saved.model.trim()) patch.model = saved.model;
-      if (typeof saved.thinkingLevel === 'string' && VALID_THINKING_LEVELS.has(saved.thinkingLevel)) {
-        patch.thinkingLevel = saved.thinkingLevel;
-      }
-      if (saved.hasCustomApiKey && typeof saved.apiKey === 'string') {
-        patch.apiKey = openSecret(saved.apiKey);
-      } else if (patch.baseUrl && urlOriginKey(patch.baseUrl) !== urlOriginKey(this._envBaseUrl)) {
-        const activeProfile = this._activeProfileId
-          ? this._modelProfiles.find((p) => p.id === this._activeProfileId)
-          : null;
-        patch.apiKey = activeProfile?.apiKey || '';
-      }
-      if (Object.keys(patch).length > 0) {
-        this._applyModelConnection(patch);
-      }
-    } catch (err) {
-      console.warn(`[runtime] Failed to restore persisted model settings: ${err?.message || err}`);
-    }
-  }
-
-  _persistModelSettings() {
-    const usesCustomKey = this.config.openAiApiKey !== this._envApiKey;
-    this._writeMetaJson(META_MODEL_SETTINGS_KEY, {
-      baseUrl: this.config.openAiBaseUrl,
-      model: this.config.openAiModel,
-      thinkingLevel: this.thinkingLevel,
-      hasCustomApiKey: usesCustomKey,
-      ...(usesCustomKey ? { apiKey: sealSecret(this.config.openAiApiKey) } : {}),
-      activeProfileId: this._activeProfileId,
-      customModels: [...this._customModels].slice(-50),
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
-  _persistModelProfiles() {
-    this._writeMetaJson(
-      META_MODEL_PROFILES_KEY,
-      this._modelProfiles.map((p) => ({
-        ...p,
-        apiKey: sealSecret(p.apiKey),
-      }))
-    );
-  }
-
-  /**
-   * Return current model, endpoint, thinking-level settings, and saved provider profiles.
-   * Never exposes raw API keys over HTTP.
-   */
-  getModelSettings() {
-    const envModels = String(process.env.OPENAI_MODELS || '')
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const availableModels = [];
-    for (const candidate of [
-      this.config.openAiModel,
-      ...this._modelProfiles.map((p) => p.model),
-      ...envModels,
-      ...this._customModels,
-    ]) {
-      const trimmed = String(candidate || '').trim();
-      if (trimmed && !availableModels.includes(trimmed)) {
-        availableModels.push(trimmed);
-      }
-    }
-    const activeKey = this.config.openAiApiKey || '';
-    const modelMeta = this.usageTracker.getModelMeta(this.config.openAiModel);
-    return {
-      model: this.config.openAiModel,
-      contextWindowTokens: modelMeta.contextWindowTokens,
-      availableModels,
-      thinkingLevel: this.thinkingLevel,
-      baseUrl: this.config.openAiBaseUrl,
-      hasApiKey: Boolean(activeKey),
-      apiKeyMasked: maskApiKey(activeKey),
-      activeProfileId: this._activeProfileId,
-      profiles: this._modelProfiles.map(sanitizeProfilePublic),
-      modelMeta,
-      modelsMeta: this.usageTracker.listModelMeta(),
-    };
-  }
-
-  /**
-   * Update active model, Base URL, API Key, and/or thinking intensity level live and persist in SQLite.
-   * When switching to a different origin without specifying `apiKey`, does NOT silently leak the old key
-   * unless `useCurrentKey: true` is explicitly passed.
-   */
-  updateModelSettings(patch = {}) {
-    const nextPatch = {};
-    const prevOrigin = urlOriginKey(this.config.openAiBaseUrl);
-    let originChanged = false;
-
-    if (patch.baseUrl !== undefined) {
-      nextPatch.baseUrl = normalizeBaseUrl(patch.baseUrl);
-      originChanged = urlOriginKey(nextPatch.baseUrl) !== prevOrigin;
-    }
-    if (patch.model !== undefined) {
-      if (typeof patch.model !== 'string' || !patch.model.trim()) {
-        const err = new Error('Model name must be a non-empty string.');
-        err.code = 'INVALID_MODEL';
-        err.statusCode = 400;
-        throw err;
-      }
-      nextPatch.model = patch.model.trim();
-    }
-    if (patch.thinkingLevel !== undefined) {
-      const nextLevel = typeof patch.thinkingLevel === 'string'
-        ? patch.thinkingLevel.trim().toLowerCase()
-        : '';
-      if (!VALID_THINKING_LEVELS.has(nextLevel)) {
-        const err = new Error(`Invalid thinkingLevel: ${patch.thinkingLevel}. Must be one of ${[...VALID_THINKING_LEVELS].join(', ')}.`);
-        err.code = 'INVALID_THINKING_LEVEL';
-        err.statusCode = 400;
-        throw err;
-      }
-      nextPatch.thinkingLevel = nextLevel;
-    }
-
-    if (patch.clearApiKey === true) {
-      nextPatch.apiKey = '';
-    } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
-      nextPatch.apiKey = patch.apiKey.trim();
-    } else if (originChanged && !patch.useCurrentKey) {
-      nextPatch.apiKey = urlOriginKey(nextPatch.baseUrl) === urlOriginKey(this._envBaseUrl)
-        ? this._envApiKey
-        : '';
-    }
-
-    if (originChanged || nextPatch.model !== undefined) {
-      const matching = this._modelProfiles.find(
-        (p) =>
-          urlOriginKey(p.baseUrl) === urlOriginKey(nextPatch.baseUrl ?? this.config.openAiBaseUrl) &&
-          p.model === (nextPatch.model ?? this.config.openAiModel)
-      );
-      this._activeProfileId = matching ? matching.id : null;
-    }
-
-    this._applyModelConnection(nextPatch);
-    this._persistModelSettings();
-    return this.getModelSettings();
-  }
-
-  /**
-   * Save (create or update) a named Base URL + Model + optional API Key profile.
-   */
-  saveModelProfile(input = {}) {
-    const existingIdx = input.id ? this._modelProfiles.findIndex((p) => p.id === String(input.id)) : -1;
-    const prev = existingIdx >= 0 ? this._modelProfiles[existingIdx] : null;
-    const profile = buildModelProfileRecord({
-      input,
-      existingProfile: prev,
-      currentBaseUrl: this.config.openAiBaseUrl,
-      currentApiKey: this.config.openAiApiKey,
-      envBaseUrl: this._envBaseUrl,
-      envApiKey: this._envApiKey
-    });
-
-    if (existingIdx >= 0) {
-      this._modelProfiles[existingIdx] = profile;
-    } else {
-      this._modelProfiles.unshift(profile);
-    }
-    this._customModels.add(profile.model);
-    this._persistModelProfiles();
-
-    if (input.activate === true) {
-      this._activeProfileId = profile.id;
-      this._applyModelConnection({ baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey });
-      this._persistModelSettings();
-    }
-
-    return {
-      profile: sanitizeProfilePublic(profile),
-      ...this.getModelSettings(),
-    };
-  }
-
-  /**
-   * Activate a saved profile by ID.
-   */
-  activateModelProfile(id) {
-    const profile = this._modelProfiles.find((p) => p.id === String(id || ''));
-    if (!profile) {
-      const err = new Error('Model profile not found');
-      err.statusCode = 404;
-      throw err;
-    }
-    const effectiveKey = profile.apiKey
-      ? profile.apiKey
-      : (urlOriginKey(profile.baseUrl) === urlOriginKey(this._envBaseUrl) ? this._envApiKey : '');
-    this._activeProfileId = profile.id;
-    this._applyModelConnection({
-      baseUrl: profile.baseUrl,
-      model: profile.model,
-      apiKey: effectiveKey,
-    });
-    this._persistModelSettings();
-    return this.getModelSettings();
-  }
-
-  /**
-   * Delete a saved profile by ID.
-   */
-  deleteModelProfile(id) {
-    const target = String(id || '');
-    const idx = this._modelProfiles.findIndex((p) => p.id === target);
-    if (idx === -1) {
-      const err = new Error('Model profile not found');
-      err.statusCode = 404;
-      throw err;
-    }
-    this._modelProfiles.splice(idx, 1);
-    if (this._activeProfileId === target) {
-      this._activeProfileId = null;
-      this._persistModelSettings();
-    }
-    this._persistModelProfiles();
-    return this.getModelSettings();
-  }
-
-  /**
-   * Probe an OpenAI-compatible endpoint (`GET <baseUrl>/models`) with an 8s timeout.
-   */
-  async testModelConnection({ baseUrl, apiKey, useCurrentKey = false } = {}) {
-    return probeModelConnection({
-      baseUrl,
-      apiKey,
-      useCurrentKey,
-      currentBaseUrl: this.config.openAiBaseUrl,
-      currentApiKey: this.config.openAiApiKey,
-      envBaseUrl: this._envBaseUrl,
-      envApiKey: this._envApiKey
-    });
-  }
+  // --- Model connection & profile facades (delegated to this.modelService) ---
+  _applyModelConnection(opts) { return this.modelService._applyModelConnection(opts); }
+  _loadPersistedModelState() { return this.modelService._loadPersistedModelState(); }
+  _persistModelSettings() { return this.modelService._persistModelSettings(); }
+  _persistModelProfiles() { return this.modelService._persistModelProfiles(); }
+  getModelSettings() { return this.modelService.getModelSettings(); }
+  updateModelSettings(patch) { return this.modelService.updateModelSettings(patch); }
+  saveModelProfile(input) { return this.modelService.saveModelProfile(input); }
+  activateModelProfile(id) { return this.modelService.activateModelProfile(id); }
+  deleteModelProfile(id) { return this.modelService.deleteModelProfile(id); }
+  testModelConnection(opts) { return this.modelService.testModelConnection(opts); }
 
   _loadPersistedWorkspaceState() {
     let saved = [];
@@ -3372,6 +1905,12 @@ export class AgentRuntime {
     };
   }
 
+  resolveModelForRole(role, explicitProfileId) { return this.modelService.resolveModelForRole(role, explicitProfileId); }
+  listExtensions() { return this.toolRuntime.listExtensions(); }
+  setExtensionEnabled(id, enabled) { return this.toolRuntime.setExtensionEnabled(id, enabled); }
+  listActiveSubagents() { return this.toolRuntime.listActiveSubagents(); }
+  abortSubagent(subagentId) { return this.toolRuntime.abortSubagent(subagentId); }
+
   _loadPersistedRuntimeSettings() {
     const saved = this._readMetaJson(META_RUNTIME_SETTINGS_KEY, null);
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
@@ -3384,7 +1923,7 @@ export class AgentRuntime {
     if (typeof saved.deferredToolsEnabled === 'boolean') {
       this._deferredToolsEnabled = saved.deferredToolsEnabled;
     }
-    if (saved.apiProtocol === 'chat_completions' || saved.apiProtocol === 'responses') {
+    if (['chat_completions', 'responses', 'anthropic_messages', 'gemini_native'].includes(saved.apiProtocol)) {
       this._apiProtocol = saved.apiProtocol;
       this._applyModelConnection({ apiProtocol: this._apiProtocol });
     }
@@ -3395,6 +1934,24 @@ export class AgentRuntime {
         this._execPolicyRules = [];
       }
     }
+    if (saved.modelRouting && typeof saved.modelRouting === 'object') {
+      const cleanId = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : null);
+      this._modelRouting = {
+        researchProfileId: cleanId(saved.modelRouting.researchProfileId),
+        workerProfileId: cleanId(saved.modelRouting.workerProfileId),
+        utilityProfileId: cleanId(saved.modelRouting.utilityProfileId)
+      };
+    }
+    if (saved.dockerSandbox && typeof saved.dockerSandbox === 'object') {
+      this._dockerSandbox = {
+        enabled: Boolean(saved.dockerSandbox.enabled),
+        image: typeof saved.dockerSandbox.image === 'string' && saved.dockerSandbox.image.trim()
+          ? saved.dockerSandbox.image.trim()
+          : 'node:22-slim',
+        networkDisabled: saved.dockerSandbox.networkDisabled !== false,
+        readOnlyRoot: saved.dockerSandbox.readOnlyRoot === true
+      };
+    }
   }
 
   _persistRuntimeSettings() {
@@ -3403,6 +1960,8 @@ export class AgentRuntime {
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
       apiProtocol: this._apiProtocol,
       execPolicyRules: this._execPolicyRules,
+      modelRouting: this._modelRouting,
+      dockerSandbox: this._dockerSandbox,
       updatedAt: new Date().toISOString()
     });
   }
@@ -3413,7 +1972,9 @@ export class AgentRuntime {
       maxToolRounds: this.config.maxToolRounds,
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
       apiProtocol: this._apiProtocol,
-      execPolicyRules: this.permissionManager.getExecPolicyRules()
+      execPolicyRules: this.permissionManager.getExecPolicyRules(),
+      modelRouting: { ...this._modelRouting },
+      dockerSandbox: { ...this._dockerSandbox }
     };
   }
 
@@ -3426,13 +1987,17 @@ export class AgentRuntime {
       apiProtocol: nextApiProtocol,
       apiProtocolChanged,
       execPolicyRules: nextExecPolicyRules,
-      execPolicyRulesChanged
+      execPolicyRulesChanged,
+      modelRouting: nextRouting,
+      dockerSandbox: nextDocker
     } = applyRuntimeSettingsPatch(
       {
         maxToolRounds: this.config.maxToolRounds,
         deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
         apiProtocol: this._apiProtocol,
-        execPolicyRules: this.permissionManager.getExecPolicyRules()
+        execPolicyRules: this.permissionManager.getExecPolicyRules(),
+        modelRouting: this._modelRouting,
+        dockerSandbox: this._dockerSandbox
       },
       patch
     );
@@ -3440,6 +2005,8 @@ export class AgentRuntime {
     this.config.maxToolRounds = nextMaxToolRounds;
     this._deferredToolsEnabled = nextDeferred;
     this._apiProtocol = nextApiProtocol;
+    this._modelRouting = nextRouting;
+    this._dockerSandbox = nextDocker;
     if (apiProtocolChanged) {
       this._applyModelConnection({ apiProtocol: nextApiProtocol });
     }
@@ -3459,7 +2026,9 @@ export class AgentRuntime {
       maxToolRounds: this.config.maxToolRounds,
       deferredToolsEnabled: Boolean(this._deferredToolsEnabled),
       apiProtocol: this._apiProtocol,
-      execPolicyRules: this.permissionManager.getExecPolicyRules()
+      execPolicyRules: this.permissionManager.getExecPolicyRules(),
+      modelRouting: { ...this._modelRouting },
+      dockerSandbox: { ...this._dockerSandbox }
     };
   }
 
@@ -3477,70 +2046,7 @@ export class AgentRuntime {
     return clearTracesInMap(this._sessionTraces, sessionId);
   }
 
-  async getContextBreakdown(sessionId) {
-    await this._ensureInitialized();
-    const id = String(sessionId || '').trim() || 'default';
-    let tree;
-    let activatedNames = null;
-    const existing = this._sessions.get(id);
-    if (existing) {
-      tree = existing.tree;
-      activatedNames = existing.activatedToolNames || null;
-    } else {
-      const existsInStore = typeof this.sessionStore.exists === 'function'
-        ? await this.sessionStore.exists(id)
-        : null;
-      tree = existsInStore === false
-        ? this._createUnpersistedSessionTree(id)
-        : await this.sessionStore.load(id);
-    }
-
-    const header = tree.getHeader?.() || {};
-    const sessionMode = header.mode === 'chat' ? 'chat' : 'project';
-    const modelMeta = this.usageTracker.getModelMeta(this.config.openAiModel);
-    const contextWindowTokens = Number(modelMeta?.contextWindowTokens ?? this.config.contextWindowTokens) || 128000;
-
-    const rawPrompt = sessionMode === 'chat' ? this._chatSystemPrompt : this.systemPrompt;
-    const memoryBlockText = this.memoryStore ? formatMemoriesPromptSection(this.memoryStore) : '';
-    const contextFilesText = sessionMode === 'chat'
-      ? ''
-      : this.contextFiles.map((f) => String(f?.content || '')).filter(Boolean).join('\n\n');
-
-    let activeToolsList = [];
-    let deferredToolsList = [];
-    if (sessionMode === 'chat') {
-      activeToolsList = this._chatHookedTools;
-      deferredToolsList = [];
-    } else {
-      const baseActive = this._activeProjectHookedTools.length > 0
-        ? this._activeProjectHookedTools
-        : this._hookedTools;
-      const activeNameSet = new Set(baseActive.map((t) => t.name));
-      activeToolsList = [...baseActive];
-      if (activatedNames && activatedNames.size > 0) {
-        for (const name of activatedNames) {
-          if (activeNameSet.has(name)) continue;
-          const tool = this._hookedToolMap.get(name);
-          if (tool) {
-            activeNameSet.add(name);
-            activeToolsList.push(tool);
-          }
-        }
-      }
-      deferredToolsList = this._deferredTools.filter((t) => !activeNameSet.has(t.name));
-    }
-
-    return calculateContextBreakdown({
-      sessionId: id,
-      tree,
-      contextWindowTokens,
-      rawPrompt,
-      memoryBlockText,
-      contextFilesText,
-      activeToolsList,
-      deferredToolsList
-    });
-  }
+  getContextBreakdown(sessionId) { return this.sessionService.getContextBreakdown(sessionId); }
 
   /**
    * Return current runtime status summary.
@@ -3623,6 +2129,7 @@ export class AgentRuntime {
 
     this.permissionManager.cancelSessionPending();
     this.automationManager?.stopScheduler?.();
+    this.terminalSessions?.closeAll?.();
 
     if (this._initPromise) {
       try {
@@ -3663,6 +2170,11 @@ export class AgentRuntime {
       await this.processManager.shutdownAll();
     } catch (error) {
       console.warn(`[runtime] Error shutting down processes: ${error?.message || error}`);
+    }
+    try {
+      this.bestOfNManager?.close?.();
+    } catch {
+      // Ignore Best-of-N cleanup errors during shutdown.
     }
     try {
       await this.mcpManager.disconnectAll();

@@ -1,6 +1,69 @@
 // Integrated bottom terminal drawer controller (strictly XSS-safe DOM rendering).
-import { execTerminal } from './api.js';
+import {
+  execTerminal,
+  createTerminalSession,
+  sendTerminalInput,
+  killTerminalSession,
+} from './api.js';
 import { formatMs, getState, setState, showToast, subscribe } from './state.js';
+
+const ANSI_FG_COLORS = Object.freeze({
+  30: '#4e5563', 31: '#f47067', 32: '#57ab5a', 33: '#c69026',
+  34: '#539bf5', 35: '#b083f0', 36: '#39c5cf', 37: '#cdd9e5',
+  90: '#768390', 91: '#ff938a', 92: '#6bc46d', 93: '#daaa3f',
+  94: '#6cb6ff', 95: '#dcbdfb', 96: '#56d4dd', 97: '#ffffff',
+});
+
+/**
+ * Render ANSI SGR-colored text into a strictly XSS-safe DocumentFragment (zero innerHTML).
+ * @param {string} input
+ * @returns {DocumentFragment}
+ */
+export function renderAnsiToFragment(input) {
+  const frag = document.createDocumentFragment();
+  const raw = String(input ?? '').replace(/\r\n/g, '\n');
+  const sgrRe = /\x1b\[([0-9;]*)m/g;
+  let lastIndex = 0;
+  let color = '';
+  let bold = false;
+  let dim = false;
+
+  const pushText = (chunk) => {
+    const cleaned = stripAnsi(chunk);
+    if (!cleaned) return;
+    if (!color && !bold && !dim) {
+      frag.appendChild(document.createTextNode(cleaned));
+      return;
+    }
+    const span = document.createElement('span');
+    if (color) span.style.color = color;
+    if (bold) span.style.fontWeight = '600';
+    if (dim) span.style.opacity = '0.72';
+    span.textContent = cleaned;
+    frag.appendChild(span);
+  };
+
+  let match;
+  while ((match = sgrRe.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      pushText(raw.slice(lastIndex, match.index));
+    }
+    const codes = (match[1] || '0').split(';').map((c) => Number(c) || 0);
+    for (const code of codes) {
+      if (code === 0) { color = ''; bold = false; dim = false; }
+      else if (code === 1) bold = true;
+      else if (code === 2) dim = true;
+      else if (code === 22) { bold = false; dim = false; }
+      else if (code === 39) color = '';
+      else if (ANSI_FG_COLORS[code]) color = ANSI_FG_COLORS[code];
+    }
+    lastIndex = sgrRe.lastIndex;
+  }
+  if (lastIndex < raw.length) {
+    pushText(raw.slice(lastIndex));
+  }
+  return frag;
+}
 
 const HISTORY_STORAGE_KEY = 'js-agent-terminal-history';
 const MAX_HISTORY_ITEMS = 50;
@@ -312,10 +375,14 @@ export function initTerminal() {
     }
 
     if (stdout) {
-      body.appendChild(createEl('div', 'term-stdout', stdout));
+      const outEl = createEl('div', 'term-stdout');
+      outEl.appendChild(renderAnsiToFragment(result.stdout || ''));
+      body.appendChild(outEl);
     }
     if (stderr) {
-      body.appendChild(createEl('div', 'term-stderr', stderr));
+      const errEl = createEl('div', 'term-stderr');
+      errEl.appendChild(renderAnsiToFragment(result.stderr || ''));
+      body.appendChild(errEl);
     }
     if (!stdout && !stderr && !aborted) {
       body.appendChild(createEl('div', 'term-meta', '(无输出)'));
@@ -447,11 +514,103 @@ export function initTerminal() {
     });
   }
 
+  // Live persistent shell / optional PTY streaming mode
+  let liveSessionId = null;
+  let liveEventSource = null;
+  let liveOutputPre = null;
+  const actionsWrap = drawer?.querySelector('.terminal-actions');
+  let liveToggleBtn = null;
+
+  const stopLiveSession = async (quiet = false) => {
+    if (liveEventSource) {
+      try { liveEventSource.close(); } catch {}
+      liveEventSource = null;
+    }
+    const oldId = liveSessionId;
+    liveSessionId = null;
+    liveOutputPre = null;
+    if (liveToggleBtn) {
+      liveToggleBtn.classList.remove('is-active');
+      liveToggleBtn.textContent = '常驻 Shell';
+    }
+    if (oldId) {
+      await killTerminalSession(oldId).catch(() => {});
+      if (!quiet) showToast('已关闭常驻终端会话', 'info', 1600);
+    }
+  };
+
+  const startLiveSession = async () => {
+    try {
+      const res = await createTerminalSession({ cols: 100, rows: 28 });
+      const sess = res?.session;
+      if (!sess?.sessionId) throw new Error('未能创建终端会话');
+      liveSessionId = sess.sessionId;
+      clearWelcome();
+      const banner = createEl(
+        'div',
+        'term-meta term-ws-divider',
+        `── 常驻终端已连接（${sess.isPty ? 'PTY' : '交互 Shell'} · ${sess.shell}）──`
+      );
+      liveOutputPre = createEl('div', 'term-stdout term-live-stream');
+      outputEl?.append(banner, liveOutputPre);
+      scrollToBottom();
+      if (liveToggleBtn) {
+        liveToggleBtn.classList.add('is-active');
+        liveToggleBtn.textContent = sess.isPty ? 'PTY 在线' : 'Shell 在线';
+      }
+      if (typeof EventSource === 'function') {
+        liveEventSource = new EventSource(`/api/terminal/sessions/${encodeURIComponent(liveSessionId)}/stream`);
+        liveEventSource.onmessage = (ev) => {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload.type === 'ready' && payload.buffer && liveOutputPre) {
+              liveOutputPre.appendChild(renderAnsiToFragment(payload.buffer));
+              scrollToBottom();
+            } else if (payload.type === 'data' && payload.data && liveOutputPre) {
+              liveOutputPre.appendChild(renderAnsiToFragment(payload.data));
+              scrollToBottom();
+            } else if (payload.type === 'exit') {
+              outputEl?.appendChild(createEl('div', 'term-meta', `── 会话已退出 (code ${payload.exitCode ?? 0}) ──`));
+              void stopLiveSession(true);
+            }
+          } catch {}
+        };
+      }
+      showToast(`已启动常驻终端（${sess.isPty ? 'PTY' : '交互 Shell'}）`, 'success', 1800);
+    } catch (err) {
+      showToast(`启动常驻终端失败：${err?.message || '未知错误'}`, 'error');
+      await stopLiveSession(true);
+    }
+  };
+
+  if (actionsWrap) {
+    liveToggleBtn = createEl('button', 'ghost-button small-button', '常驻 Shell');
+    liveToggleBtn.type = 'button';
+    liveToggleBtn.title = '切换持久化流式终端（保留 cd 与环境变量，支持 ANSI 色彩）';
+    liveToggleBtn.addEventListener('click', () => {
+      if (liveSessionId) void stopLiveSession(false);
+      else void startLiveSession();
+    });
+    actionsWrap.prepend(liveToggleBtn);
+  }
+
   formEl?.addEventListener('submit', (event) => {
     event.preventDefault();
     if (!inputEl) return;
     const cmd = inputEl.value.trim();
     if (!cmd) return;
+    if (liveSessionId) {
+      pushHistory(cmd);
+      inputEl.value = '';
+      if (/^(clear|cls)$/i.test(cmd)) {
+        clearOutput();
+        return;
+      }
+      sendTerminalInput(liveSessionId, `${cmd}\n`).catch((err) => {
+        showToast(`发送终端输入失败：${err?.message || '未知错误'}`, 'error');
+      });
+      return;
+    }
     if (!running) {
       inputEl.value = '';
     }

@@ -258,24 +258,33 @@ function isAbortError(error) {
 
 /**
  * Create the `spawn_subagent` tool for delegating isolated subtasks to a child `Agent`.
+ * Supports role-based model routing (`getModel(role, modelProfileId)`), optional Git worktree
+ * isolation (`isolateWorktree: true`), parallel execution for read-only / worktree-isolated
+ * subtasks, and live per-subagent abort control via `activeSubagents`.
  *
  * @param {Object} options
- * @param {() => { stream: (opts: any) => AsyncIterable<any>, model?: string, name?: string } | null | undefined} options.getModel
+ * @param {(role?: 'research' | 'worker', profileId?: string | null) => { stream: (opts: any) => AsyncIterable<any>, model?: string, name?: string } | null | undefined} options.getModel
  * @param {() => Array<import('../ai/types.js').ToolDefinition>} options.getTools
+ * @param {(cwd: string) => Array<import('../ai/types.js').ToolDefinition>} [options.getToolsForCwd]
  * @param {() => string} [options.getWorkspaceRoot]
  * @param {() => string | undefined} [options.getThinkingLevel]
  * @param {() => (((toolName: string, args: any, ctx: any) => any) | null | undefined)} [options.getPermissionCheck]
  * @param {(ctx: any) => (((event: Record<string, any>) => void) | null | undefined)} [options.getEmit]
+ * @param {any} [options.worktreeManager]
+ * @param {Map<string, any>} [options.activeSubagents]
  * @param {number} [options.maxDepth=1]
  * @returns {import('../ai/types.js').ToolDefinition}
  */
 export function createSubagentTool({
   getModel,
   getTools,
+  getToolsForCwd,
   getWorkspaceRoot,
   getThinkingLevel,
   getPermissionCheck,
   getEmit,
+  worktreeManager,
+  activeSubagents,
   maxDepth = 1
 } = {}) {
   const effectiveMaxDepth = Number.isFinite(Number(maxDepth))
@@ -285,8 +294,8 @@ export function createSubagentTool({
   return {
     name: SUBAGENT_TOOL_NAME,
     label: 'Spawn Subagent',
-    description: 'Run an isolated child agent to complete a focused subtask without polluting the parent conversation history. Returns only the child final summary and execution metrics.',
-    promptSnippet: 'spawn_subagent: Delegate a focused research (read-only) or worker subtask to an isolated child agent.',
+    description: 'Run an isolated child agent to complete a focused subtask without polluting the parent conversation history. Supports read-only research (can run in parallel) or worker subtasks (optionally isolated inside an automatic Git worktree via `isolateWorktree: true`).',
+    promptSnippet: 'spawn_subagent: Delegate a focused research (read-only, parallel-safe) or worker (optional Git worktree isolation) subtask to an isolated child agent.',
     parameters: {
       type: 'object',
       properties: {
@@ -298,6 +307,14 @@ export function createSubagentTool({
         task: {
           type: 'string',
           description: 'Clear, self-contained task prompt describing what the child agent should do and what summary to return.'
+        },
+        isolateWorktree: {
+          type: 'boolean',
+          description: 'Optional (worker role): create a dedicated isolated Git worktree for this subtask so edits never touch the main working tree and multiple workers can run in parallel safely.'
+        },
+        modelProfileId: {
+          type: 'string',
+          description: 'Optional saved model profile ID to use for this subagent instead of the default/routed model.'
         },
         maxRounds: {
           type: 'number',
@@ -405,7 +422,10 @@ export function createSubagentTool({
         };
       }
 
-      const baseModel = typeof getModel === 'function' ? getModel() : null;
+      const requestedProfileId = typeof args?.modelProfileId === 'string' && args.modelProfileId.trim()
+        ? args.modelProfileId.trim()
+        : null;
+      const baseModel = typeof getModel === 'function' ? getModel(role, requestedProfileId) : null;
       if (!baseModel || typeof baseModel.stream !== 'function') {
         return {
           content: '子 Agent 启动失败：模型客户端不可用。',
@@ -425,14 +445,61 @@ export function createSubagentTool({
         : (typeof baseModel?.name === 'string' && baseModel.name.trim() ? baseModel.name.trim() : undefined);
 
       const maxRounds = clampMaxRounds(args?.maxRounds);
-      const cwd = ctx?.cwd || (typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : '') || process.cwd();
+      let cwd = ctx?.cwd || (typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : '') || process.cwd();
+      const isolateWorktree = Boolean(args?.isolateWorktree) && role === 'worker';
+      /** @type {{ id: string, branch: string, path: string } | null} */
+      let isolatedWorktree = null;
+
+      if (isolateWorktree) {
+        if (!worktreeManager || typeof worktreeManager.createWorktree !== 'function') {
+          return {
+            content: '子 Agent 无法启用 Git Worktree 隔离：当前工作区未启用 worktreeManager。',
+            details: {
+              subagentId,
+              status: 'error',
+              role,
+              rounds: 0,
+              toolCalls: 0,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              stopReason: 'error'
+            },
+            isError: true
+          };
+        }
+        try {
+          const wt = await worktreeManager.createWorktree({
+            repoRoot: cwd,
+            label: `subagent-${subagentId}: ${truncatedTask.slice(0, 80)}`
+          });
+          isolatedWorktree = { id: wt.id, branch: wt.branch, path: wt.path };
+          cwd = wt.path;
+        } catch (wtErr) {
+          const msg = wtErr instanceof Error ? wtErr.message : String(wtErr);
+          return {
+            content: `创建子 Agent 隔离 Worktree 失败: ${msg}`,
+            details: {
+              subagentId,
+              status: 'error',
+              role,
+              rounds: 0,
+              toolCalls: 0,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              stopReason: 'error'
+            },
+            isError: true
+          };
+        }
+      }
+
       const rawThinking = typeof getThinkingLevel === 'function' ? getThinkingLevel() : undefined;
       const thinkingLevel = typeof rawThinking === 'string' && rawThinking.trim()
         ? rawThinking.trim().toLowerCase()
         : undefined;
       const permissionCheck = typeof getPermissionCheck === 'function' ? getPermissionCheck() : null;
       const parentSessionId = ctx?.sessionId;
-      const availableTools = typeof getTools === 'function' ? getTools() : [];
+      const availableTools = (isolatedWorktree && typeof getToolsForCwd === 'function')
+        ? getToolsForCwd(cwd)
+        : (typeof getTools === 'function' ? getTools() : []);
       const childTools = buildChildTools(availableTools, {
         role,
         nextDepth: currentDepth + 1,
@@ -459,10 +526,38 @@ export function createSubagentTool({
         cwd
       });
 
+      // Linked AbortController so callers can abort this individual subagent without killing the parent run
+      const childController = new AbortController();
+      const onParentAbort = () => childController.abort(ctx?.signal?.reason || new DOMException('Parent aborted', 'AbortError'));
+      if (ctx?.signal) {
+        if (ctx.signal.aborted) onParentAbort();
+        else ctx.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      if (activeSubagents instanceof Map) {
+        activeSubagents.set(subagentId, {
+          subagentId,
+          sessionId: parentSessionId || null,
+          role,
+          task: truncatedTask,
+          model: modelName || null,
+          worktreeId: isolatedWorktree?.id || null,
+          worktreeBranch: isolatedWorktree?.branch || null,
+          startedAt: startedEpochMs,
+          abort: () => {
+            if (childController.signal.aborted) return false;
+            childController.abort(new DOMException('Subagent aborted by user', 'AbortError'));
+            childAgent.abort();
+            return true;
+          }
+        });
+      }
+
       let rounds = 0;
       let toolCalls = 0;
       let lastAssistantText = '';
       let lastStopReason = 'stop';
+      /** @type {Array<{ toolName: string, isError: boolean }>} */
+      const traceSteps = [];
 
       emit({
         type: 'subagent_start',
@@ -470,6 +565,7 @@ export function createSubagentTool({
         task: truncatedTask,
         role,
         ...(modelName ? { model: modelName } : {}),
+        ...(isolatedWorktree ? { worktreeId: isolatedWorktree.id, worktreeBranch: isolatedWorktree.branch } : {}),
         startedAt: startedEpochMs
       });
 
@@ -496,6 +592,9 @@ export function createSubagentTool({
           });
         } else if (event.type === 'tool_execution_end') {
           const toolName = typeof event.toolName === 'string' ? event.toolName : undefined;
+          if (toolName && traceSteps.length < 40) {
+            traceSteps.push({ toolName, isError: Boolean(event.isError) });
+          }
           emit({
             type: 'subagent_progress',
             subagentId,
@@ -515,10 +614,34 @@ export function createSubagentTool({
         }
       });
 
+      const buildWorktreeSummary = async () => {
+        if (!isolatedWorktree || !worktreeManager || typeof worktreeManager.getWorktreeDiff !== 'function') {
+          return null;
+        }
+        try {
+          const diffInfo = await worktreeManager.getWorktreeDiff(isolatedWorktree.id);
+          return {
+            worktreeId: isolatedWorktree.id,
+            worktreeBranch: isolatedWorktree.branch,
+            worktreePath: isolatedWorktree.path,
+            changedFiles: Array.isArray(diffInfo?.files) ? diffInfo.files.map((f) => f.path || f) : [],
+            diffPreview: typeof diffInfo?.diff === 'string' ? diffInfo.diff.slice(0, 4000) : ''
+          };
+        } catch {
+          return {
+            worktreeId: isolatedWorktree.id,
+            worktreeBranch: isolatedWorktree.branch,
+            worktreePath: isolatedWorktree.path,
+            changedFiles: [],
+            diffPreview: ''
+          };
+        }
+      };
+
       try {
-        const result = await childAgent.prompt(task, { signal: ctx?.signal });
+        const result = await childAgent.prompt(task, { signal: childController.signal });
         const finalText = contentToText(result?.lastAssistantMessage?.content).trim() || lastAssistantText;
-        const stopReason = result?.aborted || ctx?.signal?.aborted
+        const stopReason = result?.aborted || childController.signal.aborted
           ? 'aborted'
           : (result?.lastAssistantMessage?.stopReason || lastStopReason || 'stop');
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
@@ -526,11 +649,16 @@ export function createSubagentTool({
           ? 'aborted'
           : (stopReason === 'error' ? 'error' : 'done');
         const isError = status !== 'done';
+        const wtSummary = await buildWorktreeSummary();
 
-        const content = finalText
+        let content = finalText
           || (stopReason === 'aborted'
             ? '子 Agent 任务已中止。'
             : '(子 Agent 未返回文本结论)');
+        if (wtSummary) {
+          const fileCount = wtSummary.changedFiles.length;
+          content += `\n\n[Worktree 隔离分支: ${wtSummary.worktreeBranch} (${wtSummary.worktreeId}) · 变更文件 ${fileCount} 个]`;
+        }
         const summary = truncateText(content, MAX_SUMMARY_EVENT_LENGTH);
 
         emit({
@@ -539,6 +667,8 @@ export function createSubagentTool({
           status,
           durationMs,
           toolCount: toolCalls,
+          ...(modelName ? { model: modelName } : {}),
+          ...(wtSummary ? { worktreeId: wtSummary.worktreeId, worktreeBranch: wtSummary.worktreeBranch, changedFiles: wtSummary.changedFiles } : {}),
           summary,
           isError
         });
@@ -549,22 +679,26 @@ export function createSubagentTool({
             subagentId,
             status,
             role,
+            ...(modelName ? { model: modelName } : {}),
             rounds,
             toolCalls,
             toolCount: toolCalls,
             durationMs,
             summary,
-            stopReason
+            stopReason,
+            steps: traceSteps,
+            ...(wtSummary || {})
           },
           isError
         };
       } catch (error) {
         const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
         const message = error instanceof Error ? error.message : String(error);
-        const aborted = isAbortError(error) || Boolean(ctx?.signal?.aborted);
+        const aborted = isAbortError(error) || Boolean(childController.signal.aborted);
         const exceededLimit = /tool-call limit/i.test(message);
         const stopReason = aborted ? 'aborted' : (exceededLimit ? 'max_rounds' : 'error');
         const status = aborted ? 'aborted' : 'error';
+        const wtSummary = await buildWorktreeSummary();
 
         const content = aborted
           ? (lastAssistantText ? `${lastAssistantText}\n\n[子 Agent 已中止]` : '子 Agent 任务已中止。')
@@ -581,6 +715,8 @@ export function createSubagentTool({
           status,
           durationMs,
           toolCount: toolCalls,
+          ...(modelName ? { model: modelName } : {}),
+          ...(wtSummary ? { worktreeId: wtSummary.worktreeId, worktreeBranch: wtSummary.worktreeBranch, changedFiles: wtSummary.changedFiles } : {}),
           summary,
           isError: true
         });
@@ -591,17 +727,26 @@ export function createSubagentTool({
             subagentId,
             status,
             role,
+            ...(modelName ? { model: modelName } : {}),
             rounds,
             toolCalls,
             toolCount: toolCalls,
             durationMs,
             summary,
-            stopReason
+            stopReason,
+            steps: traceSteps,
+            ...(wtSummary || {})
           },
           isError: true
         };
       } finally {
         unsubscribe();
+        if (ctx?.signal) {
+          ctx.signal.removeEventListener('abort', onParentAbort);
+        }
+        if (activeSubagents instanceof Map) {
+          activeSubagents.delete(subagentId);
+        }
       }
     }
   };

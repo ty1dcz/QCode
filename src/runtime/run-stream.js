@@ -426,7 +426,13 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
         transformContext: runTransformContext,
         convertToLlm: defaultConvertToLlm,
         cwd: activeCwd,
-        ...(sessionMode === 'project' ? { isParallelSafeTool: (name) => READ_ONLY_TOOLS.has(name) } : {}),
+        ...(sessionMode === 'project'
+          ? {
+              isParallelSafeTool: (name, args) =>
+                READ_ONLY_TOOLS.has(name) ||
+                (name === 'spawn_subagent' && (args?.role !== 'worker' || args?.isolateWorktree === true))
+            }
+          : {}),
         ...(resolveToolByName ? { resolveToolByName } : {})
       });
       state.agent = agent;

@@ -21,7 +21,33 @@ import {
  * @property {string} [parentSessionId]
  * @property {string} [title]
  * @property {SessionTitleSource} [titleSource]
+ * @property {boolean} [pinned]
+ * @property {boolean} [archived]
+ * @property {string[]} [tags]
  */
+
+/**
+ * Normalize an array of session tags into deduplicated trimmed strings (max 12).
+ * @param {any} raw
+ * @returns {string[]}
+ */
+export function normalizeSessionTags(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  /** @type {string[]} */
+  const tags = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.replace(/\s+/g, ' ').trim().slice(0, 32);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(cleaned);
+    if (tags.length >= 12) break;
+  }
+  return tags;
+}
 
 /**
  * Normalize a session title source.
@@ -259,6 +285,11 @@ export class SessionTree {
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
       ...(resolvedTitleSource === 'llm' || resolvedTitleSource === 'manual'
         ? { titleSource: resolvedTitleSource }
+        : {}),
+      ...(header?.pinned ? { pinned: true } : {}),
+      ...(header?.archived ? { archived: true } : {}),
+      ...(Array.isArray(header?.tags) && header.tags.length > 0
+        ? { tags: normalizeSessionTags(header.tags) }
         : {})
     };
 
@@ -729,6 +760,40 @@ export class SessionTree {
    */
   getTitleSource() {
     return normalizeTitleSource(this.header.titleSource);
+  }
+
+  /**
+   * Update session header metadata (`pinned`, `archived`, `tags`).
+   * @param {{ pinned?: boolean, archived?: boolean, tags?: string[] }} patch
+   * @returns {{ pinned: boolean, archived: boolean, tags: string[] }}
+   */
+  setMeta(patch = {}) {
+    if (patch.pinned !== undefined) {
+      if (patch.pinned) this.header.pinned = true;
+      else delete this.header.pinned;
+    }
+    if (patch.archived !== undefined) {
+      if (patch.archived) this.header.archived = true;
+      else delete this.header.archived;
+    }
+    if (patch.tags !== undefined) {
+      const normalized = normalizeSessionTags(patch.tags);
+      if (normalized.length > 0) this.header.tags = normalized;
+      else delete this.header.tags;
+    }
+    return this.getMeta();
+  }
+
+  /**
+   * Return normalized session metadata flags.
+   * @returns {{ pinned: boolean, archived: boolean, tags: string[] }}
+   */
+  getMeta() {
+    return {
+      pinned: Boolean(this.header.pinned),
+      archived: Boolean(this.header.archived),
+      tags: normalizeSessionTags(this.header.tags)
+    };
   }
 
   /**

@@ -481,11 +481,47 @@ export function initModelPopover({
       testBtn.textContent = modelTestBusy ? '测试中…' : '测试并拉取模型';
       testBtn.addEventListener('click', handleTestConnection);
 
+      const discoverBtn = document.createElement('button');
+      discoverBtn.type = 'button';
+      discoverBtn.className = 'model-apply-btn';
+      discoverBtn.title = '自动探测本机 Ollama / LM Studio / LocalAI 模型';
+      discoverBtn.textContent = '探测本地';
+      discoverBtn.addEventListener('click', async () => {
+        discoverBtn.disabled = true;
+        discoverBtn.textContent = '探测中…';
+        try {
+          const data = await api.discoverLocalModels();
+          const reachable = (data?.providers || []).filter((p) => p.reachable && p.models.length > 0);
+          if (!reachable.length) {
+            modelTestStatus = { ok: false, text: '未探测到正在运行的本机 Ollama / LM Studio 服务' };
+          } else {
+            const first = reachable[0];
+            draftConn.baseUrl = first.baseUrl;
+            draftConn.model = first.models[0].id;
+            draftConn.apiKey = '';
+            remoteModels = reachable.flatMap((p) => p.models.map((m) => m.id));
+            modelTestStatus = {
+              ok: true,
+              text: `已发现 ${reachable.map((p) => `${p.provider}(${p.models.length})`).join(' / ')}，已填入 ${first.baseUrl}`
+            };
+            showToast(`发现 ${remoteModels.length} 个本机模型`, 'success', 2000);
+          }
+        } catch (err) {
+          modelTestStatus = { ok: false, text: `探测失败：${err?.message || '未知错误'}` };
+        } finally {
+          discoverBtn.disabled = false;
+          if (modelPopoverEl) {
+            renderModelPopoverContent();
+            positionModelPopover();
+          }
+        }
+      });
+
       const saveBtn = document.createElement('button');
       saveBtn.type = 'submit';
       saveBtn.className = 'model-apply-btn is-primary';
       saveBtn.textContent = '保存并切换';
-      actionRow.append(testBtn, saveBtn);
+      actionRow.append(testBtn, discoverBtn, saveBtn);
 
       connSection.addEventListener('submit', (event) => {
         event.preventDefault();

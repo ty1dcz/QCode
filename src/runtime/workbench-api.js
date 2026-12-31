@@ -1,7 +1,7 @@
 // Clean, path-traversal-safe backend helpers for the Pi Desktop Workbench v2 UI.
 // Zero external dependencies; reuses our own skills and context-file loaders.
 import { existsSync } from 'node:fs';
-import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { open, readdir, readFile, realpath, stat, writeFile, mkdir } from 'node:fs/promises';
 import { execFile, spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
@@ -595,6 +595,7 @@ export async function readWorkspaceFile(root, relPath, { maxBytes = DEFAULT_MAX_
       name,
       ext,
       size: info.size,
+      mtimeMs: Math.round(info.mtimeMs),
       lineCount: countLines(content),
       content,
       truncated,
@@ -603,6 +604,83 @@ export async function readWorkspaceFile(root, relPath, { maxBytes = DEFAULT_MAX_
   } finally {
     await handle.close();
   }
+}
+
+const DEFAULT_MAX_WRITE_BYTES = 512 * 1024;
+
+/**
+ * 2b. Safely save text edits to a workspace file with strict containment,
+ * symlink escape protection, size limit, and optional optimistic mtime check.
+ *
+ * @param {string} root
+ * @param {string} relPath
+ * @param {string} content
+ * @param {{ expectedMtimeMs?: number | null, maxBytes?: number }} [options]
+ */
+export async function writeWorkspaceFile(
+  root,
+  relPath,
+  content,
+  { expectedMtimeMs = null, maxBytes = DEFAULT_MAX_WRITE_BYTES } = {}
+) {
+  if (typeof content !== 'string') {
+    throw createWorkbenchError('content must be a string', 'EINVAL', 400);
+  }
+  const byteLen = Buffer.byteLength(content, 'utf8');
+  const limit = clampInt(maxBytes, DEFAULT_MAX_WRITE_BYTES, 1, 2 * 1024 * 1024);
+  if (byteLen > limit) {
+    throw createWorkbenchError(`File exceeds write limit (${limit} bytes)`, 'EFBIG', 413);
+  }
+
+  const { targetAbs, relPath: normalizedRel } = await resolveSafeWorkspacePath(
+    root,
+    relPath,
+    { allowEmpty: false }
+  );
+
+  let existingInfo = null;
+  try {
+    existingInfo = await stat(targetAbs);
+    if (existingInfo.isDirectory()) {
+      throw createWorkbenchError(`Cannot write to directory: ${normalizedRel}`, 'EISDIR', 400);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  if (
+    expectedMtimeMs !== null &&
+    expectedMtimeMs !== undefined &&
+    Number.isFinite(Number(expectedMtimeMs)) &&
+    existingInfo
+  ) {
+    const currentMtime = Math.round(existingInfo.mtimeMs);
+    if (Math.abs(currentMtime - Math.round(Number(expectedMtimeMs))) > 2) {
+      throw createWorkbenchError(
+        `File modified externally since last read: ${normalizedRel}`,
+        'FILE_CONFLICT',
+        409
+      );
+    }
+  }
+
+  await mkdir(path.dirname(targetAbs), { recursive: true });
+  await writeFile(targetAbs, content, 'utf8');
+  const nextInfo = await stat(targetAbs);
+  const normalized = content.replace(/\r\n/g, '\n');
+
+  return {
+    ok: true,
+    path: normalizedRel,
+    name: path.basename(targetAbs),
+    ext: path.extname(targetAbs).toLowerCase(),
+    size: nextInfo.size,
+    mtimeMs: Math.round(nextInfo.mtimeMs),
+    lineCount: countLines(normalized),
+    content: normalized,
+    truncated: false,
+    isBinary: false
+  };
 }
 
 /**

@@ -19,6 +19,8 @@ import {
   renderHighlightReel,
   applyBgmToRenderedVideo,
   probeVideo,
+  buildCoachReport,
+  buildSeasonMontagePlan,
 } from '../cs-demo/index.js';
 
 const MAX_SUMMARY_CACHE_ENTRIES = 4;
@@ -1273,6 +1275,76 @@ export function createCsDemoPack({ workspaceRoot = process.cwd() } = {}) {
           video: probe.video,
           audio: probe.audio,
         };
+      },
+    },
+    {
+      name: 'cs_demo_coach_report',
+      label: 'CS2 AI Coach Report',
+      description: 'Generate a tactical esports coach review report for a CS2 .dem replay: opening duel winrate, trade rate, kill/death spatial heatmap zones, Top 3 mistake rounds, and coaching recommendations (Markdown + structured metrics).',
+      promptSnippet: 'cs_demo_coach_report: Generate tactical CS2 esports coach review report (heat zones, opening duels, Top 3 mistake rounds).',
+      parameters: {
+        type: 'object',
+        properties: {
+          demoPath: { type: 'string', description: 'Demo filename or allowed path from cs_demo_list.' },
+          player: { type: 'string', description: 'Optional target player name or SteamID64.' },
+        },
+        required: ['demoPath'],
+        additionalProperties: false,
+      },
+      execute: async ({ demoPath, player } = {}) => {
+        const safeDemo = resolveSafeDemoPath(demoPath, root);
+        const summary = getCachedSummary(safeDemo.realPath);
+        const report = buildCoachReport(summary, { player: player || '' });
+        return {
+          demo: safeDemo.displayPath,
+          player: report.player,
+          combat: report.combat,
+          heatmaps: {
+            topKillZones: report.heatmaps.kills.topZones,
+            topDeathZones: report.heatmaps.deaths.topZones,
+          },
+          topMistakeRounds: report.topMistakeRounds,
+          recommendations: report.recommendations,
+          markdown: report.markdown,
+        };
+      },
+    },
+    {
+      name: 'cs_demo_montage',
+      label: 'CS2 Season Montage Planner',
+      description: 'Plan a multi-demo CS2 season highlight montage across multiple .dem files: selects top ranked clips by player/minKills/tags and outputs cumulative timeline + beat-sync kill timestamps for unified BGM.',
+      promptSnippet: 'cs_demo_montage: Build a multi-demo CS2 season montage timeline with beat-sync kill timestamps.',
+      parameters: {
+        type: 'object',
+        properties: {
+          demoPaths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional list of demo paths/filenames. Defaults to latest discovered demos.'
+          },
+          player: { type: 'string', description: 'Optional player name or SteamID64 filter.' },
+          minKills: { type: 'number', minimum: 1, maximum: 5, description: 'Minimum kills per clip (default: 3).' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Optional highlight tags (e.g. AWP, CLUTCH, NOSCOPE, WALLBANG).' },
+          maxClips: { type: 'number', minimum: 1, maximum: 24, description: 'Max clips in montage (default: 8).' },
+        },
+        additionalProperties: false,
+      },
+      execute: async ({ demoPaths, player, minKills = 3, tags = [], maxClips = 8 } = {}) => {
+        let resolvedPaths = [];
+        if (Array.isArray(demoPaths) && demoPaths.length > 0) {
+          resolvedPaths = demoPaths.map((p) => resolveSafeDemoPath(p, root).realPath);
+        } else {
+          const all = listAvailableDemos({ workspaceRoot: root, includeSteamReplays: true });
+          resolvedPaths = all.slice(0, 6).map((d) => d.path);
+        }
+        return buildSeasonMontagePlan({
+          demoPaths: resolvedPaths,
+          player: player || '',
+          minKills,
+          tags,
+          maxClips,
+          parseSummaryFn: (p) => getCachedSummary(p),
+        });
       },
     },
   ];

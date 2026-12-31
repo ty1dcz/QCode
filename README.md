@@ -6,22 +6,28 @@
 
 ---
 
-## Upcoming `v1.0.4` 亮点
+## 最新能力亮点（`v1.0.11+`）
 
-当前版本为 **`1.0.3`**，以下能力将在 **`v1.0.4`** 随主线发布：
+当前版本为 **`1.0.11`**，现已完整内置以下能力：
 
-- **Codex Harness 对齐**：
-  - `AGENTS.override.md` 层级发现与 32 KiB（32,768 B）预算裁剪（`src/runtime/prompt-loader.js`）
-  - 动态 `<environment_context>` 注入与并行只读工具批处理
-  - Token 感知的 UTF-8 安全首尾截断 `output-truncation`（`src/core/output-truncation.js`）
-  - `execpolicy` 命令规则引擎与沙箱/审批策略映射（`src/runtime/exec-policy.js`：`read-only` / `workspace-write` / `danger-full-access` 与 `untrusted` / `on-request` / `never`）
-  - `view_image` 图片查看工具、`update_plan` 计划工具，以及 `apply_patch` 的 `Move to` / EOF 锚点支持
-  - `normalizeContextForModel` 与 6 段式结构化压缩交接（`User Goal` / `Key Decisions` / `Files Read / Modified` / `Commands & Verification` / `Errors / Blockers` / `Next Concrete Step`）
-  - 脱敏 `codex-events` JSONL rollout 导出器（`src/runtime/codex-events.js`）
-- **缓存兼容与 `/v1/responses` 协议开关**：支持 `prompt_cache_key`、兼容识别 `prompt_cache_hit_tokens` / `cached_prompt_tokens` / `cached_input_tokens` 并在 Trace 中记录 `usageKeys`；设置面板提供 `/v1/responses` 协议切换开关。
-- **Git Worktree 隔离重构**：通过 `/api/worktrees*` 管理独立工作树，隔离实验性重构改动。
-- **LSP 增强 `repo_map`**：优先借助 LSP 符号信息增强代码地图，缺失时优雅回退至正则解析。
-- **离线评测脚本**：内置 `node scripts/eval-harness.mjs`，支持无外部依赖的回归评测。
+- **原生多厂商协议 & 本地模型发现**：除 OpenAI `/v1/chat/completions` 与 `/v1/responses` 外，原生支持 **Anthropic Messages API**（自动在系统提示词、工具表与历史轮次注入 `cache_control: { type: "ephemeral" }` 缓存断点）与 **Gemini Native API**（`streamGenerateContent?alt=sse` + `cachedContentTokenCount`），并内置 `GET /api/models/discover` 自动发现本机 Ollama / LM Studio 模型。
+- **多 Agent 并行编排 + Worktree 隔离 + Best-of-N 方案对比 + 角色模型路由**：
+  - `spawn_subagent` 支持并行只读调研与 `isolateWorktree: true` 自动创建 Git Worktree 沙箱并行改造（主工作区零污染），并开放 `/api/subagents/:id/abort` 单子 Agent 中止控制。
+  - **Best-of-N 多路并行方案对比**：内置 `src/runtime/best-of-n.js`、`/api/best-of-n*` 与 `Ctrl+K` →「Best-of-N 多路并行方案对比」多列 Diff 视图，可同时在 2–4 个独立 Worktree 中以不同模型/策略并行求解，并排对比 Diff 后一键合入优胜方案并自动清理其余分支。
+  - **可视化多角色模型路由**：设置页「运行与策略」内置可视化下拉选择器，分别为 `Research`（只读探索）、`Worker`（隔离编码）、`Utility`（标题/压缩）绑定独立模型 Profile；同时 `src/runtime/runtime.js` 已按职责模块化拆分为 `src/runtime/services/{model-service,session-service,tool-runtime}.js`。
+- **会话全生命周期管理、导出与流式体验升级**：
+  - 支持 `DELETE /api/sessions/:id` 永久删除、`PATCH /api/sessions/:id/meta` 置顶/归档/标签，以及 `GET /api/sessions/:id/export`（Markdown / 独立 HTML / 脱敏 Codex Rollout JSONL）。
+  - 支持用户消息**内联编辑重发**与助手消息**一键重新生成**（基于 SessionTree 自动保留原分支，支持 `leafId: null` 回到根节点）。
+  - 前端流式输出升级为**块级增量缓存 Markdown 渲染**，原生内置零依赖 **Mermaid SVG 流程图/时序图**、**LaTeX 数学公式**与 **HTML/SVG 沙箱预览**；静态资源支持 `ETag`/`304` 与 `br`/`gzip` 压缩。
+- **混合语义长期记忆**：SQLite FTS5 全文检索 + 离线中英文字符二元组/词向量 + 可选 `/v1/embeddings` 稠密向量 RRF 混合召回。
+- **基础设施升级**：
+  - **多语言 LSP**：支持 TypeScript/JS、Python、Go（`gopls`）、Rust（`rust-analyzer`）与 C/C++（`clangd`）。
+  - **动态扩展管理**：自动发现 `extensions/*.js`，通过 `/api/extensions*` 持久化启停。
+  - **常驻流式终端 & 可选 Docker 沙箱**：`/api/terminal/sessions*` 支持常驻 Shell / 可选 `node-pty` 与 XSS 安全 ANSI 色彩渲染；支持将 `run_command` 切换至 Docker 隔离容器执行（`--cap-drop=ALL`、`--network=none`）。
+  - **工作台文件直编 & CLI 全功能对齐**：右侧预览器支持直接编辑保存（带 `mtime` 冲突检测）与“引用选区到对话”；`src/cli.js` 对齐 `/mode`、`/plan`、`/model`、`/checkpoints`、`/rollback`、`/worktrees`、`/mcp`、`/memory`、`/extensions`、`/export` 与交互审批。
+  - **桌面端效率增强**：Electron 客户端内置系统托盘、`Ctrl/Cmd+Shift+Q` 全局呼出快捷键与原生系统通知 IPC。
+- **CS2 Demo Studio 进阶能力**：新增**浏览器端 2D Canvas 交互式战术回放器**、**AI 电竞教练复盘报告**（首杀/补枪率/热区/失误 Top 3）、**跨 Demo 赛季集锦多选与一键渲染 MP4 管线**（`POST /api/cs-demo/montage/render`，支持统一击杀卡点原创 BGM、16:9 / 9:16 竖屏输出与持久化任务队列）以及 **9:16 竖屏短视频（1080×1920）一键转换**。
+- **Codex Harness 对齐 & 离线质量门禁**：`AGENTS.override.md` 32 KiB 预算裁剪、`execpolicy` 规则引擎、`apply_patch`、`update_plan`、6 段式压缩、`node scripts/eval-harness.mjs` 以及 `npm run check` 全量语法与 3 层依赖边界校验。
 
 ---
 
@@ -302,7 +308,7 @@ npm.cmd start
 
 ### 应用内更新（Public GitHub Releases）
 
-当前版本为 **`1.0.3`**（本轮 Harness 与编码能力更新预计随 **`v1.0.4`** 发布）。桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入 **Public** GitHub 仓库 <https://github.com/ty1dcz/QCode>（`private: false`，仅安装后的桌面版启用检查、下载与覆盖安装），**终端用户无需配置 GitHub PAT 即可直接检查、下载与更新**。
+当前版本为 **`1.0.11`**。桌面端通过 `desktop/updater.cjs` 与 `electron-updater` 接入 **Public** GitHub 仓库 <https://github.com/ty1dcz/QCode>（`private: false`，仅安装后的桌面版启用检查、下载与覆盖安装），**终端用户无需配置 GitHub PAT 即可直接检查、下载与更新**。
 
 #### 自动化发布（GitHub Actions）
 
@@ -331,13 +337,16 @@ npm.cmd start
 测试套件基于 Node 内置 `node:test` 与确定性 Mock 模型，**无需 API Key，也无任何外部数据库依赖**：
 
 ```powershell
+# 运行语法与严格 3 层依赖边界校验
+npm.cmd run check
+
 # 运行全部单元测试与集成测试
 npm.cmd test
 
 # 运行端到端自检（临时端口 + 临时 JSONL 目录 + 路径穿越安全检查）
 npm.cmd run smoke
 
-# 运行离线评测脚本（upcoming v1.0.4）
+# 运行离线评测脚本
 node scripts/eval-harness.mjs
 ```
 

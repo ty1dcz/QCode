@@ -180,17 +180,380 @@ function highlightCode(rawCode, lang) {
   return out;
 }
 
+const LATEX_SYMBOLS = Object.freeze({
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ', lambda: 'λ',
+  mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ',
+  upsilon: 'υ', phi: 'φ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  infty: '∞', pm: '±', mp: '∓', times: '×', div: '÷', cdot: '·',
+  leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', approx: '≈',
+  equiv: '≡', sim: '∼', propto: '∝', subset: '⊂', subseteq: '⊆', supset: '⊃',
+  in: '∈', notin: '∉', cup: '∪', cap: '∩', emptyset: '∅', forall: '∀', exists: '∃',
+  nabla: '∇', partial: '∂', sum: '∑', prod: '∏', int: '∫',
+  to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒', Leftarrow: '⇐',
+  leftrightarrow: '↔', Leftrightarrow: '⇔', mapsto: '↦',
+  ldots: '…', cdots: '⋯', therefore: '∴', because: '∵', deg: '°', angle: '∠'
+});
+
+/**
+ * Lightweight, strictly XSS-safe LaTeX formatter for inline/display math expressions.
+ * @param {string} rawTex
+ * @returns {string}
+ */
+function formatMathTex(rawTex) {
+  let s = escapeHtml(String(rawTex ?? '').trim());
+  if (!s) return '';
+  // Replace \frac{a}{b} (up to 3 nesting passes)
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = s.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '<span class="math-frac"><span class="math-num">$1</span><span class="math-den">$2</span></span>');
+    if (next === s) break;
+    s = next;
+  }
+  // Replace \sqrt{x}
+  s = s.replace(/\\sqrt\{([^{}]+)\}/g, '<span class="math-sqrt">√<span class="math-radicand">$1</span></span>');
+  // Replace \text{...} / \mathrm{...} / \mathbf{...}
+  s = s.replace(/\\(?:text|mathrm)\{([^{}]+)\}/g, '<span class="math-rm">$1</span>');
+  s = s.replace(/\\(?:mathbf|boldsymbol)\{([^{}]+)\}/g, '<strong>$1</strong>');
+  // Replace known Greek/math commands
+  s = s.replace(/\\([a-zA-Z]+)/g, (m, name) => (LATEX_SYMBOLS[name] !== undefined ? LATEX_SYMBOLS[name] : m));
+  // Superscripts & subscripts
+  s = s.replace(/\^\{([^{}]+)\}/g, '<sup>$1</sup>');
+  s = s.replace(/_\{([^{}]+)\}/g, '<sub>$1</sub>');
+  s = s.replace(/\^([a-zA-Z0-9])/g, '<sup>$1</sup>');
+  s = s.replace(/_([a-zA-Z0-9])/g, '<sub>$1</sub>');
+  // Clean remaining escaped spaces/delimiters
+  s = s.replace(/\\[,;:! ]/g, ' ').replace(/\\([{}()[\]|])/g, '$1');
+  return s;
+}
+
+/**
+ * Zero-dependency SVG renderer for common Mermaid diagrams (`flowchart`/`graph` and `sequenceDiagram`).
+ * Returns an SVG markup string or `null` if diagram syntax is unsupported (falling back to code block).
+ * @param {string} rawCode
+ * @returns {string | null}
+ */
+export function renderMermaidSvg(rawCode) {
+  const lines = String(rawCode ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('%%'));
+  if (!lines.length) return null;
+
+  const first = lines[0];
+
+  // 1. Sequence Diagram
+  if (/^sequenceDiagram\b/i.test(first)) {
+    const actors = [];
+    const actorIndex = new Map();
+    const ensureActor = (id, label) => {
+      const key = id.trim();
+      if (!key) return null;
+      if (!actorIndex.has(key)) {
+        actorIndex.set(key, actors.length);
+        actors.push({ id: key, label: (label || key).trim() });
+      } else if (label) {
+        actors[actorIndex.get(key)].label = label.trim();
+      }
+      return actorIndex.get(key);
+    };
+    const messages = [];
+    for (let i = 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      const partMatch = line.match(/^(?:participant|actor)\s+([A-Za-z0-9_.-]+)(?:\s+as\s+(.+))?$/i);
+      if (partMatch) {
+        ensureActor(partMatch[1], partMatch[2] || partMatch[1]);
+        continue;
+      }
+      const msgMatch = line.match(/^([A-Za-z0-9_.-]+)\s*(-->>|->>|-->|->|--x|-x)\s*([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+      if (msgMatch) {
+        const fromIdx = ensureActor(msgMatch[1]);
+        const toIdx = ensureActor(msgMatch[3]);
+        if (fromIdx !== null && toIdx !== null) {
+          messages.push({
+            from: fromIdx,
+            to: toIdx,
+            dashed: msgMatch[2].startsWith('--'),
+            label: msgMatch[4].trim()
+          });
+        }
+      }
+    }
+    if (!actors.length) return null;
+    const colW = 156;
+    const padX = 28;
+    const topY = 20;
+    const boxH = 34;
+    const rowH = 44;
+    const svgW = Math.max(320, padX * 2 + actors.length * colW);
+    const bodyStartY = topY + boxH + 24;
+    const svgH = bodyStartY + Math.max(1, messages.length) * rowH + 26;
+    const xOf = (idx) => padX + idx * colW + colW / 2;
+
+    const parts = [
+      `<svg class="md-mermaid-svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mermaid sequence diagram">`,
+      `<defs><marker id="mmd-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
+    ];
+    for (let i = 0; i < actors.length; i += 1) {
+      const cx = xOf(i);
+      const bx = cx - 58;
+      parts.push(`<line x1="${cx}" y1="${topY + boxH}" x2="${cx}" y2="${svgH - 16}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="4 4"/>`);
+      parts.push(`<rect x="${bx}" y="${topY}" width="116" height="${boxH}" rx="7" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.45"/>`);
+      parts.push(`<text x="${cx}" y="${topY + 21}" text-anchor="middle" font-size="12" fill="currentColor">${escapeHtml(actors[i].label.slice(0, 18))}</text>`);
+    }
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i];
+      const y = bodyStartY + i * rowH;
+      const x1 = xOf(m.from);
+      const x2 = xOf(m.to);
+      const dash = m.dashed ? ' stroke-dasharray="5 3"' : '';
+      if (m.from === m.to) {
+        parts.push(`<path d="M${x1},${y} L${x1 + 36},${y} L${x1 + 36},${y + 18} L${x1 + 4},${y + 18}" fill="none" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#mmd-arrow)"/>`);
+        parts.push(`<text x="${x1 + 42}" y="${y + 12}" font-size="11" fill="currentColor">${escapeHtml(m.label.slice(0, 32))}</text>`);
+      } else {
+        const mid = (x1 + x2) / 2;
+        parts.push(`<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#mmd-arrow)"/>`);
+        parts.push(`<text x="${mid}" y="${y - 6}" text-anchor="middle" font-size="11" fill="currentColor">${escapeHtml(m.label.slice(0, 36))}</text>`);
+      }
+    }
+    parts.push('</svg>');
+    return parts.join('');
+  }
+
+  // 2. Flowchart / Graph (TD / TB / LR / RL / BT)
+  const flowHead = first.match(/^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)\b/i);
+  if (!flowHead) return null;
+  const dir = flowHead[1].toUpperCase();
+  const horizontal = dir === 'LR' || dir === 'RL';
+  const reversed = dir === 'RL' || dir === 'BT';
+
+  const nodes = new Map();
+  const edges = [];
+  const parseNodeToken = (raw) => {
+    const token = raw.trim();
+    if (!token) return null;
+    const shapeMatch = token.match(/^([A-Za-z0-9_.-]+)\s*(?:\(\((.+)\)\)|\(\[(.+)\]\)|\[(.+)\]|\((.+)\)|\{(.+)\})?$/);
+    if (!shapeMatch) return null;
+    const id = shapeMatch[1];
+    let shape = 'rect';
+    let label = id;
+    if (shapeMatch[2] !== undefined) { shape = 'circle'; label = shapeMatch[2]; }
+    else if (shapeMatch[3] !== undefined) { shape = 'stadium'; label = shapeMatch[3]; }
+    else if (shapeMatch[4] !== undefined) { shape = 'rect'; label = shapeMatch[4]; }
+    else if (shapeMatch[5] !== undefined) { shape = 'round'; label = shapeMatch[5]; }
+    else if (shapeMatch[6] !== undefined) { shape = 'diamond'; label = shapeMatch[6]; }
+    label = label.replace(/^["']|["']$/g, '').trim() || id;
+    if (!nodes.has(id)) {
+      nodes.set(id, { id, label, shape, order: nodes.size });
+    } else if (label !== id) {
+      const existing = nodes.get(id);
+      existing.label = label;
+      existing.shape = shape;
+    }
+    return id;
+  };
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^(?:subgraph|end|classDef|class|style|linkStyle|click)\b/i.test(line)) continue;
+    const edgeMatch = line.match(/^(.+?)\s*(-->|-.->|==>|---)\s*(?:\|([^|]+)\|\s*)?(.+?)$/);
+    if (edgeMatch) {
+      const fromId = parseNodeToken(edgeMatch[1]);
+      const toId = parseNodeToken(edgeMatch[4]);
+      if (fromId && toId) {
+        edges.push({
+          from: fromId,
+          to: toId,
+          dashed: edgeMatch[2] === '-.->',
+          arrow: edgeMatch[2] !== '---',
+          label: (edgeMatch[3] || '').trim()
+        });
+      }
+      continue;
+    }
+    parseNodeToken(line);
+  }
+
+  if (!nodes.size) return null;
+
+  // Assign topological layers (longest-path BFS with cycle guard)
+  const indeg = new Map();
+  const adj = new Map();
+  for (const id of nodes.keys()) {
+    indeg.set(id, 0);
+    adj.set(id, []);
+  }
+  for (const e of edges) {
+    adj.get(e.from)?.push(e.to);
+    indeg.set(e.to, (indeg.get(e.to) || 0) + 1);
+  }
+  const layer = new Map();
+  const queue = [];
+  for (const [id, deg] of indeg.entries()) {
+    if (deg === 0) {
+      layer.set(id, 0);
+      queue.push(id);
+    }
+  }
+  if (!queue.length) {
+    const firstId = nodes.keys().next().value;
+    layer.set(firstId, 0);
+    queue.push(firstId);
+  }
+  let guard = 0;
+  while (queue.length && guard < nodes.size * 6) {
+    guard += 1;
+    const u = queue.shift();
+    const uLayer = layer.get(u) || 0;
+    for (const v of adj.get(u) || []) {
+      const prev = layer.get(v);
+      if (prev === undefined || prev < uLayer + 1) {
+        layer.set(v, Math.min(nodes.size, uLayer + 1));
+        queue.push(v);
+      }
+    }
+  }
+  for (const id of nodes.keys()) {
+    if (!layer.has(id)) layer.set(id, 0);
+  }
+
+  const maxLayer = Math.max(...layer.values());
+  const layers = Array.from({ length: maxLayer + 1 }, () => []);
+  for (const node of nodes.values()) {
+    const rawL = layer.get(node.id) || 0;
+    const finalL = reversed ? maxLayer - rawL : rawL;
+    layers[finalL].push(node);
+  }
+
+  const nodeW = 148;
+  const nodeH = 42;
+  const gapX = 48;
+  const gapY = 52;
+  const pad = 26;
+  const maxCols = Math.max(1, ...layers.map((l) => l.length));
+  const pos = new Map();
+
+  if (horizontal) {
+    const svgW = pad * 2 + layers.length * nodeW + Math.max(0, layers.length - 1) * gapX;
+    const svgH = pad * 2 + maxCols * nodeH + Math.max(0, maxCols - 1) * gapY;
+    layers.forEach((group, lIdx) => {
+      const x = pad + lIdx * (nodeW + gapX);
+      const totalH = group.length * nodeH + Math.max(0, group.length - 1) * gapY;
+      const startY = (svgH - totalH) / 2;
+      group.forEach((n, idx) => {
+        pos.set(n.id, { x, y: startY + idx * (nodeH + gapY), cx: x + nodeW / 2, cy: startY + idx * (nodeH + gapY) + nodeH / 2 });
+      });
+    });
+    return buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizontal: true });
+  }
+
+  const svgW = Math.max(300, pad * 2 + maxCols * nodeW + Math.max(0, maxCols - 1) * gapX);
+  const svgH = pad * 2 + layers.length * nodeH + Math.max(0, layers.length - 1) * gapY;
+  layers.forEach((group, lIdx) => {
+    const y = pad + lIdx * (nodeH + gapY);
+    const totalW = group.length * nodeW + Math.max(0, group.length - 1) * gapX;
+    const startX = (svgW - totalW) / 2;
+    group.forEach((n, idx) => {
+      const x = startX + idx * (nodeW + gapX);
+      pos.set(n.id, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2 });
+    });
+  });
+  return buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizontal: false });
+}
+
+function buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizontal }) {
+  const parts = [
+    `<svg class="md-mermaid-svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mermaid flowchart diagram">`,
+    `<defs><marker id="mmd-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
+  ];
+
+  for (const e of edges) {
+    const a = pos.get(e.from);
+    const b = pos.get(e.to);
+    if (!a || !b) continue;
+    let x1 = a.cx;
+    let y1 = a.cy;
+    let x2 = b.cx;
+    let y2 = b.cy;
+    if (horizontal) {
+      if (b.cx > a.cx) { x1 = a.x + nodeW; x2 = b.x; }
+      else if (b.cx < a.cx) { x1 = a.x; x2 = b.x + nodeW; }
+    } else {
+      if (b.cy > a.cy) { y1 = a.y + nodeH; y2 = b.y; }
+      else if (b.cy < a.cy) { y1 = a.y; y2 = b.y + nodeH; }
+    }
+    const dash = e.dashed ? ' stroke-dasharray="5 3"' : '';
+    const marker = e.arrow ? ' marker-end="url(#mmd-flow-arrow)"' : '';
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    const ctrlX = horizontal ? mx : x1;
+    const ctrlY = horizontal ? y1 : my;
+    parts.push(`<path d="M${x1},${y1} Q${ctrlX},${ctrlY} ${x2},${y2}" fill="none" stroke="currentColor" stroke-opacity="0.7" stroke-width="1.5"${dash}${marker}/>`);
+    if (e.label) {
+      parts.push(`<text x="${mx}" y="${my - 5}" text-anchor="middle" font-size="11" fill="currentColor" opacity="0.85">${escapeHtml(e.label.slice(0, 22))}</text>`);
+    }
+  }
+
+  for (const n of nodes.values()) {
+    const p = pos.get(n.id);
+    if (!p) continue;
+    if (n.shape === 'diamond') {
+      const pts = `${p.cx},${p.y - 4} ${p.x + nodeW + 4},${p.cy} ${p.cx},${p.y + nodeH + 4} ${p.x - 4},${p.cy}`;
+      parts.push(`<polygon points="${pts}" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.5"/>`);
+    } else {
+      const rx = n.shape === 'round' || n.shape === 'stadium' || n.shape === 'circle' ? 18 : 7;
+      parts.push(`<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="${rx}" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.5"/>`);
+    }
+    const shortLabel = n.label.length > 20 ? `${n.label.slice(0, 19)}…` : n.label;
+    parts.push(`<text x="${p.cx}" y="${p.cy + 4}" text-anchor="middle" font-size="12" fill="currentColor">${escapeHtml(shortLabel)}</text>`);
+  }
+
+  parts.push('</svg>');
+  return parts.join('');
+}
+
 function renderCodeBlock(rawLang, code) {
   const lang = sanitizeCodeLang(rawLang);
   const safeLang = escapeHtml(lang);
   const highlighted = highlightCode(code, lang);
+
+  if (lang === 'mermaid') {
+    const svg = renderMermaidSvg(code);
+    if (svg) {
+      return (
+        `<div class="code-block md-mermaid-block">` +
+        `<div class="code-block-header">` +
+        `<span class="code-lang">mermaid</span>` +
+        `<div class="code-block-actions">` +
+        `<button type="button" class="code-toggle-btn md-mermaid-toggle" aria-label="切换源码与图表">源码</button>` +
+        `<button type="button" class="copy-code-btn" aria-label="复制代码">复制</button>` +
+        `</div>` +
+        `</div>` +
+        `<div class="md-mermaid-stage">${svg}</div>` +
+        `<pre hidden><code class="lang-mermaid">${highlighted}</code></pre>` +
+        `</div>`
+      );
+    }
+  }
+
+  const isPreviewable = lang === 'html' || lang === 'htm' || lang === 'svg';
+  const previewBtnHtml = isPreviewable
+    ? `<button type="button" class="code-toggle-btn md-artifact-preview-btn" data-preview-lang="${safeLang}" aria-label="预览渲染效果">预览</button>`
+    : '';
+
   return (
     `<div class="code-block">` +
     `<div class="code-block-header">` +
     `<span class="code-lang">${safeLang}</span>` +
+    `<div class="code-block-actions">` +
+    `${previewBtnHtml}` +
     `<button type="button" class="copy-code-btn" aria-label="复制代码">复制</button>` +
     `</div>` +
+    `</div>` +
     `<pre><code class="lang-${safeLang}">${highlighted}</code></pre>` +
+    (isPreviewable ? `<div class="md-artifact-preview-host" hidden></div>` : '') +
     `</div>`
   );
 }
@@ -199,6 +562,7 @@ function renderCodeBlock(rawLang, code) {
 export function renderInlineMarkdown(text) {
   const cleanedInput = String(text ?? '').replace(/\u0000/g, '');
   const codeTokens = [];
+  const mathTokens = [];
   const linkTokens = [];
 
   // 先提取未转义文本里的行内代码，确保其中的反斜杠/HTML/语法标记原样安全转义。
@@ -207,6 +571,20 @@ export function renderInlineMarkdown(text) {
     const token = `\u0000CODE${codeTokens.length}\u0000`;
     codeTokens.push(`<code>${escapeHtml(rawCode)}</code>`);
     return token;
+  });
+
+  // 行内 LaTeX 数学公式：\(...\) 或非货币形式的 $...$
+  src = src.replace(/\\\(([^)\n]+?)\\\)/g, (_, tex) => {
+    const token = `\u0000MATH${mathTokens.length}\u0000`;
+    mathTokens.push(`<span class="md-math-inline">${formatMathTex(tex)}</span>`);
+    return token;
+  });
+  src = src.replace(/(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\d)/g, (full, prefix, tex) => {
+    // 跳过纯数字货币（如 $100）
+    if (/^\d+(?:[.,]\d+)?$/.test(tex.trim())) return full;
+    const token = `\u0000MATH${mathTokens.length}\u0000`;
+    mathTokens.push(`<span class="md-math-inline">${formatMathTex(tex)}</span>`);
+    return `${prefix}${token}`;
   });
 
   // 安全链接：http(s):// 渲染为外链；本机 file:/// 渲染为定位/复制按钮（绝不执行）；拒绝其他协议。
@@ -236,6 +614,7 @@ export function renderInlineMarkdown(text) {
   html = applyInlineEmphasis(html);
 
   html = html.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkTokens[Number(idx)] || '');
+  html = html.replace(/\u0000MATH(\d+)\u0000/g, (_, idx) => mathTokens[Number(idx)] || '');
   html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '');
   return html;
 }
@@ -396,6 +775,30 @@ export function renderMarkdown(text) {
     const line = lines[i];
     const trimmed = line.trim();
 
+    // Display LaTeX block ($$ ... $$ or \[ ... \])
+    const singleDisplayMath = line.match(/^\s*\$\$(.+?)\$\$\s*$/) || line.match(/^\s*\\\[(.+?)\\\]\s*$/);
+    if (singleDisplayMath) {
+      flushParagraph();
+      closeListsTo(0);
+      html += `<div class="md-math-block">${formatMathTex(singleDisplayMath[1])}</div>`;
+      i += 1;
+      continue;
+    }
+    if (/^\s*\$\$\s*$/.test(line) || /^\s*\\\[\s*$/.test(line)) {
+      flushParagraph();
+      closeListsTo(0);
+      const closeMathRe = /^\s*\$\$\s*$/.test(line) ? /^\s*\$\$\s*$/ : /^\s*\\\]\s*$/;
+      const mathLines = [];
+      i += 1;
+      while (i < lines.length && !closeMathRe.test(lines[i])) {
+        mathLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      html += `<div class="md-math-block">${formatMathTex(mathLines.join('\n'))}</div>`;
+      continue;
+    }
+
     // Fenced code blocks (``` or ~~~)
     const fenceOpen = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
     if (fenceOpen) {
@@ -538,12 +941,125 @@ function flashLocalFileFeedback(button, text) {
   }, 1800);
 }
 
-// 为容器绑定一次委托事件，处理代码块复制按钮与本地 file:// 定位/复制按钮。
+/**
+ * Split streaming Markdown text into stable committed top-level blocks + trailing active tail.
+ * Ensures fenced code blocks (` ``` ` / `~~~`) and display math (`$$`) are never split mid-block.
+ * @param {string} text
+ * @returns {{ committed: string[], tail: string }}
+ */
+export function splitStableMarkdownBlocks(text) {
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
+  if (!normalized) return { committed: [], tail: '' };
+  const lines = normalized.split('\n');
+  const committed = [];
+  let blockLines = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inMathBlock = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inFence && !inMathBlock) {
+      const fenceOpen = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fenceOpen) {
+        inFence = true;
+        fenceChar = fenceOpen[1][0];
+        fenceLen = fenceOpen[1].length;
+        blockLines.push(line);
+        continue;
+      }
+      if (/^\s*\$\$\s*$/.test(line)) {
+        inMathBlock = true;
+        blockLines.push(line);
+        continue;
+      }
+      if (!line.trim()) {
+        if (blockLines.length > 0 && i < lines.length - 1) {
+          committed.push(blockLines.join('\n'));
+          blockLines = [];
+        } else if (blockLines.length > 0) {
+          blockLines.push(line);
+        }
+        continue;
+      }
+      blockLines.push(line);
+    } else if (inFence) {
+      blockLines.push(line);
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+        if (i < lines.length - 1) {
+          committed.push(blockLines.join('\n'));
+          blockLines = [];
+        }
+      }
+    } else if (inMathBlock) {
+      blockLines.push(line);
+      if (/^\s*\$\$\s*$/.test(line)) {
+        inMathBlock = false;
+        if (i < lines.length - 1) {
+          committed.push(blockLines.join('\n'));
+          blockLines = [];
+        }
+      }
+    }
+  }
+
+  return {
+    committed,
+    tail: blockLines.join('\n')
+  };
+}
+
+// 为容器绑定一次委托事件，处理代码块复制、Mermaid 源码切换、HTML/SVG 沙箱预览与本地 file:// 定位。
 export function attachCopyHandler(container) {
   if (!container || attachedContainers.has(container)) return;
   attachedContainers.add(container);
 
   container.addEventListener('click', async (event) => {
+    const mermaidToggle = event.target.closest('.md-mermaid-toggle');
+    if (mermaidToggle && container.contains(mermaidToggle)) {
+      const block = mermaidToggle.closest('.md-mermaid-block');
+      const stage = block?.querySelector('.md-mermaid-stage');
+      const pre = block?.querySelector('pre');
+      if (stage && pre) {
+        const showSource = !stage.hidden;
+        stage.hidden = showSource;
+        pre.hidden = !showSource;
+        mermaidToggle.textContent = showSource ? '图表' : '源码';
+      }
+      return;
+    }
+
+    const previewToggle = event.target.closest('.md-artifact-preview-btn');
+    if (previewToggle && container.contains(previewToggle)) {
+      const block = previewToggle.closest('.code-block');
+      const host = block?.querySelector('.md-artifact-preview-host');
+      const codeEl = block?.querySelector('pre code');
+      if (host && codeEl) {
+        const willShow = host.hidden;
+        host.hidden = !willShow;
+        previewToggle.textContent = willShow ? '隐藏预览' : '预览';
+        if (willShow && !host.querySelector('iframe')) {
+          const lang = previewToggle.getAttribute('data-preview-lang') || 'html';
+          const rawCode = codeEl.textContent || '';
+          const iframe = document.createElement('iframe');
+          iframe.className = 'md-preview-frame';
+          iframe.setAttribute('sandbox', 'allow-scripts');
+          iframe.setAttribute('referrerpolicy', 'no-referrer');
+          iframe.setAttribute('title', '沙箱预览');
+          iframe.srcdoc = lang === 'svg'
+            ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent">${rawCode}</body></html>`
+            : rawCode;
+          host.appendChild(iframe);
+        }
+      }
+      return;
+    }
+
     const fileBtn = event.target.closest('.md-local-file-link');
     if (fileBtn && container.contains(fileBtn)) {
       const filePath = fileBtn.getAttribute('data-file-path') || '';

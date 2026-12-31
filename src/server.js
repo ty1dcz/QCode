@@ -1,13 +1,13 @@
 // HTTP 服务入口：提供聊天、流式 SSE、会话树、工作台与控制 API，并安全托管 public 静态资源。
 import http from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
-import { extname, join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as defaultConfig, loadConfig } from './config.js';
 import { createAgentRuntime } from './runtime/runtime.js';
 import {
   listWorkspaceTree,
   readWorkspaceFile,
+  writeWorkspaceFile,
   searchWorkspace,
   getGitOverview,
   getGitFileDiff,
@@ -18,6 +18,12 @@ import {
 import { saveUpload, readUpload } from './runtime/uploads.js';
 import { redactSecrets } from './runtime/redaction-trace.js';
 import { createCsDemoRouter } from './cs-demo/http-routes.js';
+import {
+  hasTraversalPattern,
+  serveStaticAsset,
+} from './routes/static-assets.js';
+import { handlePlatformControlRoutes } from './routes/terminal-extensions.js';
+import { handleBestOfNRoutes } from './routes/best-of-n.js';
 
 const DEFAULT_PUBLIC_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -25,26 +31,6 @@ const MAX_UPLOAD_BODY_BYTES = 15 * 1024 * 1024; // 15 MB (fits 10 MB binary as b
 const SAFE_RASTER_MIME_RE = /^image\/(png|jpe?g|webp|gif)$/i;
 const VALID_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const HTML_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
-
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.ico': 'image/x-icon',
-  '.txt': 'text/plain; charset=utf-8',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.map': 'application/json; charset=utf-8',
-};
 
 class HttpError extends Error {
   /**
@@ -126,56 +112,6 @@ function safeDecodeIdParam(raw, label = 'id') {
     throw new HttpError(400, `Invalid ${label}`);
   }
   return decoded;
-}
-
-/**
- * Detect suspicious path traversal sequences before URL normalization collapses them.
- * @param {string} rawPath
- * @returns {boolean}
- */
-function hasTraversalPattern(rawPath) {
-  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
-    return true;
-  }
-  const lower = rawPath.toLowerCase();
-  if (lower.includes('%00') || lower.includes('%5c')) {
-    return true;
-  }
-
-  // Check raw segments as well as up to two levels of percent-decoding.
-  let candidate = rawPath;
-  for (let i = 0; i < 3; i += 1) {
-    if (candidate.includes('\0') || candidate.includes('\\')) {
-      return true;
-    }
-    const segments = candidate.split('/');
-    if (segments.some((seg) => seg === '..')) {
-      return true;
-    }
-    let next;
-    try {
-      next = decodeURIComponent(candidate);
-    } catch {
-      return true;
-    }
-    if (next === candidate) break;
-    candidate = next;
-  }
-  return false;
-}
-
-/**
- * Verify targetPath is strictly inside baseDir.
- * @param {string} baseDir
- * @param {string} targetPath
- * @returns {boolean}
- */
-function isPathInside(baseDir, targetPath) {
-  const normalizedBase = baseDir.endsWith(sep) ? baseDir : baseDir + sep;
-  if (process.platform === 'win32') {
-    return targetPath.toLowerCase().startsWith(normalizedBase.toLowerCase());
-  }
-  return targetPath.startsWith(normalizedBase);
 }
 
 function isSameFsPath(a, b) {
@@ -351,98 +287,12 @@ function sendEvent(response, event) {
  * @returns {{ id: string, action: string } | null}
  */
 function matchSessionAction(pathname) {
-  const match = /^\/api\/sessions\/([^/]+)\/(tree|branch|fork|compact|stats|title)$/.exec(pathname);
+  const match = /^\/api\/sessions\/([^/]+)\/(tree|branch|fork|compact|stats|title|meta|export)$/.exec(pathname);
   if (!match) return null;
   return {
     id: safeDecodeIdParam(match[1], 'session id'),
     action: match[2],
   };
-}
-
-/**
- * Safely serve static assets from publicDir only.
- * @param {http.ServerResponse} response
- * @param {string} rawPath
- * @param {string} resolvedPublicDir
- */
-async function serveStatic(response, rawPath, resolvedPublicDir) {
-  if (hasTraversalPattern(rawPath)) {
-    return sendJson(response, 403, { error: 'Forbidden' });
-  }
-
-  let decodedPath;
-  try {
-    decodedPath = decodeURIComponent(rawPath);
-  } catch {
-    return sendJson(response, 400, { error: 'Malformed URL path' });
-  }
-
-  if (decodedPath === '/favicon.ico') {
-    const faviconPath = resolve(resolvedPublicDir, 'favicon.ico');
-    if (isPathInside(resolvedPublicDir, faviconPath)) {
-      try {
-        const info = await stat(faviconPath);
-        if (info.isFile()) {
-          const data = await readFile(faviconPath);
-          response.writeHead(200, {
-            'Content-Type': MIME_TYPES['.ico'],
-            'X-Content-Type-Options': 'nosniff',
-          });
-          return response.end(data);
-        }
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-    }
-    response.writeHead(204);
-    return response.end();
-  }
-
-  let relativePath;
-  if (decodedPath === '/') {
-    relativePath = 'index.html';
-  } else if (decodedPath.startsWith('/public/')) {
-    relativePath = decodedPath.slice('/public/'.length);
-  } else if (decodedPath.startsWith('/')) {
-    relativePath = decodedPath.slice(1);
-  } else {
-    return sendJson(response, 403, { error: 'Forbidden' });
-  }
-
-  if (!relativePath || relativePath.endsWith('/')) {
-    return sendJson(response, 404, { error: 'Static file not found' });
-  }
-
-  const targetPath = resolve(resolvedPublicDir, relativePath);
-  if (!isPathInside(resolvedPublicDir, targetPath)) {
-    return sendJson(response, 403, { error: 'Forbidden' });
-  }
-
-  try {
-    const info = await stat(targetPath);
-    if (!info.isFile()) {
-      return sendJson(response, 404, { error: 'Static file not found' });
-    }
-    const content = await readFile(targetPath);
-    const ext = extname(targetPath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    /** @type {Record<string, string>} */
-    const headers = {
-      'Content-Type': contentType,
-      'X-Content-Type-Options': 'nosniff',
-    };
-    if (ext === '.html') {
-      headers['Content-Security-Policy'] = HTML_CSP;
-      headers['Referrer-Policy'] = 'no-referrer';
-    }
-    response.writeHead(200, headers);
-    return response.end(content);
-  } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
-      return sendJson(response, 404, { error: 'Static file not found' });
-    }
-    throw error;
-  }
 }
 
 /**
@@ -598,6 +448,38 @@ export function createAppServer({
         }
         const rt = await getRuntime();
         return sendJson(response, 200, rt.updateModelSettings(patch));
+      }
+
+      // --- Modular Platform Control Routes (local model discovery, extensions, subagents, stateful terminal) ---
+      if (await handlePlatformControlRoutes({
+        request,
+        response,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        sendEvent,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
+      }
+
+      if (await handleBestOfNRoutes({
+        request,
+        response,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
       }
 
       if (pathname === '/api/models/test' && method === 'POST') {
@@ -1012,12 +894,31 @@ export function createAppServer({
         const limitParam = url.searchParams.get('limit');
         const limit = limitParam ? Math.max(1, Math.min(200, Number(limitParam) || 50)) : 50;
         const workspaceId = (url.searchParams.get('workspaceId') || '').trim() || undefined;
-        /** @type {{ mode?: 'chat' | 'project', workspaceId?: string }} */
+        const archivedParam = (url.searchParams.get('archived') || '').trim().toLowerCase();
+        /** @type {{ mode?: 'chat' | 'project', workspaceId?: string, archived?: string }} */
         const filter = {};
         if (mode) filter.mode = mode;
         if (workspaceId) filter.workspaceId = workspaceId;
+        if (archivedParam === 'all' || archivedParam === 'only' || archivedParam === 'exclude') {
+          filter.archived = archivedParam;
+        }
         const sessions = await rt.listSessions(limit, filter);
         return sendJson(response, 200, { sessions });
+      }
+
+      const deleteSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
+      if (deleteSessionMatch && method === 'DELETE') {
+        if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/sessions/')) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const id = safeDecodeIdParam(deleteSessionMatch[1], 'session id');
+        const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+        const rt = await getRuntime();
+        const result = await rt.deleteSession(id, { force });
+        if (!result?.deleted) {
+          return sendJson(response, 404, { error: 'Session not found' });
+        }
+        return sendJson(response, 200, result);
       }
 
       if (pathname === '/api/sessions' && method === 'POST') {
@@ -1123,6 +1024,49 @@ export function createAppServer({
           }
         }
 
+        if (action === 'meta' && (method === 'PATCH' || method === 'PUT' || method === 'POST')) {
+          if (hasTraversalPattern(rawPath)) {
+            return sendJson(response, 403, { error: 'Forbidden' });
+          }
+          const body = await readJsonBody(request);
+          const patch = {};
+          if (body.pinned !== undefined) patch.pinned = Boolean(body.pinned);
+          if (body.archived !== undefined) patch.archived = Boolean(body.archived);
+          if (body.tags !== undefined) {
+            if (!Array.isArray(body.tags)) {
+              return sendJson(response, 400, { error: 'tags must be an array of strings' });
+            }
+            patch.tags = body.tags;
+          }
+          const updated = await rt.updateSessionMeta(id, patch);
+          return sendJson(response, 200, updated);
+        }
+
+        if (action === 'export' && method === 'GET') {
+          if (hasTraversalPattern(rawPath)) {
+            return sendJson(response, 403, { error: 'Forbidden' });
+          }
+          const format = (url.searchParams.get('format') || 'markdown').trim().toLowerCase();
+          const includeThinking = url.searchParams.get('includeThinking') === '1' || url.searchParams.get('includeThinking') === 'true';
+          const includeTools = url.searchParams.get('includeTools') !== '0' && url.searchParams.get('includeTools') !== 'false';
+          const fullTree = url.searchParams.get('fullTree') === '1' || url.searchParams.get('fullTree') === 'true';
+          const download = url.searchParams.get('download') === '1' || url.searchParams.get('download') === 'true';
+          const exported = await rt.exportSession(id, {
+            format,
+            includeThinking,
+            includeTools,
+            fullTree,
+          });
+          const dispositionType = download ? 'attachment' : 'inline';
+          response.writeHead(200, {
+            'Content-Type': exported.contentType,
+            'Content-Disposition': `${dispositionType}; filename="${exported.filename}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+          });
+          return response.end(exported.content);
+        }
+
         if (action === 'tree' && method === 'GET') {
           const tree = await rt.getTree(id);
           return sendJson(response, 200, {
@@ -1140,8 +1084,11 @@ export function createAppServer({
 
         if (action === 'branch' && method === 'POST') {
           const body = await readJsonBody(request);
-          const leafId = typeof body.leafId === 'string' ? body.leafId.trim() : '';
-          if (!leafId) {
+          const isNullRoot = body.leafId === null;
+          const leafId = isNullRoot
+            ? null
+            : (typeof body.leafId === 'string' ? body.leafId.trim() : '');
+          if (!isNullRoot && !leafId) {
             return sendJson(response, 400, { error: 'leafId is required' });
           }
           try {
@@ -1235,6 +1182,23 @@ export function createAppServer({
         }
         const fileData = await readWorkspaceFile(workspaceRoot, relPath);
         return sendJson(response, 200, fileData);
+      }
+
+      if (pathname === '/api/workspace/file' && method === 'POST') {
+        const body = await readJsonBody(request, 2 * 1024 * 1024);
+        const relPath = typeof body.path === 'string' ? body.path : '';
+        if (!relPath.trim()) {
+          return sendJson(response, 400, { error: 'path is required' });
+        }
+        if (typeof body.content !== 'string') {
+          return sendJson(response, 400, { error: 'content string is required' });
+        }
+        const rt = await getRuntime();
+        const workspaceRoot = getWorkspaceRoot(rt);
+        const saved = await writeWorkspaceFile(workspaceRoot, relPath, body.content, {
+          expectedMtimeMs: body.expectedMtimeMs ?? null,
+        });
+        return sendJson(response, 200, saved);
       }
 
       if (pathname === '/api/workspace/search' && method === 'GET') {
@@ -1953,7 +1917,7 @@ export function createAppServer({
 
       // --- Hardened Static Assets ---
       if (method === 'GET' && !pathname.startsWith('/api/')) {
-        return await serveStatic(response, rawPath, resolvedPublicDir);
+        return await serveStaticAsset(request, response, rawPath, resolvedPublicDir, sendJson);
       }
 
       return sendJson(response, 404, { error: 'Not found' });

@@ -1655,11 +1655,13 @@ describe('pack-cs-demo.js', () => {
     'cs_demo_compose_bgm',
     'cs_demo_apply_bgm',
     'cs_demo_probe',
+    'cs_demo_coach_report',
+    'cs_demo_montage',
   ];
 
-  it('registers all 10 tools with strict valid JSON schemas', () => {
+  it('registers all 12 tools with strict valid JSON schemas', () => {
     const tools = createCsDemoPack({ workspaceRoot: REPO_ROOT });
-    assert.equal(tools.length, 10);
+    assert.equal(tools.length, 12);
     const names = tools.map((t) => t.name);
     for (const expected of EXPECTED_TOOLS) {
       assert.ok(names.includes(expected), `Missing tool ${expected}`);

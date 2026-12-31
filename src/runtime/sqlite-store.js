@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SessionTree, normalizeTitleSource } from './session-tree.js';
+import { SessionTree, normalizeTitleSource, normalizeSessionTags } from './session-tree.js';
 import {
   DEFAULT_SESSION_TITLE,
   MAX_SESSION_TITLE_LEN,
@@ -13,6 +13,7 @@ import {
   extractEntrySearchText,
   openAppDatabase
 } from './sqlite-db.js';
+import { fuseHybridMemoryResults } from './memory-semantic.js';
 
 const DEFAULT_TITLE = DEFAULT_SESSION_TITLE;
 const INTERRUPTED_MESSAGE = '服务重启导致渲染中断，可重试继续';
@@ -321,7 +322,7 @@ export class SqliteSessionStore {
     const id = String(sessionId);
     const { db } = this._ensureDb();
     const sessionRow = db
-      .prepare('SELECT id, created_at, cwd, parent_session_id, title, title_source, leaf_id, mode, workspace_id FROM sessions WHERE id = ?')
+      .prepare('SELECT id, created_at, cwd, parent_session_id, title, title_source, leaf_id, mode, workspace_id, pinned, archived, tags_json FROM sessions WHERE id = ?')
       .get(id);
 
     if (!sessionRow) {
@@ -341,6 +342,9 @@ export class SqliteSessionStore {
       (titleSource === 'llm' || titleSource === 'manual') &&
       Boolean(storedTitle) &&
       storedTitle !== DEFAULT_TITLE;
+    const pinned = Boolean(sessionRow.pinned);
+    const archived = Boolean(sessionRow.archived);
+    const tags = normalizeSessionTags(safeJsonParse(sessionRow.tags_json, []));
 
     const header = {
       type: 'session',
@@ -351,7 +355,10 @@ export class SqliteSessionStore {
       mode,
       workspaceId,
       ...(sessionRow.parent_session_id ? { parentSessionId: sessionRow.parent_session_id } : {}),
-      ...(hasExplicitTitle ? { title: storedTitle, titleSource } : {})
+      ...(hasExplicitTitle ? { title: storedTitle, titleSource } : {}),
+      ...(pinned ? { pinned: true } : {}),
+      ...(archived ? { archived: true } : {}),
+      ...(tags.length > 0 ? { tags } : {})
     };
 
     const lines = [JSON.stringify(header), ...entryRows.map((row) => row.payload_json)];
@@ -387,7 +394,7 @@ export class SqliteSessionStore {
 
     runInTransaction(db, () => {
       const existingRow = db
-        .prepare('SELECT title, title_source FROM sessions WHERE id = ?')
+        .prepare('SELECT title, title_source, pinned, archived, tags_json FROM sessions WHERE id = ?')
         .get(sessionId);
       const existingTitleSource = normalizeTitleSource(existingRow?.title_source);
       const existingTitle = typeof existingRow?.title === 'string' ? existingRow.title.trim() : '';
@@ -405,9 +412,19 @@ export class SqliteSessionStore {
         titleSource = existingTitleSource;
       }
 
+      const pinned = header.pinned !== undefined
+        ? (header.pinned ? 1 : 0)
+        : (existingRow?.pinned ? 1 : 0);
+      const archived = header.archived !== undefined
+        ? (header.archived ? 1 : 0)
+        : (existingRow?.archived ? 1 : 0);
+      const tagsJson = header.tags !== undefined
+        ? JSON.stringify(normalizeSessionTags(header.tags))
+        : (typeof existingRow?.tags_json === 'string' ? existingRow.tags_json : '[]');
+
       db.prepare(`
-        INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, title_source, leaf_id, entry_count, mode, workspace_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sessions (id, created_at, updated_at, cwd, parent_session_id, title, title_source, leaf_id, entry_count, mode, workspace_id, pinned, archived, tags_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           created_at = excluded.created_at,
           updated_at = excluded.updated_at,
@@ -418,7 +435,10 @@ export class SqliteSessionStore {
           leaf_id = excluded.leaf_id,
           entry_count = excluded.entry_count,
           mode = excluded.mode,
-          workspace_id = excluded.workspace_id
+          workspace_id = excluded.workspace_id,
+          pinned = excluded.pinned,
+          archived = excluded.archived,
+          tags_json = excluded.tags_json
       `).run(
         sessionId,
         header.createdAt || now,
@@ -430,7 +450,10 @@ export class SqliteSessionStore {
         leafId,
         entries.length,
         mode,
-        workspaceId
+        workspaceId,
+        pinned,
+        archived,
+        tagsJson
       );
 
       db.prepare('DELETE FROM session_entries WHERE session_id = ?').run(sessionId);
@@ -641,14 +664,23 @@ export class SqliteSessionStore {
       params.push(opts.workspaceId.trim());
     }
 
+    const archivedFilter = typeof opts.archived === 'string'
+      ? opts.archived.trim().toLowerCase()
+      : (opts.includeArchived ? 'all' : 'exclude');
+    if (archivedFilter === 'only' || archivedFilter === 'true') {
+      where.push('archived = 1');
+    } else if (archivedFilter !== 'all') {
+      where.push('archived = 0');
+    }
+
     let sql = `
-      SELECT id, title, title_source, updated_at, leaf_id, entry_count, mode, workspace_id, cwd
+      SELECT id, title, title_source, updated_at, leaf_id, entry_count, mode, workspace_id, cwd, pinned, archived, tags_json
       FROM sessions
     `;
     if (where.length > 0) {
       sql += ` WHERE ${where.join(' AND ')}`;
     }
-    sql += ' ORDER BY updated_at DESC, rowid DESC LIMIT ?';
+    sql += ' ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?';
     params.push(safeLimit);
 
     const rows = db.prepare(sql).all(...params);
@@ -665,9 +697,66 @@ export class SqliteSessionStore {
         entryCount: Number(row.entry_count) || 0,
         mode,
         workspaceId,
-        cwd: mode === 'chat' ? '' : (row.cwd || '')
+        cwd: mode === 'chat' ? '' : (row.cwd || ''),
+        pinned: Boolean(row.pinned),
+        archived: Boolean(row.archived),
+        tags: normalizeSessionTags(safeJsonParse(row.tags_json, []))
       };
     });
+  }
+
+  /**
+   * Update session metadata (`pinned`, `archived`, `tags`) without altering `updated_at`.
+   * @param {string} sessionId
+   * @param {{ pinned?: boolean, archived?: boolean, tags?: string[] }} patch
+   * @returns {Promise<{ updated: boolean, sessionId: string, pinned?: boolean, archived?: boolean, tags?: string[], reason?: 'not_found' }>}
+   */
+  async updateSessionMeta(sessionId, patch = {}) {
+    const id = String(sessionId);
+    const { db } = this._ensureDb();
+    return runInTransaction(db, () => {
+      const row = db
+        .prepare('SELECT id, pinned, archived, tags_json FROM sessions WHERE id = ?')
+        .get(id);
+      if (!row) {
+        return { updated: false, sessionId: id, reason: 'not_found' };
+      }
+      const nextPinned = patch.pinned !== undefined ? Boolean(patch.pinned) : Boolean(row.pinned);
+      const nextArchived = patch.archived !== undefined ? Boolean(patch.archived) : Boolean(row.archived);
+      const nextTags = patch.tags !== undefined
+        ? normalizeSessionTags(patch.tags)
+        : normalizeSessionTags(safeJsonParse(row.tags_json, []));
+      db.prepare('UPDATE sessions SET pinned = ?, archived = ?, tags_json = ? WHERE id = ?').run(
+        nextPinned ? 1 : 0,
+        nextArchived ? 1 : 0,
+        JSON.stringify(nextTags),
+        id
+      );
+      return {
+        updated: true,
+        sessionId: id,
+        pinned: nextPinned,
+        archived: nextArchived,
+        tags: nextTags
+      };
+    });
+  }
+
+  /**
+   * Permanently delete a session and its associated entries/FTS rows.
+   * @param {string} sessionId
+   * @returns {Promise<{ deleted: boolean, sessionId: string }>}
+   */
+  async deleteSession(sessionId) {
+    const { db } = this._ensureDb();
+    const id = String(sessionId);
+    const deleted = runInTransaction(db, () => {
+      const existing = db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(id);
+      db.prepare('DELETE FROM session_entries_fts WHERE session_id = ?').run(id);
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+      return Boolean(existing);
+    });
+    return { deleted, sessionId: id };
   }
 
   /**
@@ -675,12 +764,7 @@ export class SqliteSessionStore {
    * @returns {Promise<void>}
    */
   async clearSession(sessionId) {
-    const { db } = this._ensureDb();
-    const id = String(sessionId);
-    runInTransaction(db, () => {
-      db.prepare('DELETE FROM session_entries_fts WHERE session_id = ?').run(id);
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
-    });
+    await this.deleteSession(sessionId);
   }
 
   /**
@@ -1357,9 +1441,78 @@ export function createMemoryRepository(dbHandle) {
     return lines.join('\n');
   }
 
+  /**
+   * Persist or update a dense embedding vector for a memory entry.
+   * @param {string} memoryId
+   * @param {number[]} vector
+   * @param {string} [model]
+   */
+  function saveEmbedding(memoryId, vector, model = 'embedding') {
+    const id = String(memoryId ?? '').trim();
+    if (!id || !Array.isArray(vector) || vector.length === 0) return false;
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO memory_embeddings (memory_id, model, dims, vector_json, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(memory_id) DO UPDATE SET
+        model = excluded.model,
+        dims = excluded.dims,
+        vector_json = excluded.vector_json,
+        updated_at = excluded.updated_at
+    `).run(id, String(model || 'embedding').slice(0, 120), vector.length, JSON.stringify(vector), now);
+    return true;
+  }
+
+  /**
+   * Load all persisted dense embeddings keyed by `memory_id`.
+   * @returns {Map<string, number[]>}
+   */
+  function getEmbeddingsMap() {
+    /** @type {Map<string, number[]>} */
+    const map = new Map();
+    try {
+      const rows = db.prepare('SELECT memory_id, vector_json FROM memory_embeddings').all();
+      for (const row of rows) {
+        const parsed = safeJsonParse(row.vector_json, null);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          map.set(row.memory_id, parsed);
+        }
+      }
+    } catch {
+      // Table might not exist in legacy test fixtures; fail open cleanly.
+    }
+    return map;
+  }
+
+  /**
+   * Hybrid lexical (FTS5/LIKE) + semantic (stored dense embeddings + offline CJK/Latin sparse vectors) search.
+   * @param {string} query
+   * @param {{ category?: string, limit?: number, queryEmbedding?: number[] | null, minScore?: number }} [options]
+   */
+  function searchHybrid(query, { category, limit = 20, queryEmbedding = null, minScore = 0.08 } = {}) {
+    const trimmed = normalizeSearchQuery(query);
+    if (!trimmed) return [];
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || 20)), 100);
+    const lexicalHits = search(trimmed, { category, limit: safeLimit });
+    const allMemories = list({ category, limit: 200 });
+    const embeddingsById = queryEmbedding ? getEmbeddingsMap() : new Map();
+    return fuseHybridMemoryResults({
+      query: trimmed,
+      lexicalHits,
+      allMemories,
+      embeddingsById,
+      queryEmbedding,
+      limit: safeLimit,
+      minScore
+    });
+  }
+
   return {
     save,
     search,
+    searchHybrid,
+    saveEmbedding,
+    getEmbeddingsMap,
     list,
     remove,
     getPromptSummary

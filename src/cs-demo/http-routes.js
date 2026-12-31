@@ -35,6 +35,13 @@ import {
   createRenderJobManager,
   probeVideo,
   renderHighlightReel,
+  resolveRadarImage,
+  buildCoachReport,
+  buildInteractiveReplayData,
+  buildSeasonMontagePlan,
+  convertVideoToVerticalShorts,
+  pickBestEncoder,
+  buildFfmpegEncoderArgs,
 } from './index.js';
 
 const ROUTE_PREFIX = '/api/cs-demo';
@@ -431,6 +438,17 @@ function resolveAllowedDemoPath(rawDemoPath, workspaceRoot) {
   }
 
   return { path: realCandidate, stat: realStat };
+}
+
+/**
+ * Alias returning `{ realPath, path, stat }` for strict demo path validation.
+ * @param {unknown} rawDemoPath
+ * @param {string} workspaceRoot
+ * @returns {{ realPath: string, path: string, stat: fs.Stats }}
+ */
+function resolveSafeDemoFile(rawDemoPath, workspaceRoot) {
+  const resolved = resolveAllowedDemoPath(rawDemoPath, workspaceRoot);
+  return { realPath: resolved.path, path: resolved.path, stat: resolved.stat };
 }
 
 /**
@@ -1272,6 +1290,16 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
   }
 
   /**
+   * Return parsed demo summary via the bounded `(realPath, mtimeMs, size)` cache.
+   * @param {string} realPath
+   * @returns {any}
+   */
+  function getCachedOrParseSummary(realPath) {
+    const stat = fs.statSync(realPath);
+    return getCachedSummary(realPath, stat, false).data;
+  }
+
+  /**
    * Parse common highlight selection options from a JSON body.
    * @param {Record<string, any>} body
    */
@@ -2093,6 +2121,221 @@ export function createCsDemoRouter({ workspaceRoot = process.cwd(), jobManager: 
         }
         const outputs = listRenderedOutputs(root);
         sendJson(res, 200, { outputs });
+        return true;
+      }
+
+      // GET /api/cs-demo/radar/:map (serves official radar PNG strictly via resolveRadarImage)
+      const radarMatch = /^\/api\/cs-demo\/radar\/([^/]+)$/.exec(pathname);
+      if (radarMatch) {
+        if (method !== 'GET') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'GET' });
+        }
+        const rawMap = safeDecodeId(radarMatch[1]);
+        if (!/^[a-z0-9_]{2,40}$/i.test(rawMap)) {
+          throw new RouteHttpError(400, 'Invalid map name');
+        }
+        const radarPath = resolveRadarImage(rawMap, { workspaceRoot: root });
+        if (!radarPath || !fs.existsSync(radarPath)) {
+          throw new RouteHttpError(404, `Radar image not found for map: ${rawMap}`);
+        }
+        const pngData = fs.readFileSync(radarPath);
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(pngData);
+        return true;
+      }
+
+      // POST /api/cs-demo/replay-data (interactive 2D Canvas tactical replay payload)
+      if (pathname === `${ROUTE_PREFIX}/replay-data`) {
+        if (method !== 'POST') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'POST' });
+        }
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+        const safeDemo = resolveSafeDemoFile(body.demoPath, root);
+        const summary = getCachedOrParseSummary(safeDemo.realPath);
+        const replayData = buildInteractiveReplayData(safeDemo.realPath, {
+          summary,
+          roundNum: body.roundNum,
+          startTick: body.startTick,
+          endTick: body.endTick,
+          tickStep: body.tickStep,
+        });
+        sendJson(res, 200, { replayData });
+        return true;
+      }
+
+      // POST /api/cs-demo/coach-report (AI Esports Coach tactical review report)
+      if (pathname === `${ROUTE_PREFIX}/coach-report`) {
+        if (method !== 'POST') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'POST' });
+        }
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+        const safeDemo = resolveSafeDemoFile(body.demoPath, root);
+        const summary = getCachedOrParseSummary(safeDemo.realPath);
+        const report = buildCoachReport(summary, { player: body.player || '' });
+        sendJson(res, 200, { report });
+        return true;
+      }
+
+      // POST /api/cs-demo/montage/render (Queue end-to-end Multi-Demo season montage render job)
+      if (pathname === `${ROUTE_PREFIX}/montage/render`) {
+        if (method !== 'POST') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'POST' });
+        }
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+        if (body.demoPaths !== undefined && !Array.isArray(body.demoPaths)) {
+          throw new RouteHttpError(400, 'demoPaths must be an array');
+        }
+        let demoPaths = [];
+        if (Array.isArray(body.demoPaths) && body.demoPaths.length > 0) {
+          if (body.demoPaths.length > 24) {
+            throw new RouteHttpError(400, 'demoPaths has too many entries (max 24)');
+          }
+          demoPaths = body.demoPaths.map((p) => resolveSafeDemoFile(p, root).realPath);
+        } else {
+          const allDemos = listAvailableDemos({ workspaceRoot: root, includeSteamReplays: body.includeSteamReplays !== false });
+          const maxDemos = parseOptionalNumber(body.maxDemos, { name: 'maxDemos', min: 1, max: 12, integer: true }) ?? 6;
+          demoPaths = allDemos.slice(0, maxDemos).map((d) => resolveSafeDemoFile(d.path, root).realPath);
+        }
+        if (demoPaths.length === 0) {
+          throw new RouteHttpError(400, 'No valid .dem files found for season montage');
+        }
+
+        const outputName = parseSafeOutputName(body.outputName);
+        if (outputName !== undefined) {
+          const rendersDir = path.resolve(root, 'renders');
+          const resolvedOut = path.resolve(rendersDir, /\.mp4$/i.test(outputName) ? outputName : `${outputName}.mp4`);
+          if (!isPathInside(rendersDir, resolvedOut) || !isSameDir(path.dirname(resolvedOut), rendersDir)) {
+            throw new RouteHttpError(403, 'Invalid outputName (path traversal not allowed)');
+          }
+        }
+
+        const player = parseOptionalString(body.player, 'player', 160);
+        const minKills = parseOptionalNumber(body.minKills, { name: 'minKills', min: 1, max: 5, integer: true });
+        const tags = parseOptionalStringArray(body.tags, 'tags');
+        const maxClips = parseOptionalNumber(body.maxClips, { name: 'maxClips', min: 1, max: 24, integer: true });
+        const engine = body.engine !== undefined && body.engine !== null && body.engine !== ''
+          ? parseEngine(body.engine)
+          : 'radar';
+        const width = parseOptionalNumber(body.width, { name: 'width', min: 320, max: 3840, integer: true });
+        const height = parseOptionalNumber(body.height, { name: 'height', min: 240, max: 2160, integer: true });
+        const fps = parseOptionalNumber(body.fps, { name: 'fps', min: 10, max: 120, integer: true });
+        const transitionSec = parseOptionalNumber(body.transitionSec, { name: 'transitionSec', min: 0, max: 2 });
+        const fxOpts = parseRenderFxBodyOptions(body);
+        const bgmOpts = parseBgmBodyOptions(body);
+        if (
+          bgmOpts.bgm
+          && (
+            bgmOpts.bgm.includes('/')
+            || bgmOpts.bgm.includes('\\')
+            || bgmOpts.bgm.includes('..')
+            || /^[a-zA-Z]:/.test(bgmOpts.bgm)
+          )
+        ) {
+          throw new RouteHttpError(403, 'Invalid bgm reference (path traversal not allowed)');
+        }
+        const bgmSeed = parseOptionalSeed(body.bgmSeed, 'bgmSeed');
+
+        if (typeof jobManager.startMontageJob !== 'function') {
+          throw new RouteHttpError(501, 'Season montage rendering is not supported by this job manager');
+        }
+        const job = jobManager.startMontageJob({
+          demoPaths,
+          engine,
+          ...(player !== undefined ? { player } : {}),
+          ...(minKills !== undefined ? { minKills } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          ...(maxClips !== undefined ? { maxClips } : {}),
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+          ...(fps !== undefined ? { fps } : {}),
+          ...(fxOpts.quality !== undefined ? { quality: fxOpts.quality } : {}),
+          ...(fxOpts.transition !== undefined ? { transition: fxOpts.transition } : {}),
+          ...(transitionSec !== undefined ? { transitionSec } : {}),
+          ...(fxOpts.aspect !== undefined ? { aspect: fxOpts.aspect } : {}),
+          ...(bgmOpts.bgm !== undefined ? { bgm: bgmOpts.bgm } : {}),
+          ...(bgmOpts.bgmStyle !== undefined ? { bgmStyle: bgmOpts.bgmStyle } : {}),
+          ...(bgmOpts.bgmBpm !== undefined ? { bgmBpm: bgmOpts.bgmBpm } : {}),
+          ...(bgmOpts.bgmKey !== undefined ? { bgmKey: bgmOpts.bgmKey } : {}),
+          ...(bgmOpts.bgmScale !== undefined ? { bgmScale: bgmOpts.bgmScale } : {}),
+          ...(bgmSeed !== undefined ? { bgmSeed } : {}),
+          ...(bgmOpts.bgmTitle !== undefined ? { bgmTitle: bgmOpts.bgmTitle } : {}),
+          ...(bgmOpts.bgmVolume !== undefined ? { bgmVolume: bgmOpts.bgmVolume } : {}),
+          ...(bgmOpts.bgmDucking !== undefined ? { bgmDucking: bgmOpts.bgmDucking } : {}),
+          ...(outputName !== undefined ? { outputName } : {}),
+        });
+        sendJson(res, 202, { job });
+        return true;
+      }
+
+      // POST /api/cs-demo/montage (Multi-Demo season montage plan)
+      if (pathname === `${ROUTE_PREFIX}/montage`) {
+        if (method !== 'POST') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'POST' });
+        }
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+        let demoPaths = [];
+        if (Array.isArray(body.demoPaths) && body.demoPaths.length > 0) {
+          demoPaths = body.demoPaths.map((p) => resolveSafeDemoFile(p, root).realPath);
+        } else {
+          const allDemos = listAvailableDemos({ workspaceRoot: root, includeSteamReplays: body.includeSteamReplays !== false });
+          demoPaths = allDemos.slice(0, Math.min(12, Math.max(1, Number(body.maxDemos) || 6))).map((d) => d.path);
+        }
+        const plan = buildSeasonMontagePlan({
+          demoPaths,
+          player: body.player || '',
+          minKills: body.minKills,
+          tags: body.tags,
+          maxClips: body.maxClips,
+          transitionSec: body.transitionSec,
+          parseSummaryFn: (p) => getCachedOrParseSummary(p),
+        });
+        sendJson(res, 200, { plan });
+        return true;
+      }
+
+      // POST /api/cs-demo/vertical-shorts (Convert existing rendered MP4 inside renders/ to 9:16 1080x1920)
+      if (pathname === `${ROUTE_PREFIX}/vertical-shorts`) {
+        if (method !== 'POST') {
+          throw new RouteHttpError(405, 'Method not allowed', { Allow: 'POST' });
+        }
+        const body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+        const rawFile = String(body.file || body.videoPath || '').trim();
+        if (!rawFile || rawFile.includes('/') || rawFile.includes('\\') || rawFile.includes('..') || rawFile.startsWith('.')) {
+          throw new RouteHttpError(400, 'Invalid render video filename');
+        }
+        const rendersDir = path.resolve(root, 'renders');
+        const inputPath = path.resolve(rendersDir, rawFile);
+        if (!isPathInside(rendersDir, inputPath) || !fs.existsSync(inputPath)) {
+          throw new RouteHttpError(404, 'Rendered video not found');
+        }
+        const env = detectCsDemoEnv({ workspaceRoot: root });
+        if (!env.ffmpeg?.available || !env.ffmpeg.path) {
+          throw new RouteHttpError(503, 'FFmpeg is not available');
+        }
+        const stem = path.basename(rawFile, path.extname(rawFile));
+        const outName = `${stem}_9x16.mp4`;
+        const outputPath = path.resolve(rendersDir, outName);
+        const enc = pickBestEncoder(env);
+        const builtEnc = buildFfmpegEncoderArgs(enc, { quality: body.quality || 'high' });
+        const encoderArgs = builtEnc.args.split(/\s+/).filter(Boolean);
+        const converted = await convertVideoToVerticalShorts({
+          ffmpegPath: env.ffmpeg.path,
+          inputPath,
+          outputPath,
+          encoderArgs,
+          zoom: body.zoom,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          fileName: outName,
+          outputUrl: `${MEDIA_URL_PREFIX}${encodeURIComponent(outName)}`,
+          width: converted.width,
+          height: converted.height,
+        });
         return true;
       }
 

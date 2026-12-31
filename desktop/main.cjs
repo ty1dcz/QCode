@@ -12,7 +12,10 @@ const {
   app,
   BrowserWindow,
   Menu,
+  Notification,
+  Tray,
   dialog,
+  globalShortcut,
   ipcMain,
   nativeImage,
   nativeTheme,
@@ -108,6 +111,12 @@ let autoCheckTimer = null;
 let autoCheckInterval = null;
 let didScheduleAutoCheck = false;
 let lastAutoCheckAt = 0;
+let appTray = null;
+let desktopPrefs = {
+  globalShortcut: 'CommandOrControl+Shift+Q',
+  notificationsEnabled: true,
+  minimizeToTray: false
+};
 const windows = new Set();
 
 const updater = createUpdaterService({
@@ -1376,6 +1385,45 @@ function registerIpcHandlers() {
 
   ipcMain.handle('desktop:get-logs', () => logs.slice());
 
+  ipcMain.handle('desktop:get-prefs', (event) => {
+    assertTrustedIpcSender(event);
+    return { ...desktopPrefs };
+  });
+
+  ipcMain.handle('desktop:set-prefs', (event, patch) => {
+    assertTrustedIpcSender(event);
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.notificationsEnabled === 'boolean') {
+        desktopPrefs.notificationsEnabled = patch.notificationsEnabled;
+      }
+      if (typeof patch.minimizeToTray === 'boolean') {
+        desktopPrefs.minimizeToTray = patch.minimizeToTray;
+      }
+    }
+    return { ok: true, prefs: { ...desktopPrefs } };
+  });
+
+  ipcMain.handle('desktop:notify', (event, payload = {}) => {
+    assertTrustedIpcSender(event);
+    if (!desktopPrefs.notificationsEnabled || !Notification.isSupported()) {
+      return { ok: false, skipped: true };
+    }
+    const title = String(payload?.title || 'Q').trim().slice(0, 100);
+    const body = String(payload?.body || '').trim().slice(0, 300);
+    const icon = loadAppIcon() || undefined;
+    const notif = new Notification({ title, body, icon });
+    notif.on('click', () => {
+      const win = getPrimaryWindow();
+      if (win) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+    });
+    notif.show();
+    return { ok: true };
+  });
+
   ipcMain.handle('desktop:updater-get-state', (event) => {
     assertTrustedIpcSender(event);
     return updater.getSnapshot();
@@ -1563,6 +1611,62 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   });
 }
 
+function setupTrayAndGlobalShortcut(icon) {
+  if (isSmokeTest) return;
+  try {
+    if (!appTray) {
+      const trayIcon = icon ? icon.resize({ width: 16, height: 16 }) : nativeImage.createEmpty();
+      appTray = new Tray(trayIcon);
+      appTray.setToolTip('Q — AI Coding & CS2 Demo Workbench');
+      const togglePrimary = () => {
+        const win = getPrimaryWindow();
+        if (!win) {
+          createWindow();
+          return;
+        }
+        if (win.isVisible() && win.isFocused()) {
+          win.hide();
+        } else {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+      };
+      appTray.on('click', togglePrimary);
+      appTray.setContextMenu(Menu.buildFromTemplate([
+        { label: '显示 / 隐藏 Q', click: togglePrimary },
+        { label: '新建窗口', click: () => createWindow() },
+        { type: 'separator' },
+        { label: '退出 Q', click: () => { isQuitting = true; app.quit(); } }
+      ]));
+    }
+  } catch (err) {
+    appendLog('system', `Tray initialization skipped: ${err?.message || err}`);
+  }
+
+  try {
+    if (desktopPrefs.globalShortcut) {
+      globalShortcut.register(desktopPrefs.globalShortcut, () => {
+        const win = getPrimaryWindow();
+        if (!win) {
+          createWindow();
+          return;
+        }
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      });
+    }
+  } catch (err) {
+    appendLog('system', `Global shortcut registration skipped: ${err?.message || err}`);
+  }
+}
+
+app.on('will-quit', () => {
+  try { globalShortcut.unregisterAll(); } catch {}
+  try { appTray?.destroy?.(); appTray = null; } catch {}
+});
+
 app.whenReady().then(async () => {
   nativeTheme.themeSource = 'dark';
   const icon = loadAppIcon();
@@ -1576,6 +1680,7 @@ app.whenReady().then(async () => {
     return;
   }
   buildMenu();
+  setupTrayAndGlobalShortcut(icon);
   createWindow();
   startBackend({ navigateOnReady: true }).then((result) => {
     if (result?.ok && !didScheduleAutoCheck) {

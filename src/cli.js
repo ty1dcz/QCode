@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // Layer 3 (pi-coding-agent): Standalone terminal coding agent REPL and single-shot CLI.
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import readline from 'node:readline';
 import { loadConfig } from './config.js';
 import { createAgentRuntime } from './runtime/runtime.js';
@@ -13,21 +15,35 @@ function printUsage() {
     '',
     'Options:',
     '  --session <id>          Resume or create a specific session ID',
-    '  --packs <list>          Tool packs: all or comma-separated list (files,web,data)',
+    '  --packs <list>          Tool packs: all or comma-separated (files,web,data,coding,intel,cdp,cs-demo)',
+    '  --mode <mode>           Permission mode: read-only | ask | auto',
+    '  --model <name>          Override model name for this session',
+    '  --protocol <proto>      API protocol: chat_completions | responses | anthropic_messages | gemini_native',
     '  --print "<prompt>"      Single-shot non-interactive mode',
     '  -h, --help              Show this help message',
     '',
     'REPL slash commands:',
-    '  /help                   Show available slash commands',
-    '  /new                    Start a new session',
-    '  /sessions               List saved sessions',
-    '  /tree                   Show the current session entry tree',
-    '  /branch <entryId>       Switch active branch leaf to <entryId>',
-    '  /fork <entryId>         Fork branch at <entryId> into a new session',
-    '  /compact                Compact older turns while preserving tool pairs',
-    '  /tools                  List active tools and enabled packs',
-    '  /status                 Show runtime configuration and status',
-    '  /exit                   Close the CLI gracefully'
+    '  /help                         Show available slash commands',
+    '  /new [chat|project]           Start a new session',
+    '  /sessions                     List saved sessions',
+    '  /delete <sessionId>           Delete a saved session',
+    '  /tree                         Show the current session entry tree',
+    '  /branch <entryId|root>        Switch active branch leaf (use "root" for null)',
+    '  /fork <entryId>               Fork branch at <entryId> into a new session',
+    '  /compact                      Compact older turns while preserving tool pairs',
+    '  /export [md|html|jsonl] [out] Export current session (default: outputs/)',
+    '  /mode [read-only|ask|auto]    Inspect or switch permission mode',
+    '  /plan [build|plan]            Inspect or switch work mode (build / plan)',
+    '  /model [name]                 Inspect or switch active model',
+    '  /checkpoints                  List file edit checkpoints for this session',
+    '  /rollback <checkpointId>      Rollback a file edit checkpoint',
+    '  /worktrees                    List active Git worktrees',
+    '  /mcp                          List configured MCP servers',
+    '  /memory [list|search <q>]     Inspect or search long-term memories',
+    '  /extensions                   List discovered runtime extensions',
+    '  /tools                        List active tools and enabled packs',
+    '  /status                       Show runtime configuration and status',
+    '  /exit                         Close the CLI gracefully'
   ].join('\n'));
 }
 
@@ -35,10 +51,13 @@ function printUsage() {
  * Parse command-line arguments without external dependencies.
  * @param {string[]} argv
  */
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     sessionId: '',
     packs: '',
+    mode: '',
+    model: '',
+    protocol: '',
     printPrompt: null,
     help: false
   };
@@ -67,6 +86,12 @@ function parseArgs(argv) {
       opts.sessionId = readValue();
     } else if (flag === '--packs') {
       opts.packs = readValue();
+    } else if (flag === '--mode') {
+      opts.mode = readValue();
+    } else if (flag === '--model') {
+      opts.model = readValue();
+    } else if (flag === '--protocol') {
+      opts.protocol = readValue();
     } else if (flag === '--print' || flag === '-p') {
       opts.printPrompt = readValue();
     } else {
@@ -193,7 +218,7 @@ function formatUsage(usage) {
  * @param {string} message
  * @param {AbortSignal} signal
  */
-async function executePrompt(runtime, sessionId, message, signal) {
+async function executePrompt(runtime, sessionId, message, signal, { askApproval } = {}) {
   let needsNewlineBeforeTool = false;
   let emittedAnyText = false;
   let hadError = false;
@@ -207,6 +232,31 @@ async function executePrompt(runtime, sessionId, message, signal) {
       case 'cache_hit':
         cacheHit = true;
         break;
+      case 'approval_required': {
+        if (needsNewlineBeforeTool) {
+          process.stdout.write('\n');
+          needsNewlineBeforeTool = false;
+        }
+        const reqId = event.requestId;
+        const toolName = event.toolName || 'tool';
+        const preview = formatArgsPreview(event.args);
+        if (typeof askApproval === 'function' && reqId) {
+          void askApproval(`Approve ${toolName}${preview ? ` ${preview}` : ''}? [y=once / a=always / n=deny]: `)
+            .then((answer) => {
+              const norm = String(answer || 'n').trim().toLowerCase();
+              const decision = norm === 'a' || norm === 'always'
+                ? 'allow_session'
+                : (norm === 'y' || norm === 'yes' ? 'allow_once' : 'deny');
+              runtime.resolveApproval(reqId, decision);
+            })
+            .catch(() => {
+              runtime.resolveApproval(reqId, 'deny');
+            });
+        } else if (reqId) {
+          runtime.resolveApproval(reqId, 'deny');
+        }
+        break;
+      }
       case 'message_update': {
         const delta = event.assistantMessageEvent?.type === 'text_delta'
           ? event.assistantMessageEvent.delta
@@ -309,10 +359,15 @@ async function main() {
 
   const overrides = {};
   if (opts.packs) overrides.enabledToolPacks = opts.packs;
+  if (opts.model) overrides.openAiModel = opts.model;
+  if (opts.protocol) overrides.apiProtocol = opts.protocol;
   const config = loadConfig(overrides);
 
   const runtime = createAgentRuntime({ config });
   await runtime.init();
+  if (opts.mode && ['read-only', 'ask', 'auto'].includes(opts.mode.toLowerCase())) {
+    await runtime.setPermissionMode(opts.mode.toLowerCase());
+  }
 
   let activeAbortController = null;
   let closing = false;
@@ -417,26 +472,152 @@ async function main() {
 
     switch (cmd) {
       case '/help':
-        console.log([
-          'Commands:',
-          '  /help                Show this help message',
-          '  /new                 Start a new session',
-          '  /sessions            List saved sessions',
-          '  /tree                Display the current session tree',
-          '  /branch <entryId>    Switch active branch leaf to <entryId>',
-          '  /fork <entryId>      Fork branch at <entryId> into a new session',
-          '  /compact             Compact older turns at a safe turn boundary',
-          '  /tools               List active tools and enabled packs',
-          '  /status              Show runtime status',
-          '  /exit                Exit the REPL'
-        ].join('\n'));
+        printUsage();
         return true;
 
       case '/new': {
-        const created = await runtime.createSession();
+        const requestedMode = arg === 'chat' || arg === 'project' ? arg : undefined;
+        const created = await runtime.createSession(undefined, requestedMode ? { mode: requestedMode } : {});
         session = created;
         sessionId = created.sessionId;
-        console.log(`New session: ${sessionId}`);
+        console.log(`New session: ${sessionId} (mode: ${created.mode})`);
+        return true;
+      }
+
+      case '/delete': {
+        if (!arg) {
+          console.log('Usage: /delete <sessionId>');
+          return true;
+        }
+        const res = await runtime.deleteSession(arg);
+        console.log(res.deleted ? `Deleted session: ${arg}` : `Session not found: ${arg}`);
+        if (arg === sessionId) {
+          const fresh = await runtime.createSession();
+          session = fresh;
+          sessionId = fresh.sessionId;
+          console.log(`Switched to fresh session: ${sessionId}`);
+        }
+        return true;
+      }
+
+      case '/mode': {
+        if (!arg) {
+          const perms = await runtime.getPermissions();
+          console.log(`Permission mode: ${perms.mode} (read-only | ask | auto)`);
+          return true;
+        }
+        const next = arg.toLowerCase();
+        if (!['read-only', 'ask', 'auto'].includes(next)) {
+          console.log('Usage: /mode [read-only|ask|auto]');
+          return true;
+        }
+        await runtime.setPermissionMode(next);
+        console.log(`Permission mode switched to: ${next}`);
+        return true;
+      }
+
+      case '/plan': {
+        if (!arg) {
+          const wm = await runtime.getSessionWorkMode(sessionId);
+          console.log(`Work mode: ${wm.workMode} (build | plan)`);
+          return true;
+        }
+        const next = arg.toLowerCase();
+        if (next !== 'build' && next !== 'plan') {
+          console.log('Usage: /plan [build|plan]');
+          return true;
+        }
+        await runtime.setSessionWorkMode(sessionId, next);
+        console.log(`Work mode switched to: ${next}`);
+        return true;
+      }
+
+      case '/model': {
+        if (!arg) {
+          const info = await runtime.getModelSettings();
+          console.log(`Model: ${info.model} (baseUrl: ${info.baseUrl}, thinking: ${info.thinkingLevel})`);
+          return true;
+        }
+        const updated = await runtime.updateModelSettings({ model: arg });
+        console.log(`Switched model to: ${updated.model}`);
+        return true;
+      }
+
+      case '/export': {
+        const [fmtRaw = 'markdown', outTarget] = rest;
+        const format = fmtRaw.toLowerCase();
+        const exported = await runtime.exportSession(sessionId, { format });
+        const dest = outTarget
+          ? path.resolve(runtime.workspaceRoot, outTarget)
+          : path.resolve(runtime.workspaceRoot, 'outputs', exported.filename);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, exported.content, 'utf8');
+        console.log(`Exported (${exported.format}) -> ${dest}`);
+        return true;
+      }
+
+      case '/checkpoints': {
+        const cps = await runtime.listCheckpoints(sessionId, { limit: 20 });
+        if (!cps.length) console.log('No checkpoints for this session.');
+        else {
+          for (const cp of cps) {
+            console.log(`  ${cp.id}  [${cp.status}]  files:${cp.fileCount ?? 0}  ${cp.label || ''}`);
+          }
+        }
+        return true;
+      }
+
+      case '/rollback': {
+        if (!arg) {
+          console.log('Usage: /rollback <checkpointId>');
+          return true;
+        }
+        const res = await runtime.rollbackCheckpoint(arg);
+        console.log(`Rolled back ${arg}: restored ${res.restored?.length ?? 0}, deleted ${res.deleted?.length ?? 0}.`);
+        return true;
+      }
+
+      case '/worktrees': {
+        const wts = await runtime.listWorktrees();
+        if (!wts.length) console.log('No Git worktrees.');
+        else {
+          for (const wt of wts) {
+            console.log(`  ${wt.id}  [${wt.status}]  ${wt.branch}  ${wt.path}`);
+          }
+        }
+        return true;
+      }
+
+      case '/mcp': {
+        const servers = await runtime.listMcpServers();
+        if (!servers.length) console.log('No MCP servers configured.');
+        else {
+          for (const s of servers) {
+            console.log(`  ${s.id}  ${s.name}  [${s.status || 'disconnected'}]  tools:${s.toolCount ?? 0}`);
+          }
+        }
+        return true;
+      }
+
+      case '/memory': {
+        const [sub = 'list', ...qParts] = rest;
+        const q = qParts.join(' ').trim();
+        if (sub === 'search' && q) {
+          const hits = await runtime.searchMemories(q, { limit: 15 });
+          if (!hits.length) console.log('No matching memories.');
+          else hits.forEach((m) => console.log(`  [${m.category}] ${m.key}: ${summarizeText(m.content, 80)}`));
+        } else {
+          const items = await runtime.listMemories({ limit: 20 });
+          if (!items.length) console.log('No memories stored.');
+          else items.forEach((m) => console.log(`  [${m.category}] ${m.key}: ${summarizeText(m.content, 80)}`));
+        }
+        return true;
+      }
+
+      case '/extensions': {
+        const exts = await runtime.listExtensions();
+        if (!exts.length) console.log('No extensions discovered.');
+        else exts.forEach((e) => console.log(`  [${e.enabled ? 'ON ' : 'OFF'}] ${e.id} (${e.source}) - ${e.description}`));
         return true;
       }
 
@@ -463,11 +644,12 @@ async function main() {
 
       case '/branch': {
         if (!arg) {
-          console.log('Usage: /branch <entryId>');
+          console.log('Usage: /branch <entryId|root>');
           return true;
         }
-        const res = await runtime.branchSession(sessionId, arg);
-        console.log(`Switched leaf to ${res.leafId} (${res.history?.length ?? 0} messages on branch).`);
+        const targetLeaf = arg.toLowerCase() === 'root' || arg.toLowerCase() === 'null' ? null : arg;
+        const res = await runtime.branchSession(sessionId, targetLeaf);
+        console.log(`Switched leaf to ${res.leafId ?? 'root'} (${res.history?.length ?? 0} messages on branch).`);
         return true;
       }
 
@@ -549,8 +731,12 @@ async function main() {
         } else {
           const controller = new AbortController();
           activeAbortController = controller;
+          const askApproval = (promptText) => new Promise((resolveAnswer) => {
+            if (rlClosed) return resolveAnswer('n');
+            rl.question(promptText, (ans) => resolveAnswer(ans));
+          });
           try {
-            await executePrompt(runtime, sessionId, line, controller.signal);
+            await executePrompt(runtime, sessionId, line, controller.signal, { askApproval });
           } finally {
             activeAbortController = null;
           }
@@ -564,7 +750,10 @@ async function main() {
   });
 }
 
-main().catch((err) => {
-  process.stderr.write(`Fatal CLI error: ${err?.message || err}\n`);
-  process.exitCode = 1;
-});
+const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+if (isMainModule) {
+  main().catch((err) => {
+    process.stderr.write(`Fatal CLI error: ${err?.message || err}\n`);
+    process.exitCode = 1;
+  });
+}

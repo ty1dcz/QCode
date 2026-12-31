@@ -1172,6 +1172,22 @@ export function initSessionController({
         openInspectorTab('cs-demo');
         ensureCsDemoMounted();
         return true;
+      case '/export': {
+        const sid = getState('sessionId');
+        const fmtRaw = String(args || 'markdown').trim().toLowerCase();
+        const format = fmtRaw === 'html' ? 'html' : (fmtRaw === 'jsonl' || fmtRaw === 'codex' ? 'jsonl' : 'markdown');
+        if (sid) {
+          const href = api.getExportSessionUrl(sid, { format, download: true });
+          const link = document.createElement('a');
+          link.href = href;
+          link.download = '';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          showToast(`正在导出当前会话（${format.toUpperCase()}）`, 'success', 2000);
+        }
+        return true;
+      }
       case '/help': {
         const helpHistory = Array.isArray(getState('history')) ? getState('history') : [];
         const helpItem = {
@@ -1188,6 +1204,61 @@ export function initSessionController({
     }
   }
 
+  async function handleEditUserMessage({ entryId, parentId, text } = {}) {
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText || getState('isStreaming')) return;
+    const sessionId = getState('sessionId');
+    if (!sessionId) return;
+    let targetParent = parentId ?? null;
+    if (entryId && targetParent === null) {
+      const tree = getState('tree');
+      const entries = Array.isArray(tree?.entries) ? tree.entries : [];
+      const found = entries.find((e) => e && e.id === entryId);
+      if (found) targetParent = found.parentId ?? null;
+    }
+    try {
+      await handleBranch(targetParent);
+      await handleSend(cleanText);
+    } catch (err) {
+      showToast(`编辑重发失败：${err?.message || '未知错误'}`, 'error');
+    }
+  }
+
+  async function handleRegenerateAssistant(assistantEntryId) {
+    if (!assistantEntryId || getState('isStreaming')) return;
+    const sessionId = getState('sessionId');
+    if (!sessionId) return;
+    const history = Array.isArray(getState('history')) ? getState('history') : [];
+    const idx = history.findIndex((m) => m && (m.entryId === assistantEntryId || m.id === assistantEntryId));
+    if (idx < 0) return;
+    let userMsg = null;
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      if (history[i]?.role === 'user') {
+        userMsg = history[i];
+        break;
+      }
+    }
+    if (!userMsg) {
+      showToast('未找到对应的用户提问，无法重新生成', 'warning');
+      return;
+    }
+    const userText = String(userMsg.content || '').trim();
+    if (!userText) return;
+    let parentId = userMsg.parentId ?? null;
+    if (parentId === null && userMsg.entryId) {
+      const tree = getState('tree');
+      const entries = Array.isArray(tree?.entries) ? tree.entries : [];
+      const found = entries.find((e) => e && e.id === userMsg.entryId);
+      if (found) parentId = found.parentId ?? null;
+    }
+    try {
+      await handleBranch(parentId);
+      await handleSend(userText, Array.isArray(userMsg.attachments) ? userMsg.attachments : []);
+    } catch (err) {
+      showToast(`重新生成失败：${err?.message || '未知错误'}`, 'error');
+    }
+  }
+
   return {
     getLoadSessionSeq: () => loadSessionSeq,
     hydrateSessionPendingCards,
@@ -1200,6 +1271,8 @@ export function initSessionController({
     handleBranch,
     handleFork,
     handleRenameSession,
+    handleEditUserMessage,
+    handleRegenerateAssistant,
     handleRollbackCheckpoint,
     handleRevertCheckpointHunk,
     handleQueue,

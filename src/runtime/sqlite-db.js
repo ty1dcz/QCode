@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   leaf_id TEXT,
   entry_count INTEGER NOT NULL DEFAULT 0,
   mode TEXT NOT NULL DEFAULT 'project',
-  workspace_id TEXT
+  workspace_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  tags_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS session_entries (
@@ -106,6 +109,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   category,
   tags,
   tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  memory_id TEXT PRIMARY KEY,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  vector_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
 );
 `;
 
@@ -321,6 +333,15 @@ export function openAppDatabase({ dbPath, workspaceRoot = process.cwd() } = {}) 
   }
   if (!sessionColumns.has('title_source')) {
     db.exec("ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'auto';");
+  }
+  if (!sessionColumns.has('pinned')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!sessionColumns.has('archived')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!sessionColumns.has('tags_json')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';");
   }
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_sessions_mode_ws ON sessions (mode, workspace_id, updated_at DESC);'

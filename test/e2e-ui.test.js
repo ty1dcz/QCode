@@ -2494,4 +2494,97 @@ describe('v1.0.4 & P1 UI E2E', () => {
       `Unexpected console errors: ${JSON.stringify(ctx.consoleErrors)}`
     );
   });
+
+  it('keeps multi-round tool calls collapsed by default, toggles on chevron click, and coalesces across reload', async () => {
+    const model = createMockModel([
+      {
+        toolCalls: [
+          {
+            id: 'call_collapse_read_a',
+            name: 'read',
+            arguments: { path: 'a.txt' },
+          },
+        ],
+      },
+      {
+        toolCalls: [
+          {
+            id: 'call_collapse_read_b',
+            name: 'read',
+            arguments: { path: 'b.txt' },
+          },
+        ],
+      },
+      {
+        chunks: ['所有文件已', '读取完成。'],
+      },
+    ]);
+
+    ctx = await createIsolatedE2E({
+      model,
+      enabledToolPacks: ['files', 'data'],
+      permissionMode: 'auto',
+    });
+    await writeFile(path.join(ctx.workspaceDir, 'a.txt'), 'alpha content\n', 'utf8');
+    await writeFile(path.join(ctx.workspaceDir, 'b.txt'), 'beta content\n', 'utf8');
+
+    await ctx.page.goto(ctx.baseUrl, { waitUntil: 'networkidle' });
+    await waitForAppReady(ctx.page);
+
+    // Switch to project mode so the `read` tool is available
+    await ctx.page.click('.session-create-btn.is-project');
+    await ctx.page.locator('#topbar-permission-chip').waitFor({ state: 'visible', timeout: 5_000 });
+
+    await ctx.page.locator('#input').fill('Read a.txt and b.txt');
+    await ctx.page.click('#send-button');
+
+    await ctx.page.locator('#messages .message.assistant .assistant-content', { hasText: '所有文件已读取完成。' })
+      .waitFor({ state: 'visible', timeout: 10_000 });
+    await waitForReadyStatus(ctx.page);
+
+    // 1. Live multi-round tool calls stay in ONE assistant message and ONE collapsed timeline
+    assert.equal(await ctx.page.locator('#messages .message.assistant').count(), 1);
+    const timeline = ctx.page.locator('#messages details.tool-timeline');
+    assert.equal(await timeline.count(), 1);
+    assert.equal(await timeline.isVisible(), true);
+    assert.equal(await timeline.evaluate((el) => el.open), false, 'Tool timeline must be collapsed by default');
+    assert.match((await timeline.locator('.tool-timeline-count').innerText()).trim(), /2\s*次/);
+    assert.equal(await timeline.locator('.tool-chip').count(), 2);
+    assert.equal(await timeline.locator('.tool-chip').first().isVisible(), false);
+
+    // 2. Clicking the right-side chevron toggles expansion & reveals the 2 collapsed tool chips
+    await timeline.locator('.tool-timeline-chevron').click();
+    assert.equal(await timeline.evaluate((el) => el.open), true, 'Clicking chevron should expand tool timeline');
+    assert.equal(await timeline.locator('.tool-chip').first().isVisible(), true);
+    assert.equal(await timeline.locator('.tool-chip').nth(1).isVisible(), true);
+    assert.equal(
+      await timeline.locator('.tool-chip').first().evaluate((el) => el.open),
+      false,
+      'Individual tool chips should remain collapsed until clicked'
+    );
+
+    // Clicking chevron again collapses it
+    await timeline.locator('.tool-timeline-chevron').click();
+    assert.equal(await timeline.evaluate((el) => el.open), false, 'Clicking chevron again should collapse tool timeline');
+    assert.equal(await timeline.locator('.tool-chip').first().isVisible(), false);
+
+    // 3. Reloading history coalesces the 2 tool-only turns + final answer into ONE collapsed timeline
+    await ctx.page.reload({ waitUntil: 'networkidle' });
+    await waitForReadyStatus(ctx.page);
+    await ctx.page.locator('#messages .message.assistant .assistant-content', { hasText: '所有文件已读取完成。' })
+      .waitFor({ state: 'visible', timeout: 10_000 });
+
+    assert.equal(await ctx.page.locator('#messages .message.assistant').count(), 1);
+    const reloadedTimeline = ctx.page.locator('#messages details.tool-timeline');
+    assert.equal(await reloadedTimeline.count(), 1);
+    assert.equal(await reloadedTimeline.evaluate((el) => el.open), false, 'Reloaded tool timeline must stay collapsed by default');
+    assert.match((await reloadedTimeline.locator('.tool-timeline-count').innerText()).trim(), /2\s*次/);
+    assert.equal(await reloadedTimeline.locator('.tool-chip').count(), 2);
+
+    await reloadedTimeline.locator('.tool-timeline-chevron').click();
+    assert.equal(await reloadedTimeline.evaluate((el) => el.open), true);
+    assert.equal(await reloadedTimeline.locator('.tool-chip').first().isVisible(), true);
+
+    assertCleanPage(ctx);
+  });
 });

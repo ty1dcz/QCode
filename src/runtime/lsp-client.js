@@ -42,6 +42,18 @@ const SERVER_BINARIES = Object.freeze({
   python: Object.freeze({
     baseName: 'pyright-langserver',
     args: Object.freeze(['--stdio'])
+  }),
+  go: Object.freeze({
+    baseName: 'gopls',
+    args: Object.freeze(['serve'])
+  }),
+  rust: Object.freeze({
+    baseName: 'rust-analyzer',
+    args: Object.freeze([])
+  }),
+  cpp: Object.freeze({
+    baseName: 'clangd',
+    args: Object.freeze([])
   })
 });
 
@@ -59,7 +71,17 @@ const LANGUAGE_SERVER_MAP = Object.freeze({
   mts: 'typescript',
   cts: 'typescript',
   python: 'python',
-  py: 'python'
+  py: 'python',
+  go: 'go',
+  golang: 'go',
+  rust: 'rust',
+  rs: 'rust',
+  c: 'cpp',
+  cpp: 'cpp',
+  cxx: 'cpp',
+  cc: 'cpp',
+  hpp: 'cpp',
+  h: 'cpp'
 });
 
 const EXT_TO_LANGUAGE_ID = Object.freeze({
@@ -72,7 +94,16 @@ const EXT_TO_LANGUAGE_ID = Object.freeze({
   '.cjs': 'javascript',
   '.jsx': 'javascriptreact',
   '.py': 'python',
-  '.pyi': 'python'
+  '.pyi': 'python',
+  '.go': 'go',
+  '.rs': 'rust',
+  '.c': 'c',
+  '.h': 'c',
+  '.cc': 'cpp',
+  '.cpp': 'cpp',
+  '.cxx': 'cpp',
+  '.hpp': 'cpp',
+  '.hh': 'cpp'
 });
 
 const EXT_TO_SERVER_KEY = Object.freeze({
@@ -85,10 +116,19 @@ const EXT_TO_SERVER_KEY = Object.freeze({
   '.cjs': 'typescript',
   '.jsx': 'typescript',
   '.py': 'python',
-  '.pyi': 'python'
+  '.pyi': 'python',
+  '.go': 'go',
+  '.rs': 'rust',
+  '.c': 'cpp',
+  '.h': 'cpp',
+  '.cc': 'cpp',
+  '.cpp': 'cpp',
+  '.cxx': 'cpp',
+  '.hpp': 'cpp',
+  '.hh': 'cpp'
 });
 
-/** @type {{ pathEnv: string, result: { typescript: string | null, python: string | null } } | null} */
+/** @type {{ pathEnv: string, result: { typescript: string | null, python: string | null, go: string | null, rust: string | null, cpp: string | null } } | null} */
 let cachedProbe = null;
 
 /**
@@ -234,7 +274,10 @@ export function detectLspServers({ forceRefresh = false } = {}) {
 
   const result = {
     typescript: findOnPath(SERVER_BINARIES.typescript.baseName, pathEnv),
-    python: findOnPath(SERVER_BINARIES.python.baseName, pathEnv)
+    python: findOnPath(SERVER_BINARIES.python.baseName, pathEnv),
+    go: findOnPath(SERVER_BINARIES.go.baseName, pathEnv),
+    rust: findOnPath(SERVER_BINARIES.rust.baseName, pathEnv),
+    cpp: findOnPath(SERVER_BINARIES.cpp.baseName, pathEnv)
   };
   cachedProbe = { pathEnv, result };
   return { ...result };
