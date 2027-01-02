@@ -70,6 +70,7 @@ function parseSessionStore(value) {
  * @property {string} openAiApiKey
  * @property {string} openAiBaseUrl
  * @property {string} openAiModel
+ * @property {string} embeddingModel
  * @property {string} systemPrompt
  * @property {string} gitPath
  * @property {string} chromePath
@@ -96,6 +97,7 @@ export function loadConfig(overrides = {}) {
     openAiApiKey: env.OPENAI_API_KEY || '',
     openAiBaseUrl: (env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
     openAiModel: env.OPENAI_MODEL || 'gpt-4o-mini',
+    embeddingModel: String(env.EMBEDDING_MODEL || '').trim(),
     systemPrompt: env.AGENT_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
     gitPath: env.GIT_PATH || '',
     chromePath: env.CHROME_PATH || '',
@@ -118,6 +120,7 @@ export function loadConfig(overrides = {}) {
   const merged = { ...base, ...overrides };
   merged.port = parseNumber(merged.port, base.port);
   merged.openAiBaseUrl = String(merged.openAiBaseUrl || base.openAiBaseUrl).replace(/\/+$/, '');
+  merged.embeddingModel = typeof merged.embeddingModel === 'string' ? merged.embeddingModel.trim() : '';
   merged.sessionStore = parseSessionStore(merged.sessionStore);
   merged.sqliteDbPath = typeof merged.sqliteDbPath === 'string' ? merged.sqliteDbPath.trim() : '';
   merged.outputDir = String(merged.outputDir || 'outputs').trim() || 'outputs';

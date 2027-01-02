@@ -11,6 +11,7 @@ import { openAppDatabase } from './sqlite-db.js';
 import { createMemoryRepository, createRenderJobStore } from './sqlite-store.js';
 import {
   PERMISSION_MODES,
+  READ_ONLY_TOOLS,
   createPermissionManager
 } from './permissions.js';
 import { createCheckpointStore } from './checkpoints.js';
@@ -25,11 +26,28 @@ import { sealSecret, openSecret } from './secret-box.js';
 import { createLspManager } from './lsp-client.js';
 import { createWorktreeManager } from './worktree-manager.js';
 import { createBestOfNManager } from './best-of-n.js';
+import { createChatArenaManager } from './chat-arena.js';
+import { createPlaybookStore } from './playbooks.js';
+import { createKnowledgeStudio } from './knowledge-studio.js';
+import { createLifeHub } from './life-hub.js';
+import { createRoundtableManager } from './roundtable.js';
+import { createMindMapStore } from './mindmap-store.js';
+import { createLedgerStore, LEDGER_CATEGORIES } from './toolbox-ledger.js';
+import {
+  clusterMemories,
+  findSemanticDuplicates,
+  buildMemoryExportPayload,
+  planMemoryImport
+} from './memory-atlas.js';
+import { createPromptLibrary } from './prompt-library.js';
+import { runHealthDoctor } from './health-doctor.js';
+import { analyzeArchitectureGraph } from './arch-graph.js';
+import { indexWorkspaceSymbols } from './symbol-index.js';
 import { createTools } from '../tools/index.js';
 import { createExtensionManager } from './extension-loader.js';
 import { createTerminalSessionManager } from './terminal-session.js';
 import { executeRunStream } from './run-stream.js';
-import { parseUnifiedDiffHunks, applySingleHunkRevert } from './hunk-patcher.js';
+import { parseUnifiedDiffHunks, applySingleHunkRevert, applySingleHunkForward } from './hunk-patcher.js';
 import {
   createAutomationManager,
   probeOptionalRuntimeCapabilities
@@ -206,6 +224,19 @@ export class AgentRuntime {
     }
 
     this.memoryStore = this.dbHandle ? createMemoryRepository(this.dbHandle) : null;
+    this.promptLibrary = createPromptLibrary({ dbHandle: this.dbHandle });
+    this.playbookStore = createPlaybookStore({ dbHandle: this.dbHandle });
+    this.knowledgeStudio = createKnowledgeStudio({ dbHandle: this.dbHandle });
+    this.lifeHub = createLifeHub({ dbHandle: this.dbHandle });
+    this.mindMapStore = createMindMapStore({ dbHandle: this.dbHandle });
+    this.ledgerStore = createLedgerStore({ dbHandle: this.dbHandle });
+    this.roundtable = createRoundtableManager({
+      dbHandle: this.dbHandle,
+      resolveModelClient: async () => ({
+        client: this.model,
+        modelName: this.model?.model || this.config.openAiModel
+      })
+    });
     this.renderJobStore = this.dbHandle ? createRenderJobStore(this.dbHandle) : null;
     this.permissionManager = createPermissionManager({
       initialMode: this.config.permissionMode || 'auto',
@@ -305,6 +336,8 @@ export class AgentRuntime {
 
     /** @type {Map<string, SessionState>} */
     this._sessions = new Map();
+    /** @type {Map<string, Promise<SessionState>>} */
+    this._sessionLoadPromises = new Map();
     this._initialized = false;
     /** @type {Promise<this> | null} */
     this._initPromise = null;
@@ -317,22 +350,95 @@ export class AgentRuntime {
       getWorkspaceRoot: () => this.workspaceRoot,
       getWorktreeManager: () => this.worktreeManager,
       resolveModel: (profileId) => this.resolveModelForRole('worker', profileId),
-      getToolsForCwd: (targetCwd) => createTools({
-        workspaceRoot: targetCwd,
-        enabledPacks: ['files', 'coding', 'data', 'intel'],
-        gitPath: this.config.gitPath
-      }).tools,
+      getToolsForCwd: (targetCwd) => this.toolRuntime.buildIsolatedWorktreeTools(targetCwd),
       getThinkingLevel: () => this.thinkingLevel,
       getPermissionCheck: () => async (toolName, args, ctx) => {
         const sid = ctx?.sessionId ?? this._lastActiveSessionId;
-        const planMode = this.planTodoManager.getWorkMode(sid) === 'plan';
         return this.permissionManager.checkAndAwaitApproval({
           sessionId: sid,
           toolName,
           args,
-          planMode,
+          planMode: false,
           signal: ctx?.signal
         });
+      }
+    });
+    this.chatArena = createChatArenaManager({
+      dbHandle: this.dbHandle,
+      getSessionMessages: async (sessionId) => {
+        const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (!id) return [];
+        const existsInMemory = this._sessions.has(id);
+        const existsInStore = typeof this.sessionStore?.exists === 'function'
+          ? await this.sessionStore.exists(id)
+          : false;
+        if (!existsInMemory && !existsInStore) return [];
+        const state = await this.sessionService._getSessionState(id);
+        return state.tree.buildContext().messages;
+      },
+      resolveModelClient: async (slot = {}) => {
+        const profileId = typeof slot?.profileId === 'string' ? slot.profileId.trim() : '';
+        const explicitModel = typeof slot?.model === 'string' ? slot.model.trim() : '';
+        if (profileId && Array.isArray(this._modelProfiles)) {
+          const profile = this._modelProfiles.find((p) => p && p.id === profileId);
+          if (profile) {
+            return {
+              client: this.resolveModelForRole('research', profileId),
+              modelName: explicitModel || profile.model
+            };
+          }
+        }
+        if (explicitModel && explicitModel !== this.config.openAiModel && this.model instanceof ModelClient) {
+          return {
+            client: new ModelClient({
+              apiKey: this.config.openAiApiKey,
+              baseUrl: this.config.openAiBaseUrl,
+              model: explicitModel,
+              temperature: this.config.temperature,
+              reasoningEffort: slot?.thinkingLevel || this.thinkingLevel,
+              apiProtocol: this._apiProtocol
+            }),
+            modelName: explicitModel
+          };
+        }
+        return {
+          client: this.model,
+          modelName: explicitModel || this.model?.model || this.config.openAiModel
+        };
+      },
+      getReadOnlyTools: () => (this._hookedTools || []).filter((t) => READ_ONLY_TOOLS.has(t?.name)),
+      getSystemPrompt: async ({ sessionId } = {}) => {
+        const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (id) {
+          const meta = await this.sessionService.getSessionMeta(id);
+          if (meta?.mode === 'chat') return this._chatSystemPrompt || this.systemPrompt || '';
+        }
+        return this.systemPrompt || '';
+      },
+      commitWinnerToSession: async (sessionId, messages = []) => {
+        const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (!id || !Array.isArray(messages) || messages.length === 0) {
+          return { committed: false };
+        }
+        const state = await this.sessionService._getSessionState(id);
+        if (state.isStreaming) {
+          const err = new Error('Target session is currently streaming.');
+          err.statusCode = 409;
+          err.code = 'SESSION_STREAMING';
+          throw err;
+        }
+        for (const msg of messages) {
+          state.tree.appendMessage(msg);
+        }
+        state.persistChain = (state.persistChain || Promise.resolve())
+          .then(() => this.sessionStore.saveTree(state.tree));
+        await state.persistChain;
+        return {
+          committed: true,
+          sessionId: state.sessionId,
+          leafId: state.tree.getLeafId(),
+          appended: messages.length
+        };
       }
     });
   }
@@ -910,7 +1016,26 @@ export class AgentRuntime {
     return this.checkpointStore.rollbackCheckpoint(String(checkpointId || '').trim());
   }
 
-  async revertCheckpointHunk({ checkpointId, relPath, hunkIndex } = {}) {
+  async deleteCheckpoint(checkpointId) {
+    await this._ensureInitialized();
+    const cpId = String(checkpointId || '').trim();
+    if (!cpId) {
+      const err = new Error('checkpointId is required.');
+      err.statusCode = 400;
+      err.code = 'INVALID_CHECKPOINT_ID';
+      throw err;
+    }
+    const res = this.checkpointStore.deleteCheckpoint(cpId);
+    if (!res?.deleted) {
+      const err = new Error(`Checkpoint not found: ${cpId}`);
+      err.statusCode = 404;
+      err.code = 'CHECKPOINT_NOT_FOUND';
+      throw err;
+    }
+    return res;
+  }
+
+  async _resolveCheckpointHunk({ checkpointId, relPath, hunkIndex } = {}) {
     await this._ensureInitialized();
     const cpId = typeof checkpointId === 'string' ? checkpointId.trim() : '';
     const rawRelPath = typeof relPath === 'string' ? relPath.trim() : '';
@@ -973,13 +1098,13 @@ export class AgentRuntime {
       throw err;
     }
     if (file.truncated === true) {
-      const err = new Error(`Diff for ${normalizedRel} is truncated and cannot be hunk-reverted safely.`);
+      const err = new Error(`Diff for ${normalizedRel} is truncated and cannot be hunk-patched safely.`);
       err.statusCode = 409;
       err.code = 'DIFF_TRUNCATED';
       throw err;
     }
     if (file.skippedReason || !file.unified) {
-      const err = new Error(`No revertible diff available for ${normalizedRel}.`);
+      const err = new Error(`No patchable diff available for ${normalizedRel}.`);
       err.statusCode = 400;
       err.code = 'NO_DIFF_FOR_FILE';
       throw err;
@@ -995,11 +1120,17 @@ export class AgentRuntime {
     }
 
     const absPath = path.resolve(detail.workspaceRoot, file.relPath);
-    return applySingleHunkRevert({
-      absPath,
-      workspaceRoot: detail.workspaceRoot,
-      hunk
-    });
+    return { absPath, workspaceRoot: detail.workspaceRoot, hunk };
+  }
+
+  async revertCheckpointHunk({ checkpointId, relPath, hunkIndex } = {}) {
+    const resolved = await this._resolveCheckpointHunk({ checkpointId, relPath, hunkIndex });
+    return applySingleHunkRevert(resolved);
+  }
+
+  async applyCheckpointHunk({ checkpointId, relPath, hunkIndex } = {}) {
+    const resolved = await this._resolveCheckpointHunk({ checkpointId, relPath, hunkIndex });
+    return applySingleHunkForward(resolved);
   }
 
   _loadPersistedWebSearchConfig() {
@@ -1189,6 +1320,421 @@ export class AgentRuntime {
   listModelMeta() { return this.modelService.listModelMeta(); }
   setModelMeta(model, patch) { return this.modelService.setModelMeta(model, patch); }
   getRepoMap(opts) { return this.toolRuntime.getRepoMap(opts); }
+
+  async listPromptTemplates(opts = {}) {
+    await this._ensureInitialized();
+    return this.promptLibrary.listTemplates(opts);
+  }
+
+  async savePromptTemplate(input = {}) {
+    await this._ensureInitialized();
+    return this.promptLibrary.saveTemplate(input);
+  }
+
+  async deletePromptTemplate(id) {
+    await this._ensureInitialized();
+    return this.promptLibrary.deleteTemplate(id);
+  }
+
+  async runHealthDoctor() {
+    await this._ensureInitialized();
+    return runHealthDoctor({
+      appRoot: this.appRoot,
+      workspaceRoot: this.workspaceRoot,
+      config: this.config,
+      runtime: this
+    });
+  }
+
+  async getArchitectureGraph(opts = {}) {
+    await this._ensureInitialized();
+    return analyzeArchitectureGraph(this.workspaceRoot, opts);
+  }
+
+  async searchWorkspaceSymbols(opts = {}) {
+    await this._ensureInitialized();
+    return indexWorkspaceSymbols(this.workspaceRoot, opts);
+  }
+
+  // --- Live Side-by-Side Chat Arena ---
+  async streamChatArena(opts = {}) {
+    await this._ensureInitialized();
+    return this.chatArena.streamArena(opts);
+  }
+
+  abortChatArena(arenaId) {
+    return this.chatArena.abortArena(arenaId);
+  }
+
+  async pickArenaWinner(arenaId, opts = {}) {
+    await this._ensureInitialized();
+    return this.chatArena.pickWinner(arenaId, opts);
+  }
+
+  async getArenaLeaderboard() {
+    await this._ensureInitialized();
+    return this.chatArena.getLeaderboard();
+  }
+
+  async listArenaRuns() {
+    await this._ensureInitialized();
+    return this.chatArena.listRuns();
+  }
+
+  // --- FlowRec Multi-Step Playbooks ---
+  async listPlaybooks() {
+    await this._ensureInitialized();
+    return this.playbookStore.listPlaybooks();
+  }
+
+  async savePlaybook(input = {}) {
+    await this._ensureInitialized();
+    return this.playbookStore.savePlaybook(input);
+  }
+
+  async deletePlaybook(id) {
+    await this._ensureInitialized();
+    return this.playbookStore.deletePlaybook(id);
+  }
+
+  async runPlaybookCheckStep({ command, timeoutMs, signal } = {}) {
+    await this._ensureInitialized();
+    return this.playbookStore.runCheckStep({
+      workspaceRoot: this.workspaceRoot,
+      command,
+      timeoutMs,
+      signal
+    });
+  }
+
+  // --- Memory Atlas (Clustering, Polarity-Safe Dedupe, Merge & Vault Import/Export) ---
+  _requireMemoryStore() {
+    if (!this.memoryStore) {
+      const err = new Error('Long-term memory store is unavailable in JSONL-only mode.');
+      err.statusCode = 503;
+      err.code = 'MEMORY_STORE_UNAVAILABLE';
+      throw err;
+    }
+    return this.memoryStore;
+  }
+
+  async getMemoryClusters(opts = {}) {
+    await this._ensureInitialized();
+    const store = this._requireMemoryStore();
+    const memories = store.list({ category: opts.category, limit: 200 });
+    const embeddingsById = store.getEmbeddingsMap();
+    return clusterMemories(memories, {
+      embeddingsById,
+      ...(opts.simThreshold !== undefined ? { simThreshold: opts.simThreshold } : {})
+    });
+  }
+
+  async findMemoryDuplicates(opts = {}) {
+    await this._ensureInitialized();
+    const store = this._requireMemoryStore();
+    const memories = store.list({ category: opts.category, limit: 200 });
+    const embeddingsById = store.getEmbeddingsMap();
+    return findSemanticDuplicates(memories, {
+      embeddingsById,
+      ...(opts.threshold !== undefined ? { threshold: opts.threshold } : {}),
+      ...(opts.maxPairs !== undefined ? { maxPairs: opts.maxPairs } : {})
+    });
+  }
+
+  async mergeMemories({ keepId, dropIds = [], mergedContent, mergedTags } = {}) {
+    await this._ensureInitialized();
+    const store = this._requireMemoryStore();
+    const all = store.list({ limit: 200 });
+    const byId = new Map(all.map((m) => [m.id, m]));
+    const keep = byId.get(String(keepId || '').trim());
+    if (!keep) {
+      const err = new Error(`Memory not found: ${keepId}`);
+      err.statusCode = 404;
+      err.code = 'MEMORY_NOT_FOUND';
+      throw err;
+    }
+
+    const targets = [];
+    for (const rawDrop of Array.isArray(dropIds) ? dropIds : []) {
+      const id = String(rawDrop || '').trim();
+      if (!id || id === keep.id) continue;
+      const rec = byId.get(id);
+      if (rec) targets.push(rec);
+    }
+    if (targets.length === 0) {
+      const err = new Error('No valid duplicate memories found to merge.');
+      err.statusCode = 404;
+      err.code = 'MEMORY_NOT_FOUND';
+      throw err;
+    }
+
+    const nextContent =
+      typeof mergedContent === 'string' && mergedContent.trim()
+        ? mergedContent.trim()
+        : keep.content;
+    const tagSet = new Set();
+    const nextTags = [];
+    const tagSources = Array.isArray(mergedTags)
+      ? [mergedTags]
+      : [keep.tags || [], ...targets.map((t) => t.tags || [])];
+    for (const src of tagSources) {
+      for (const rawTag of Array.isArray(src) ? src : []) {
+        const tag = String(rawTag ?? '').trim();
+        if (!tag || tagSet.has(tag.toLowerCase())) continue;
+        tagSet.add(tag.toLowerCase());
+        nextTags.push(tag);
+      }
+    }
+
+    const updated = store.save({
+      key: keep.key,
+      content: nextContent,
+      category: keep.category,
+      tags: nextTags,
+      sourceSessionId: keep.sourceSessionId
+    });
+
+    const removedIds = [];
+    for (const target of targets) {
+      const del = store.remove(target.id);
+      if (del?.deleted) removedIds.push(target.id);
+    }
+
+    return { ok: true, memory: updated, removedIds };
+  }
+
+  async exportMemories() {
+    await this._ensureInitialized();
+    const store = this._requireMemoryStore();
+    const memories = store.list({ limit: 200 });
+    return buildMemoryExportPayload(memories);
+  }
+
+  async importMemories(payload, { dryRun = false } = {}) {
+    await this._ensureInitialized();
+    const store = this._requireMemoryStore();
+    const incoming = Array.isArray(payload)
+      ? payload
+      : (payload && typeof payload === 'object' && Array.isArray(payload.memories) ? payload.memories : null);
+    if (!incoming) {
+      const err = new Error('Import payload must provide a memories array.');
+      err.statusCode = 400;
+      err.code = 'INVALID_IMPORT_PAYLOAD';
+      throw err;
+    }
+    const existing = store.list({ limit: 200 });
+    const embeddingsById = store.getEmbeddingsMap();
+    const plan = planMemoryImport(incoming, existing, { embeddingsById });
+    if (dryRun) {
+      return {
+        dryRun: true,
+        importedCount: 0,
+        summary: plan.summary,
+        items: plan.items,
+        plan
+      };
+    }
+
+    let importedCount = 0;
+    for (const item of plan.items) {
+      if (item.action === 'add' || item.action === 'update_key') {
+        const m = item.memory || item;
+        store.save({
+          key: m.key || undefined,
+          content: m.content,
+          category: m.category || 'general',
+          tags: Array.isArray(m.tags) ? m.tags : []
+        });
+        importedCount += 1;
+      }
+    }
+
+    return {
+      dryRun: false,
+      importedCount,
+      summary: plan.summary,
+      items: plan.items,
+      plan
+    };
+  }
+
+  // --- Non-Destructive Session Context Pruning ---
+  pruneSessionContext(sessionId, payload) {
+    return this.sessionService.pruneSessionContext(sessionId, payload);
+  }
+
+  restoreSessionContext(sessionId, payload) {
+    return this.sessionService.restoreSessionContext(sessionId, payload);
+  }
+
+  // --- Personal Life OS: Knowledge Studio, Focus/Habits Hub, Roundtable, MindMaps & Ledger ---
+  async listKbNotes(opts = {}) {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.listNotes(opts);
+  }
+
+  async saveKbNote(body = {}) {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.saveNote(body);
+  }
+
+  async deleteKbNote(id) {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.deleteNote(id);
+  }
+
+  async getKbGraph() {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.getKnowledgeGraph();
+  }
+
+  async listKbCards(opts = {}) {
+    await this._ensureInitialized();
+    return {
+      cards: this.knowledgeStudio.listCards(opts),
+      stats: this.knowledgeStudio.getCardStats()
+    };
+  }
+
+  async saveKbCard(body = {}) {
+    await this._ensureInitialized();
+    const card = this.knowledgeStudio.saveCard(body);
+    return { card, stats: this.knowledgeStudio.getCardStats() };
+  }
+
+  async reviewKbCard(id, quality) {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.reviewCard(id, quality);
+  }
+
+  async deleteKbCard(id) {
+    await this._ensureInitialized();
+    return this.knowledgeStudio.deleteCard(id);
+  }
+
+  async getLifeDashboard() {
+    await this._ensureInitialized();
+    return this.lifeHub.getDashboardSummary();
+  }
+
+  async saveLifeHabit(body = {}) {
+    await this._ensureInitialized();
+    return this.lifeHub.saveHabit(body);
+  }
+
+  async toggleLifeHabit(id, dayIso) {
+    await this._ensureInitialized();
+    return this.lifeHub.toggleHabitCheckin(id, dayIso);
+  }
+
+  async deleteLifeHabit(id) {
+    await this._ensureInitialized();
+    return this.lifeHub.deleteHabit(id);
+  }
+
+  async logLifeFocusSession(body = {}) {
+    await this._ensureInitialized();
+    return this.lifeHub.logFocusSession(body);
+  }
+
+  async saveLifeCapture(body = {}) {
+    await this._ensureInitialized();
+    return this.lifeHub.saveCapture(body);
+  }
+
+  async deleteLifeCapture(id) {
+    await this._ensureInitialized();
+    return this.lifeHub.deleteCapture(id);
+  }
+
+  async listRoundtablePresets() {
+    await this._ensureInitialized();
+    return this.roundtable.listPresets();
+  }
+
+  async listRoundtableRuns(limit = 20) {
+    await this._ensureInitialized();
+    return this.roundtable.listRuns(limit);
+  }
+
+  async getRoundtableRun(id) {
+    await this._ensureInitialized();
+    return this.roundtable.getRun(id);
+  }
+
+  async deleteRoundtableRun(id) {
+    await this._ensureInitialized();
+    return this.roundtable.deleteRun(id);
+  }
+
+  async streamRoundtable(opts = {}) {
+    await this._ensureInitialized();
+    return this.roundtable.streamRoundtable(opts);
+  }
+
+  abortRoundtable(runId) {
+    return this.roundtable.abortRun(runId);
+  }
+
+  async listMindMaps() {
+    await this._ensureInitialized();
+    return this.mindMapStore.listMaps();
+  }
+
+  async getMindMap(id) {
+    await this._ensureInitialized();
+    return this.mindMapStore.getMap(id);
+  }
+
+  async saveMindMap(body = {}) {
+    await this._ensureInitialized();
+    return this.mindMapStore.saveMap(body);
+  }
+
+  async deleteMindMap(id) {
+    await this._ensureInitialized();
+    return this.mindMapStore.deleteMap(id);
+  }
+
+  async listLedgerEntries(opts = {}) {
+    await this._ensureInitialized();
+    return {
+      entries: this.ledgerStore.listEntries(opts),
+      categories: LEDGER_CATEGORIES
+    };
+  }
+
+  async addLedgerEntry(body = {}) {
+    await this._ensureInitialized();
+    const entry = this.ledgerStore.addEntry(body);
+    const month = typeof entry.dateIso === 'string' && entry.dateIso.length >= 7
+      ? entry.dateIso.slice(0, 7)
+      : undefined;
+    return {
+      entry,
+      summary: this.ledgerStore.getMonthlySummary(month)
+    };
+  }
+
+  async deleteLedgerEntry(id) {
+    await this._ensureInitialized();
+    return this.ledgerStore.deleteEntry(id);
+  }
+
+  async getLedgerSummary(monthIso) {
+    await this._ensureInitialized();
+    return this.ledgerStore.getMonthlySummary(monthIso);
+  }
+
+  async setLedgerBudget(monthIso, limitAmount) {
+    await this._ensureInitialized();
+    return this.ledgerStore.setMonthlyBudget(monthIso, limitAmount);
+  }
+
+  async exportLedgerCsv(monthIso) {
+    await this._ensureInitialized();
+    return this.ledgerStore.exportCsv(monthIso);
+  }
 
   async listWorktrees({ repoRoot } = {}) {
     await this._ensureInitialized();
@@ -1943,7 +2489,7 @@ export class AgentRuntime {
       };
     }
     if (saved.dockerSandbox && typeof saved.dockerSandbox === 'object') {
-      this._dockerSandbox = {
+      const nextDocker = {
         enabled: Boolean(saved.dockerSandbox.enabled),
         image: typeof saved.dockerSandbox.image === 'string' && saved.dockerSandbox.image.trim()
           ? saved.dockerSandbox.image.trim()
@@ -1951,6 +2497,16 @@ export class AgentRuntime {
         networkDisabled: saved.dockerSandbox.networkDisabled !== false,
         readOnlyRoot: saved.dockerSandbox.readOnlyRoot === true
       };
+      if (typeof saved.dockerSandbox.memoryLimit === 'string' && /^\d+[mgk]$/i.test(saved.dockerSandbox.memoryLimit.trim())) {
+        nextDocker.memoryLimit = saved.dockerSandbox.memoryLimit.trim();
+      }
+      if (saved.dockerSandbox.pidsLimit !== undefined && saved.dockerSandbox.pidsLimit !== null && saved.dockerSandbox.pidsLimit !== '') {
+        const pids = Number(saved.dockerSandbox.pidsLimit);
+        if (Number.isFinite(pids) && pids >= 16) {
+          nextDocker.pidsLimit = Math.min(1024, Math.floor(pids));
+        }
+      }
+      this._dockerSandbox = nextDocker;
     }
   }
 
@@ -2172,7 +2728,7 @@ export class AgentRuntime {
       console.warn(`[runtime] Error shutting down processes: ${error?.message || error}`);
     }
     try {
-      this.bestOfNManager?.close?.();
+      await this.bestOfNManager?.close?.();
     } catch {
       // Ignore Best-of-N cleanup errors during shutdown.
     }

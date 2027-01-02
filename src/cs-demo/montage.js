@@ -17,7 +17,7 @@ import {
   extractThumbnail,
   mixBgmIntoVideo,
   probeVideo,
-} from './video-pipeline.js';
+} from './media-utils.js';
 
 const MEDIA_URL_PREFIX = '/api/cs-demo/media/';
 const ALLOWED_TRANSITIONS = new Set(['none', 'fade', 'fadeblack', 'fadewhite', 'dissolve', 'wipeleft', 'circleopen']);

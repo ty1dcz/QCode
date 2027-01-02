@@ -159,7 +159,7 @@ export function buildAnthropicRequest({
     }
     if (msg.role === 'user') {
       const blocks = toAnthropicContentBlocks(msg.content);
-      pushRoleBlocks('user', blocks.length ? blocks : [{ type: 'text', text: '' }]);
+      pushRoleBlocks('user', blocks.length ? blocks : [{ type: 'text', text: ' ' }]);
       continue;
     }
     if (msg.role === 'assistant') {
@@ -268,96 +268,111 @@ export async function* parseAnthropicSseStream(response) {
   const toolBlocks = new Map();
   const completedTools = [];
 
+  const processFrame = function* (frame) {
+    const dataLines = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    const dataStr = dataLines.join('\n').trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    let payload;
+    try {
+      payload = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
+
+    const evType = payload?.type;
+    if (evType === 'message_start' && payload.message?.usage) {
+      Object.assign(rawUsage, payload.message.usage);
+    } else if (evType === 'content_block_start') {
+      const idx = Number(payload.index) || 0;
+      const block = payload.content_block;
+      if (block?.type === 'tool_use') {
+        toolBlocks.set(idx, {
+          id: block.id || `toolu_${idx}`,
+          name: block.name || 'tool',
+          argsText: ''
+        });
+        yield { type: 'toolcall_delta', index: idx, id: block.id, name: block.name };
+      }
+    } else if (evType === 'content_block_delta') {
+      const idx = Number(payload.index) || 0;
+      const delta = payload.delta;
+      if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+        fullText += delta.text;
+        yield { type: 'text_delta', delta: delta.text };
+      } else if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+        fullThinking += delta.thinking;
+        yield { type: 'thinking_delta', delta: delta.thinking };
+      } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+        const tb = toolBlocks.get(idx);
+        if (tb) {
+          tb.argsText += delta.partial_json;
+          yield {
+            type: 'toolcall_delta',
+            index: idx,
+            id: tb.id,
+            name: tb.name,
+            argumentsDelta: delta.partial_json
+          };
+        }
+      }
+    } else if (evType === 'content_block_stop') {
+      const idx = Number(payload.index) || 0;
+      const tb = toolBlocks.get(idx);
+      if (tb) {
+        const toolCall = {
+          id: tb.id,
+          name: tb.name,
+          arguments: safeParseObject(tb.argsText)
+        };
+        completedTools.push(toolCall);
+        yield { type: 'toolcall_done', index: idx, toolCall };
+        toolBlocks.delete(idx);
+      }
+    } else if (evType === 'message_delta') {
+      if (payload.usage && typeof payload.usage === 'object') {
+        Object.assign(rawUsage, payload.usage);
+      }
+      const sr = payload.delta?.stop_reason;
+      if (sr === 'tool_use') stopReason = 'toolUse';
+      else if (sr === 'max_tokens') stopReason = 'length';
+      else if (sr) stopReason = 'stop';
+    } else if (evType === 'error') {
+      const msg = payload.error?.message || 'Anthropic stream error';
+      throw new Error(msg);
+    }
+  };
+
+  let streamDone = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        streamDone = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
 
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? '';
 
       for (const frame of frames) {
-        let dataLines = [];
-        for (const rawLine of frame.split(/\r?\n/)) {
-          if (rawLine.startsWith('data:')) {
-            dataLines.push(rawLine.slice(5).trimStart());
-          }
-        }
-        const dataStr = dataLines.join('\n').trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
-        let payload;
-        try {
-          payload = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-
-        const evType = payload?.type;
-        if (evType === 'message_start' && payload.message?.usage) {
-          Object.assign(rawUsage, payload.message.usage);
-        } else if (evType === 'content_block_start') {
-          const idx = Number(payload.index) || 0;
-          const block = payload.content_block;
-          if (block?.type === 'tool_use') {
-            toolBlocks.set(idx, {
-              id: block.id || `toolu_${idx}`,
-              name: block.name || 'tool',
-              argsText: ''
-            });
-            yield { type: 'toolcall_delta', index: idx, id: block.id, name: block.name };
-          }
-        } else if (evType === 'content_block_delta') {
-          const idx = Number(payload.index) || 0;
-          const delta = payload.delta;
-          if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
-            fullText += delta.text;
-            yield { type: 'text_delta', delta: delta.text };
-          } else if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
-            fullThinking += delta.thinking;
-            yield { type: 'thinking_delta', delta: delta.thinking };
-          } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-            const tb = toolBlocks.get(idx);
-            if (tb) {
-              tb.argsText += delta.partial_json;
-              yield {
-                type: 'toolcall_delta',
-                index: idx,
-                id: tb.id,
-                name: tb.name,
-                argumentsDelta: delta.partial_json
-              };
-            }
-          }
-        } else if (evType === 'content_block_stop') {
-          const idx = Number(payload.index) || 0;
-          const tb = toolBlocks.get(idx);
-          if (tb) {
-            const toolCall = {
-              id: tb.id,
-              name: tb.name,
-              arguments: safeParseObject(tb.argsText)
-            };
-            completedTools.push(toolCall);
-            yield { type: 'toolcall_done', index: idx, toolCall };
-            toolBlocks.delete(idx);
-          }
-        } else if (evType === 'message_delta') {
-          if (payload.usage && typeof payload.usage === 'object') {
-            Object.assign(rawUsage, payload.usage);
-          }
-          const sr = payload.delta?.stop_reason;
-          if (sr === 'tool_use') stopReason = 'toolUse';
-          else if (sr === 'max_tokens') stopReason = 'length';
-          else if (sr) stopReason = 'stop';
-        } else if (evType === 'error') {
-          const msg = payload.error?.message || 'Anthropic stream error';
-          throw new Error(msg);
-        }
+        yield* processFrame(frame);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      yield* processFrame(buffer);
+    }
   } finally {
-    reader.releaseLock();
+    if (!streamDone) {
+      await reader.cancel().catch(() => {});
+    }
+    try { reader.releaseLock(); } catch {}
   }
 
   for (const [idx, tb] of toolBlocks.entries()) {
@@ -437,7 +452,10 @@ export function buildGeminiRequest({
   temperature,
   reasoningEffort = 'off'
 }) {
-  const cleanBase = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+  const rawBase = String(baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+  const cleanBase = /\/v1(?:beta|alpha)?$/i.test(rawBase) || /\/models$/i.test(rawBase)
+    ? rawBase.replace(/\/models$/i, '')
+    : (rawBase.includes('generativelanguage.googleapis.com') ? `${rawBase}/v1beta` : rawBase);
   const cleanModel = String(model || 'gemini-2.5-flash').replace(/^models\//, '');
   const url = `${cleanBase}/models/${encodeURIComponent(cleanModel)}:streamGenerateContent?alt=sse`;
 
@@ -584,75 +602,92 @@ export async function* parseGeminiSseStream(response) {
   const completedTools = [];
   let toolIndex = 0;
 
+  const callPrefix = `gemini_call_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const processFrame = function* (frame) {
+    const dataLines = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    const dataStr = dataLines.join('\n').trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+
+    let payload;
+    try {
+      payload = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
+
+    if (payload?.usageMetadata && typeof payload.usageMetadata === 'object') {
+      lastUsageMetadata = payload.usageMetadata;
+    }
+    const candidate = Array.isArray(payload?.candidates) ? payload.candidates[0] : null;
+    if (!candidate) return;
+
+    const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
+    for (const part of parts) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.thought === true && typeof part.text === 'string' && part.text) {
+        fullThinking += part.text;
+        yield { type: 'thinking_delta', delta: part.text };
+      } else if (typeof part.text === 'string' && part.text) {
+        fullText += part.text;
+        yield { type: 'text_delta', delta: part.text };
+      } else if (part.functionCall && typeof part.functionCall === 'object') {
+        const idx = toolIndex;
+        toolIndex += 1;
+        const callId = part.functionCall.id || `${callPrefix}_${idx + 1}`;
+        const toolCall = {
+          id: callId,
+          name: String(part.functionCall.name || 'tool'),
+          arguments: safeParseObject(part.functionCall.args)
+        };
+        completedTools.push(toolCall);
+        yield {
+          type: 'toolcall_delta',
+          index: idx,
+          id: toolCall.id,
+          name: toolCall.name,
+          argumentsDelta: JSON.stringify(toolCall.arguments)
+        };
+        yield { type: 'toolcall_done', index: idx, toolCall };
+      }
+    }
+
+    if (candidate.finishReason === 'MAX_TOKENS') {
+      stopReason = 'length';
+    }
+  };
+
+  let streamDone = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        streamDone = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
 
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? '';
 
       for (const frame of frames) {
-        const dataLines = [];
-        for (const rawLine of frame.split(/\r?\n/)) {
-          if (rawLine.startsWith('data:')) {
-            dataLines.push(rawLine.slice(5).trimStart());
-          }
-        }
-        const dataStr = dataLines.join('\n').trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
-
-        let payload;
-        try {
-          payload = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-
-        if (payload?.usageMetadata && typeof payload.usageMetadata === 'object') {
-          lastUsageMetadata = payload.usageMetadata;
-        }
-        const candidate = Array.isArray(payload?.candidates) ? payload.candidates[0] : null;
-        if (!candidate) continue;
-
-        const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
-        for (const part of parts) {
-          if (!part || typeof part !== 'object') continue;
-          if (part.thought === true && typeof part.text === 'string' && part.text) {
-            fullThinking += part.text;
-            yield { type: 'thinking_delta', delta: part.text };
-          } else if (typeof part.text === 'string' && part.text) {
-            fullText += part.text;
-            yield { type: 'text_delta', delta: part.text };
-          } else if (part.functionCall && typeof part.functionCall === 'object') {
-            const idx = toolIndex;
-            toolIndex += 1;
-            const callId = part.functionCall.id || `gemini_call_${idx + 1}`;
-            const toolCall = {
-              id: callId,
-              name: String(part.functionCall.name || 'tool'),
-              arguments: safeParseObject(part.functionCall.args)
-            };
-            completedTools.push(toolCall);
-            yield {
-              type: 'toolcall_delta',
-              index: idx,
-              id: toolCall.id,
-              name: toolCall.name,
-              argumentsDelta: JSON.stringify(toolCall.arguments)
-            };
-            yield { type: 'toolcall_done', index: idx, toolCall };
-          }
-        }
-
-        if (candidate.finishReason === 'MAX_TOKENS') {
-          stopReason = 'length';
-        }
+        yield* processFrame(frame);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      yield* processFrame(buffer);
+    }
   } finally {
-    reader.releaseLock();
+    if (!streamDone) {
+      await reader.cancel().catch(() => {});
+    }
+    try { reader.releaseLock(); } catch {}
   }
 
   if (completedTools.length > 0) {

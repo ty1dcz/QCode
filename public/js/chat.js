@@ -2,6 +2,7 @@
 // 分组可折叠工具时间线、消息悬停操作栏（复制/分叉/切换分支）以及每条回复的遥测指标底栏。
 
 import { renderMarkdown, splitStableMarkdownBlocks, attachCopyHandler } from './markdown.js';
+import { buildErrorRecoveryCard } from './error-recipes.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -273,6 +274,7 @@ function safeImageSrc(att) {
 }
 
 const boundLightboxOverlays = new WeakSet();
+let lightboxPrevFocus = null;
 
 export function closeLightbox() {
   const overlay = document.querySelector('#lightbox-overlay');
@@ -280,6 +282,10 @@ export function closeLightbox() {
   overlay.hidden = true;
   const img = document.querySelector('#lightbox-img');
   if (img) img.removeAttribute('src');
+  if (lightboxPrevFocus && typeof lightboxPrevFocus.focus === 'function' && lightboxPrevFocus.isConnected) {
+    try { lightboxPrevFocus.focus(); } catch {}
+  }
+  lightboxPrevFocus = null;
 }
 
 function ensureLightboxBound() {
@@ -297,13 +303,6 @@ function ensureLightboxBound() {
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeLightbox();
   });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !overlay.hidden) {
-      e.preventDefault();
-      e.stopPropagation();
-      closeLightbox();
-    }
-  });
   return overlay;
 }
 
@@ -313,6 +312,7 @@ export function openLightbox(src, caption = '') {
   const overlay = ensureLightboxBound();
   if (!overlay) return false;
 
+  lightboxPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const img = document.querySelector('#lightbox-img');
   const cap = document.querySelector('#lightbox-caption');
   if (img) {
@@ -323,6 +323,10 @@ export function openLightbox(src, caption = '') {
     cap.textContent = String(caption || '');
   }
   overlay.hidden = false;
+  const closeBtn = document.querySelector('#close-lightbox');
+  if (closeBtn && typeof closeBtn.focus === 'function') {
+    requestAnimationFrame(() => closeBtn.focus());
+  }
   return true;
 }
 
@@ -737,21 +741,48 @@ function extractHookResultsSummary(data) {
   return { results: [], passed, failed, total: passed + failed };
 }
 
+const CHAT_QUICK_PROMPTS = [
+  {
+    title: '帮我拆解方案',
+    desc: '梳理需求边界、风险点与实施步骤',
+    icon: 'cpu',
+    prompt: '请帮我把一个复杂任务拆解为清晰的阶段计划、关键风险和验证标准。'
+  },
+  {
+    title: '代码 Review 思路',
+    desc: '从正确性、安全、性能与可维护性系统评审',
+    icon: 'terminal',
+    prompt: '请给出一份简洁实用的代码审查检查清单，覆盖逻辑边界、安全、性能与可读性。'
+  }
+];
+
 export function initChat({
   onQuickPrompt,
   onForkFromEntry,
   onBranchToEntry,
   onEditUserMessage,
   onRegenerateAssistant,
+  onRetryLastTurn,
+  onAbortSubagent,
   onPreviewArtifact,
   onResolveApproval,
   onRollbackCheckpoint,
   onRevertHunk,
+  onApplyHunk,
   onResolvePlan,
-  onContinueTurn
+  onContinueTurn,
+  onRecoveryAction,
+  onSpeakMessage
 } = {}) {
   const messagesEl = document.querySelector('#messages');
   const scrollContainer = document.querySelector('#messages-scroll') || messagesEl;
+  const scrollToBottomBtn = document.querySelector('#scroll-to-bottom-btn');
+  const findBarEl = document.querySelector('#chat-find-bar');
+  const findInputEl = document.querySelector('#chat-find-input');
+  const findCountEl = document.querySelector('#chat-find-count');
+  const findPrevBtn = document.querySelector('#chat-find-prev');
+  const findNextBtn = document.querySelector('#chat-find-next');
+  const findCloseBtn = document.querySelector('#chat-find-close');
 
   if (messagesEl) {
     attachCopyHandler(messagesEl);
@@ -760,20 +791,264 @@ export function initChat({
 
   let activeStream = null;
   let lastWelcomeMeta = {};
+  let autoFollow = true;
+  let lastObservedScrollTop = 0;
+  let programmaticScroll = false;
+  let findMatches = [];
+  let findIndex = -1;
+  let findPrevFocus = null;
   const approvalCards = new Map();
   const checkpointBars = new Map();
   const planCards = new Map();
 
-  function isNearBottom(threshold = 140) {
-    if (!scrollContainer) return true;
-    return scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight <= threshold;
+  function clearFindHighlights() {
+    findMatches = [];
+    findIndex = -1;
+    if (!messagesEl) return;
+    const marks = messagesEl.querySelectorAll('mark.chat-find-mark');
+    const touchedParents = new Set();
+    for (const mark of marks) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+      touchedParents.add(parent);
+    }
+    for (const parent of touchedParents) {
+      parent.normalize();
+    }
   }
 
-  function scrollToBottom(force = true) {
-    if (!scrollContainer) return;
-    if (force || isNearBottom()) {
-      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+  function updateFindCounter() {
+    if (!findCountEl) return;
+    const q = String(findInputEl?.value || '').trim();
+    if (!q) {
+      findCountEl.textContent = '';
+      return;
     }
+    if (!findMatches.length) {
+      findCountEl.textContent = '0 / 0';
+      return;
+    }
+    findCountEl.textContent = `${findIndex + 1} / ${findMatches.length}`;
+  }
+
+  function activateFindMatch(nextIdx) {
+    if (!findMatches.length) {
+      findIndex = -1;
+      updateFindCounter();
+      return;
+    }
+    for (const m of findMatches) m.classList.remove('is-current');
+    findIndex = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
+    const active = findMatches[findIndex];
+    if (active) {
+      active.classList.add('is-current');
+      let anc = active.parentElement;
+      while (anc && anc !== messagesEl) {
+        if (anc.tagName === 'DETAILS' && !anc.open) anc.open = true;
+        anc = anc.parentElement;
+      }
+      autoFollow = false;
+      active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+    updateFindCounter();
+  }
+
+  function runChatFind(rawQuery, { scrollToFirst = true } = {}) {
+    clearFindHighlights();
+    const query = String(rawQuery || '').trim();
+    if (!query || !messagesEl) {
+      updateFindCounter();
+      return;
+    }
+    const needle = query.toLowerCase();
+    const needleLen = query.length;
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'INPUT', 'SELECT', 'BUTTON']);
+    const walker = document.createTreeWalker(messagesEl, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.toLowerCase().includes(needle)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        const parent = node.parentElement;
+        if (!parent || SKIP_TAGS.has(parent.tagName) || parent.closest('[hidden]')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+
+    const textNodes = [];
+    while (walker.nextNode()) {
+      textNodes.push(walker.currentNode);
+      if (textNodes.length >= 400) break;
+    }
+
+    const MAX_MARKS = 400;
+    for (const textNode of textNodes) {
+      if (findMatches.length >= MAX_MARKS) break;
+      const val = textNode.nodeValue || '';
+      const lower = val.toLowerCase();
+      let cursor = 0;
+      let hit = lower.indexOf(needle, cursor);
+      if (hit < 0) continue;
+
+      const frag = document.createDocumentFragment();
+      while (hit >= 0 && findMatches.length < MAX_MARKS) {
+        if (hit > cursor) {
+          frag.appendChild(document.createTextNode(val.slice(cursor, hit)));
+        }
+        const mark = document.createElement('mark');
+        mark.className = 'chat-find-mark';
+        mark.textContent = val.slice(hit, hit + needleLen);
+        frag.appendChild(mark);
+        findMatches.push(mark);
+        cursor = hit + needleLen;
+        hit = lower.indexOf(needle, cursor);
+      }
+      if (cursor < val.length) {
+        frag.appendChild(document.createTextNode(val.slice(cursor)));
+      }
+      textNode.parentNode?.replaceChild(frag, textNode);
+    }
+
+    if (findMatches.length > 0) {
+      if (scrollToFirst) {
+        activateFindMatch(0);
+      } else {
+        findIndex = 0;
+        findMatches[0].classList.add('is-current');
+        updateFindCounter();
+      }
+    } else {
+      updateFindCounter();
+    }
+  }
+
+  function openFindBar(initialQuery) {
+    if (!findBarEl || !findInputEl) return;
+    if (findBarEl.hidden) {
+      findPrevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      findBarEl.hidden = false;
+    }
+    if (typeof initialQuery === 'string') {
+      findInputEl.value = initialQuery;
+    }
+    findInputEl.focus();
+    findInputEl.select();
+    if (findInputEl.value.trim()) {
+      runChatFind(findInputEl.value, { scrollToFirst: true });
+    } else {
+      updateFindCounter();
+    }
+  }
+
+  function closeFindBar({ restoreFocus = true } = {}) {
+    clearFindHighlights();
+    if (findBarEl) findBarEl.hidden = true;
+    if (findCountEl) findCountEl.textContent = '';
+    if (restoreFocus && findPrevFocus && findPrevFocus.isConnected && typeof findPrevFocus.focus === 'function') {
+      try { findPrevFocus.focus(); } catch {}
+    }
+    findPrevFocus = null;
+  }
+
+  function isFindBarOpen() {
+    return Boolean(findBarEl && !findBarEl.hidden);
+  }
+
+  if (findInputEl) {
+    findInputEl.addEventListener('input', () => {
+      runChatFind(findInputEl.value, { scrollToFirst: true });
+    });
+    findInputEl.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFindBar({ restoreFocus: true });
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        if (!findMatches.length && findInputEl.value.trim()) {
+          runChatFind(findInputEl.value, { scrollToFirst: true });
+        } else if (findMatches.length > 0) {
+          activateFindMatch(event.shiftKey ? findIndex - 1 : findIndex + 1);
+        }
+      }
+    });
+  }
+  findPrevBtn?.addEventListener('click', () => {
+    if (findMatches.length > 0) activateFindMatch(findIndex - 1);
+  });
+  findNextBtn?.addEventListener('click', () => {
+    if (findMatches.length > 0) activateFindMatch(findIndex + 1);
+  });
+  findCloseBtn?.addEventListener('click', () => closeFindBar({ restoreFocus: true }));
+
+  function distanceFromBottom() {
+    if (!scrollContainer) return 0;
+    return Math.max(0, scrollContainer.scrollHeight - scrollContainer.scrollTop - scrollContainer.clientHeight);
+  }
+
+  function updateScrollToBottomButton() {
+    if (!scrollToBottomBtn || !scrollContainer) return;
+    const dist = distanceFromBottom();
+    const hasScrollable = scrollContainer.scrollHeight - scrollContainer.clientHeight > 120;
+    scrollToBottomBtn.hidden = !(hasScrollable && dist > 120);
+  }
+
+  if (scrollContainer) {
+    scrollContainer.addEventListener('wheel', (event) => {
+      if (event.deltaY < 0) {
+        autoFollow = false;
+        updateScrollToBottomButton();
+      }
+    }, { passive: true });
+
+    scrollContainer.addEventListener('touchstart', () => {
+      lastObservedScrollTop = scrollContainer.scrollTop;
+    }, { passive: true });
+
+    scrollContainer.addEventListener('scroll', () => {
+      const currentTop = scrollContainer.scrollTop;
+      const dist = distanceFromBottom();
+      if (!programmaticScroll) {
+        if (currentTop < lastObservedScrollTop - 2 && dist > 24) {
+          autoFollow = false;
+        } else if (dist <= 28) {
+          autoFollow = true;
+        }
+      }
+      lastObservedScrollTop = currentTop;
+      updateScrollToBottomButton();
+    }, { passive: true });
+  }
+
+  if (scrollToBottomBtn) {
+    scrollToBottomBtn.addEventListener('click', () => {
+      autoFollow = true;
+      if (scrollContainer) {
+        programmaticScroll = true;
+        scrollContainer.scrollTo({ top: scrollContainer.scrollHeight, behavior: 'smooth' });
+        setTimeout(() => {
+          programmaticScroll = false;
+          updateScrollToBottomButton();
+        }, 280);
+      }
+      scrollToBottomBtn.hidden = true;
+    });
+  }
+
+  function scrollToBottom(force = false) {
+    if (!scrollContainer) return;
+    if (force) {
+      autoFollow = true;
+    }
+    if (force || autoFollow) {
+      programmaticScroll = true;
+      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+      lastObservedScrollTop = scrollContainer.scrollTop;
+      programmaticScroll = false;
+    }
+    updateScrollToBottomButton();
   }
 
   function removeWelcomeScreen() {
@@ -797,20 +1072,29 @@ export function initChat({
 
   function clear() {
     if (!messagesEl) return;
+    clearFindHighlights();
     messagesEl.textContent = '';
     activeStream = null;
+    autoFollow = true;
     approvalCards.clear();
     clearCheckpointBars();
     planCards.clear();
+    updateScrollToBottomButton();
   }
 
-  function renderWelcome() {
+  function renderWelcome(meta = null) {
     if (!messagesEl) return;
+    clearFindHighlights();
+    if (meta && typeof meta === 'object') {
+      lastWelcomeMeta = meta;
+    }
     messagesEl.textContent = '';
     activeStream = null;
+    autoFollow = true;
     approvalCards.clear();
     clearCheckpointBars();
     planCards.clear();
+    updateScrollToBottomButton();
 
     const welcome = document.createElement('div');
     welcome.className = 'welcome-screen';
@@ -824,6 +1108,39 @@ export function initChat({
     promptText.textContent = '发送消息以开始。';
 
     welcome.append(badge, promptText);
+
+    if (typeof onQuickPrompt === 'function') {
+      const isChatOnly = String(lastWelcomeMeta?.workspace || '').includes('不绑定项目');
+      const items = isChatOnly ? CHAT_QUICK_PROMPTS : QUICK_PROMPTS;
+      const grid = document.createElement('div');
+      grid.className = 'welcome-quick-grid';
+      for (const item of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'welcome-quick-card';
+        btn.title = item.desc;
+
+        const iconWrap = document.createElement('span');
+        iconWrap.className = 'welcome-quick-icon';
+        iconWrap.appendChild(createQuickPromptIcon(item.icon));
+
+        const textWrap = document.createElement('span');
+        textWrap.className = 'welcome-quick-text';
+        const titleEl = document.createElement('span');
+        titleEl.className = 'welcome-quick-title';
+        titleEl.textContent = item.title;
+        const descEl = document.createElement('span');
+        descEl.className = 'welcome-quick-desc';
+        descEl.textContent = item.desc;
+        textWrap.append(titleEl, descEl);
+
+        btn.append(iconWrap, textWrap);
+        btn.addEventListener('click', () => onQuickPrompt(item.prompt));
+        grid.appendChild(btn);
+      }
+      welcome.appendChild(grid);
+    }
+
     messagesEl.appendChild(welcome);
   }
 
@@ -895,18 +1212,38 @@ export function initChat({
     );
     bar.appendChild(copyBtn);
 
+    if (role === 'assistant' && typeof onSpeakMessage === 'function') {
+      const speakBtn = makeBtn(
+        '朗读此回复 (播客模式)',
+        [
+          'M11 5 6 9H2v6h4l5 4V5Z',
+          'M15.54 8.46a5 5 0 0 1 0 7.07',
+          'M19.07 4.93a10 10 0 0 1 0 14.14'
+        ],
+        () => {
+          const raw = typeof getText === 'function' ? String(getText() ?? '') : '';
+          if (raw.trim()) onSpeakMessage(raw);
+        }
+      );
+      speakBtn.classList.add('msg-speak-btn');
+      bar.appendChild(speakBtn);
+    }
+
     let forkBtn = null;
     let branchBtn = null;
     let editBtn = null;
     let regenBtn = null;
 
-    const mountEntryButtons = (id) => {
+    let currentParentId = parentId;
+
+    const mountEntryButtons = (id, nextParentId = undefined) => {
+      if (nextParentId !== undefined) currentParentId = nextParentId;
       if (!id) return;
       if (role === 'user' && !editBtn && typeof onStartInlineEdit === 'function') {
         editBtn = makeBtn(
           '编辑并重新发送（自动分叉保留原分支）',
           ['M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z', 'm15 5 4 4'],
-          () => onStartInlineEdit(bar.dataset.entryId, parentId)
+          () => onStartInlineEdit(bar.dataset.entryId, currentParentId)
         );
         bar.appendChild(editBtn);
       }
@@ -937,12 +1274,12 @@ export function initChat({
       bar.dataset.entryId = String(id);
     };
 
-    if (entryId) mountEntryButtons(entryId);
+    if (entryId) mountEntryButtons(entryId, parentId);
 
     return {
       el: bar,
-      setEntryId(nextId) {
-        if (nextId) mountEntryButtons(nextId);
+      setEntryId(nextId, nextParentId = undefined) {
+        if (nextId) mountEntryButtons(nextId, nextParentId);
       }
     };
   }
@@ -1021,10 +1358,10 @@ export function initChat({
             });
             const submit = () => {
               const nextText = ta.value.trim();
-              if (!nextText) return;
+              if (!nextText && attachments.length === 0) return;
               editor.remove();
               if (prevTextEl) prevTextEl.hidden = false;
-              onEditUserMessage({ entryId, parentId, text: nextText });
+              onEditUserMessage({ entryId, parentId, text: nextText, attachments });
             };
             saveBtn.addEventListener('click', (e) => {
               e.stopPropagation();
@@ -1033,6 +1370,7 @@ export function initChat({
             ta.addEventListener('keydown', (e) => {
               if (e.key === 'Escape') {
                 e.preventDefault();
+                e.stopPropagation();
                 cancelBtn.click();
               } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
@@ -1050,8 +1388,9 @@ export function initChat({
 
     stack.append(bubble, actions.el);
     node.appendChild(stack);
+    node._qActions = actions;
     messagesEl.appendChild(node);
-    scrollToBottom(true);
+    scrollToBottom(options.forceScroll !== false);
     return node;
   }
 
@@ -1388,12 +1727,22 @@ export function initChat({
             content: art.content
           });
         });
-        main.addEventListener('click', () => {
+        main.setAttribute('role', 'button');
+        main.setAttribute('tabindex', '0');
+        main.style.cursor = 'pointer';
+        const openArtifact = () => {
           onPreviewArtifact({
             title: art.title,
             language: art.language,
             content: art.content
           });
+        };
+        main.addEventListener('click', openArtifact);
+        main.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openArtifact();
+          }
         });
         actions.appendChild(previewBtn);
       }
@@ -1682,6 +2031,9 @@ export function initChat({
 
           if (canRevertHunk) {
             const isCheckpointRolledBack = Boolean(checkpointBars.get(checkpointId)?.rolledBack);
+            const hunkActions = document.createElement('div');
+            hunkActions.className = 'inline-diff-hunk-actions';
+
             const revertBtn = document.createElement('button');
             revertBtn.type = 'button';
             revertBtn.className = `inline-diff-hunk-btn${alreadyReverted || isCheckpointRolledBack ? ' is-reverted' : ''}`;
@@ -1690,6 +2042,45 @@ export function initChat({
             revertBtn.title = alreadyReverted
               ? '此代码块已撤销'
               : (isCheckpointRolledBack ? '所属快照已整轮回滚' : `仅撤销第 ${hunk.index + 1} 块修改`);
+
+            const canApplyHunk = typeof onApplyHunk === 'function';
+            let redoBtn = null;
+            if (canApplyHunk) {
+              redoBtn = document.createElement('button');
+              redoBtn.type = 'button';
+              redoBtn.className = 'inline-diff-hunk-redo-btn';
+              redoBtn.textContent = '重做';
+              redoBtn.title = `重新应用第 ${hunk.index + 1} 块修改`;
+              redoBtn.hidden = !(alreadyReverted && !isCheckpointRolledBack);
+              redoBtn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                if (!revertedSet.has(hunk.index) || checkpointBars.get(checkpointId)?.rolledBack) return;
+                redoBtn.disabled = true;
+                redoBtn.textContent = '重做中…';
+                try {
+                  await onApplyHunk({
+                    checkpointId,
+                    relPath,
+                    hunkIndex: hunk.index
+                  });
+                  revertedSet.delete(hunk.index);
+                  redoBtn.hidden = true;
+                  redoBtn.disabled = false;
+                  redoBtn.textContent = '重做';
+                  revertBtn.disabled = false;
+                  revertBtn.classList.remove('is-reverted');
+                  revertBtn.textContent = '撤销此块';
+                  revertBtn.title = `仅撤销第 ${hunk.index + 1} 块修改`;
+                  hunkLinesEl.classList.remove('is-hunk-reverted');
+                } catch {
+                  if (revertedSet.has(hunk.index)) {
+                    redoBtn.disabled = false;
+                    redoBtn.textContent = '重做';
+                  }
+                }
+              });
+            }
+
             revertBtn.addEventListener('click', async (e) => {
               e.stopPropagation();
               if (revertedSet.has(hunk.index) || checkpointBars.get(checkpointId)?.rolledBack) return;
@@ -1706,6 +2097,11 @@ export function initChat({
                 revertBtn.textContent = '已撤销';
                 revertBtn.title = '此代码块已撤销';
                 hunkLinesEl.classList.add('is-hunk-reverted');
+                if (redoBtn && !checkpointBars.get(checkpointId)?.rolledBack) {
+                  redoBtn.hidden = false;
+                  redoBtn.disabled = false;
+                  redoBtn.textContent = '重做';
+                }
               } catch {
                 if (!revertedSet.has(hunk.index)) {
                   revertBtn.disabled = false;
@@ -1713,7 +2109,10 @@ export function initChat({
                 }
               }
             });
-            hunkHead.appendChild(revertBtn);
+
+            hunkActions.appendChild(revertBtn);
+            if (redoBtn) hunkActions.appendChild(redoBtn);
+            hunkHead.appendChild(hunkActions);
           }
 
           for (const line of hunk.lines) {
@@ -1910,6 +2309,10 @@ export function initChat({
           btn.textContent = '已回滚';
           btn.title = '所属快照已整轮回滚';
         }
+      }
+      for (const redoBtn of card.querySelectorAll('.inline-diff-hunk-redo-btn')) {
+        redoBtn.hidden = true;
+        redoBtn.disabled = true;
       }
     }
   }
@@ -2217,11 +2620,37 @@ export function initChat({
       const durationEl = document.createElement('span');
       durationEl.className = 'subagent-card-duration tabular-nums';
 
+      let abortBtnEl = null;
+      if (typeof onAbortSubagent === 'function') {
+        abortBtnEl = document.createElement('button');
+        abortBtnEl.type = 'button';
+        abortBtnEl.className = 'subagent-abort-btn';
+        abortBtnEl.textContent = '中止';
+        abortBtnEl.title = '中止此子任务';
+        abortBtnEl.addEventListener('click', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (abortBtnEl.disabled) return;
+          abortBtnEl.disabled = true;
+          abortBtnEl.textContent = '中止中…';
+          try {
+            await onAbortSubagent(subagentId);
+          } catch {
+            abortBtnEl.disabled = false;
+            abortBtnEl.textContent = '中止';
+          }
+        });
+      }
+
       const chevronEl = document.createElement('span');
       chevronEl.className = 'subagent-card-chevron';
       chevronEl.appendChild(createSvgIcon(['M9 18l6-6-6-6'], 12));
 
-      metaEl.append(stageEl, toolBadgeEl, durationEl, chevronEl);
+      if (abortBtnEl) {
+        metaEl.append(stageEl, toolBadgeEl, durationEl, abortBtnEl, chevronEl);
+      } else {
+        metaEl.append(stageEl, toolBadgeEl, durationEl, chevronEl);
+      }
       summaryEl.append(dotEl, statusEl, taskEl, metaEl);
 
       const bodyEl = document.createElement('div');
@@ -2251,6 +2680,7 @@ export function initChat({
         toolBadgeEl,
         stageEl,
         durationEl,
+        abortBtnEl,
         bodyMetaEl,
         summaryTextEl,
         status: 'running',
@@ -2326,6 +2756,9 @@ export function initChat({
     const durText = formatSubagentDuration(entry.durationMs);
     entry.durationEl.textContent = durText;
     entry.durationEl.hidden = !durText;
+    if (entry.abortBtnEl) {
+      entry.abortBtnEl.hidden = entry.status !== 'running';
+    }
 
     const metaBits = [];
     if (entry.role) metaBits.push(`角色: ${entry.role}`);
@@ -2370,6 +2803,9 @@ export function initChat({
       const durText = formatSubagentDuration(entry.durationMs);
       entry.durationEl.textContent = durText;
       entry.durationEl.hidden = !durText;
+      if (entry.abortBtnEl) {
+        entry.abortBtnEl.hidden = true;
+      }
       if (!entry.summary) {
         entry.summaryTextEl.textContent = status === 'aborted'
           ? '子任务已中止。'
@@ -2378,7 +2814,7 @@ export function initChat({
     }
   }
 
-  function addAssistantMessage(initialText = '正在思考…', { entryId = null } = {}) {
+  function addAssistantMessage(initialText = '正在思考…', { entryId = null, forceScroll = true } = {}) {
     if (!messagesEl) return null;
     removeWelcomeScreen();
 
@@ -2390,6 +2826,7 @@ export function initChat({
       getText: () => rawMarkdown,
       entryId
     });
+    node._qActions = actions;
 
     const body = document.createElement('div');
     body.className = 'assistant-body';
@@ -2443,7 +2880,7 @@ export function initChat({
     );
     node.appendChild(body);
     messagesEl.appendChild(node);
-    scrollToBottom(true);
+    scrollToBottom(forceScroll);
 
     return {
       node,
@@ -2841,9 +3278,41 @@ export function initChat({
       }
     }
     scrollToBottom(true);
+    if (isFindBarOpen() && findInputEl?.value.trim()) {
+      runChatFind(findInputEl.value, { scrollToFirst: false });
+    }
+  }
+
+  function syncEntryIdsFromHistory(history = []) {
+    if (!messagesEl || !Array.isArray(history) || !history.length) return;
+    const displayHistory = coalesceHistoryItems(history);
+    const userItems = displayHistory.filter((item) => item && item.role === 'user');
+    const assistantItems = displayHistory.filter((item) => item && item.role === 'assistant');
+
+    const userNodes = Array.from(messagesEl.querySelectorAll('.message.user'));
+    const assistantNodes = Array.from(messagesEl.querySelectorAll('.message.assistant'));
+
+    // Align from the tail backwards so freshly streamed messages receive exact persisted IDs.
+    for (let uOff = 0; uOff < Math.min(userItems.length, userNodes.length); uOff += 1) {
+      const item = userItems[userItems.length - 1 - uOff];
+      const node = userNodes[userNodes.length - 1 - uOff];
+      const id = item?.entryId || item?.id || null;
+      if (id && node?._qActions) {
+        node._qActions.setEntryId(id, item.parentId ?? null);
+      }
+    }
+    for (let aOff = 0; aOff < Math.min(assistantItems.length, assistantNodes.length); aOff += 1) {
+      const item = assistantItems[assistantItems.length - 1 - aOff];
+      const node = assistantNodes[assistantNodes.length - 1 - aOff];
+      const id = item?.entryId || item?.id || null;
+      if (id && node?._qActions) {
+        node._qActions.setEntryId(id, item.parentId ?? null);
+      }
+    }
   }
 
   function startStreamTurn(userText, optionsOrAttachments = {}) {
+    clearFindHighlights();
     const opts = Array.isArray(optionsOrAttachments)
       ? { attachments: optionsOrAttachments }
       : (optionsOrAttachments || {});
@@ -2851,14 +3320,17 @@ export function initChat({
     const text = userText !== undefined && userText !== null ? String(userText) : '';
     const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
+    let initialUserNode = null;
     if (text.length > 0 || hasAttachments) {
-      addUserMessage(text, { queuedKind, entryId, attachments });
+      initialUserNode = addUserMessage(text, { queuedKind, entryId, attachments, forceScroll: true });
     }
     const now = performance.now();
     syncLimitContinueButtons(true);
-    const assistantMsg = addAssistantMessage('正在思考…');
+    const assistantMsg = addAssistantMessage('正在思考…', { forceScroll: true });
     activeStream = {
       assistantMsg,
+      initialUserNode,
+      initialUserConsumed: !initialUserNode,
       renderer: createStreamRenderer(assistantMsg),
       sawAnyTextDelta: false,
       aborted: false,
@@ -2877,7 +3349,7 @@ export function initChat({
         if (this.renderer.getText().trim().length > 0) {
           this.assistantMsg.thinking.finalize();
           this.renderer.flushNow();
-          this.assistantMsg = addAssistantMessage('正在思考…');
+          this.assistantMsg = addAssistantMessage('正在思考…', { forceScroll: false });
           this.renderer = createStreamRenderer(this.assistantMsg);
           this.turnStartAt = performance.now();
           this.turnFirstTokenAt = null;
@@ -2960,6 +3432,54 @@ export function initChat({
         s.turnOutputChars = 0;
         break;
       case 'message_start':
+        if (data.role === 'user') {
+          const msgObj = data.message || {};
+          const uId = data.entryId || msgObj.entryId || msgObj.id || null;
+          if (!s.initialUserConsumed) {
+            s.initialUserConsumed = true;
+            if (uId && s.initialUserNode?._qActions) {
+              s.initialUserNode._qActions.setEntryId(uId, msgObj.parentId ?? null);
+            }
+          } else {
+            // Queued steering or follow-up user turn injected mid-stream
+            const uText = typeof msgObj.content === 'string'
+              ? msgObj.content
+              : Array.isArray(msgObj.content)
+                ? msgObj.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+                : '';
+            const uAttachments = Array.isArray(msgObj.attachments) ? msgObj.attachments : [];
+            const qKind = msgObj.queuedKind || msgObj.kind || 'steering';
+            if (uText.trim() || uAttachments.length > 0) {
+              s.assistantMsg.thinking.finalize();
+              s.renderer.flushNow();
+              markRunningChipsStopped(s.assistantMsg, false);
+              if (
+                !s.renderer.hasContent() &&
+                !s.assistantMsg.thinking.text &&
+                s.assistantMsg.chips.size === 0 &&
+                !(s.assistantMsg.cardCount > 0) &&
+                s.assistantMsg.node.parentNode
+              ) {
+                s.assistantMsg.node.remove();
+              }
+              addUserMessage(uText, {
+                queuedKind: qKind,
+                entryId: uId,
+                parentId: msgObj.parentId ?? null,
+                attachments: uAttachments,
+                forceScroll: false
+              });
+              s.assistantMsg = addAssistantMessage('正在思考…', { forceScroll: false });
+              s.renderer = createStreamRenderer(s.assistantMsg);
+              s.turnStartAt = performance.now();
+              s.turnFirstTokenAt = null;
+              s.turnOutputChars = 0;
+              s.currentAssistantRenderedMetrics = false;
+              s.turnThinkingCheckpoint = 0;
+            }
+          }
+          break;
+        }
         if (data.role === 'assistant') {
           s.ensureFreshAssistant();
           s.turnThinkingCheckpoint = s.assistantMsg.thinking.text.length;
@@ -3318,6 +3838,11 @@ export function initChat({
           hint.className = 'message-error-note';
           hint.textContent = '已达到单轮工具调用上限，可回复“继续”从当前进度续跑。';
           msg.content.after(hint);
+        } else if (!msg.node.querySelector('.recovery-card')) {
+          const recoveryCard = buildErrorRecoveryCard(text, { onAction: onRecoveryAction });
+          if (recoveryCard) {
+            msg.metricsEl.before(recoveryCard);
+          }
         }
       }
       return;
@@ -3337,6 +3862,30 @@ export function initChat({
       note.className = 'message-error-note';
       note.textContent = `出错：${text}`;
       assistantMsg.content.after(note);
+    }
+    if (!limitReached && typeof onRetryLastTurn === 'function' && !assistantMsg.node.querySelector('.message-retry-bar')) {
+      const retryBar = document.createElement('div');
+      retryBar.className = 'message-retry-bar';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'ghost-button small-button message-retry-btn';
+      retryBtn.textContent = '重试';
+      retryBtn.title = '重新发送上一条消息';
+      retryBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (retryBtn.disabled) return;
+        retryBtn.disabled = true;
+        retryBtn.textContent = '重试中…';
+        onRetryLastTurn();
+      });
+      retryBar.appendChild(retryBtn);
+      assistantMsg.metricsEl.before(retryBar);
+    }
+    if (!limitReached && !assistantMsg.node.querySelector('.recovery-card')) {
+      const recoveryCard = buildErrorRecoveryCard(text, { onAction: onRecoveryAction });
+      if (recoveryCard) {
+        assistantMsg.metricsEl.before(recoveryCard);
+      }
     }
     if (limitReached) {
       const hint = document.createElement('div');
@@ -3413,6 +3962,7 @@ export function initChat({
   return {
     renderWelcome,
     renderHistory,
+    syncEntryIdsFromHistory,
     startStreamTurn,
     handleEvent,
     finishStream,
@@ -3421,6 +3971,9 @@ export function initChat({
     scrollToBottom,
     openLightbox,
     closeLightbox,
+    openFindBar,
+    closeFindBar,
+    isFindBarOpen,
     resolveApprovalCard,
     markCheckpointRolledBack,
     markPlanResolved,

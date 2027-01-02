@@ -240,11 +240,12 @@ function terminateChild(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform === 'win32' && child.pid) {
     try {
-      spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
         stdio: 'ignore',
-        timeout: 2_000,
         windowsHide: true
       });
+      killer.on('error', () => {});
+      killer.unref?.();
     } catch {
       // Fall through to child.kill().
     }

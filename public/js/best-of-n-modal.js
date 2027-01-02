@@ -377,15 +377,6 @@ function createUnifiedDiffElement({ diff, diffTruncated, collapsed, onToggle }) 
 
   const diffBox = document.createElement('div');
   diffBox.className = 'diff-body best-of-n-diff-body';
-  diffBox.style.maxHeight = '340px';
-  diffBox.style.overflow = 'auto';
-  diffBox.style.border = '1px solid var(--border)';
-  diffBox.style.borderRadius = 'var(--radius-xs)';
-  diffBox.style.background = 'var(--bg-code)';
-  diffBox.style.fontFamily = 'var(--font-mono)';
-  diffBox.style.fontSize = '11.5px';
-  diffBox.style.lineHeight = '1.5';
-  diffBox.style.boxShadow = 'none';
 
   for (const line of previewLines) {
     const lineEl = document.createElement('div');
@@ -486,9 +477,7 @@ export function initBestOfNModal({ openAgentModal, apiClient, onMerged } = {}) {
     // Widen modal dialog cleanly for side-by-side multi-column diff comparison
     const dialogEl = modal.overlay?.querySelector?.('.agent-modal-dialog');
     if (dialogEl) {
-      dialogEl.style.width = 'min(1200px, 96vw)';
-      dialogEl.style.maxWidth = '96vw';
-      dialogEl.style.maxHeight = '90dvh';
+      dialogEl.classList.add('best-of-n-dialog');
     }
 
     // --- Toolbar ---
@@ -566,24 +555,16 @@ export function initBestOfNModal({ openAgentModal, apiClient, onMerged } = {}) {
     taskLabel.textContent = '任务描述（所有候选 Agent 将在各自隔离的 Worktree 中独立完成此任务）';
 
     const taskInput = document.createElement('textarea');
-    taskInput.className = 'model-custom-input';
+    taskInput.className = 'model-custom-input best-of-n-task-input';
     taskInput.rows = 3;
     taskInput.value = typeof initialTask === 'string' ? initialTask : '';
     taskInput.placeholder = '例如：重构 src/auth.js 的令牌校验逻辑，补充边界校验并确保测试全部通过…';
     taskInput.setAttribute('aria-label', 'Best-of-N 任务描述');
-    taskInput.style.width = '100%';
-    taskInput.style.minHeight = '72px';
-    taskInput.style.resize = 'vertical';
-    taskInput.style.padding = '8px 10px';
-    taskInput.style.fontFamily = 'inherit';
-    taskInput.style.lineHeight = '1.5';
 
     taskField.append(taskLabel, taskInput);
 
     const candidateConfigGrid = document.createElement('div');
-    candidateConfigGrid.style.display = 'grid';
-    candidateConfigGrid.style.gridTemplateColumns = 'repeat(auto-fit, minmax(220px, 1fr))';
-    candidateConfigGrid.style.gap = '10px';
+    candidateConfigGrid.className = 'best-of-n-config-grid';
 
     const formActions = document.createElement('div');
     formActions.style.display = 'flex';
@@ -626,13 +607,7 @@ export function initBestOfNModal({ openAgentModal, apiClient, onMerged } = {}) {
       for (let i = 0; i < candidateCount; i += 1) {
         const draft = candidateDrafts[i];
         const card = document.createElement('div');
-        card.style.display = 'flex';
-        card.style.flexDirection = 'column';
-        card.style.gap = '6px';
-        card.style.padding = '10px';
-        card.style.border = '1px solid var(--border)';
-        card.style.borderRadius = 'var(--radius-sm)';
-        card.style.background = 'var(--bg-canvas)';
+        card.className = 'best-of-n-config-card';
 
         const titleRow = document.createElement('div');
         titleRow.style.display = 'flex';
@@ -921,10 +896,6 @@ export function initBestOfNModal({ openAgentModal, apiClient, onMerged } = {}) {
       // --- Side-by-Side / Multi-Column Comparison Grid ---
       const grid = document.createElement('div');
       grid.className = 'best-of-n-compare-grid';
-      grid.style.display = 'grid';
-      grid.style.gridTemplateColumns = 'repeat(auto-fit, minmax(320px, 1fr))';
-      grid.style.gap = '12px';
-      grid.style.alignItems = 'start';
 
       for (const cand of candidates) {
         const candKey = `${activeRun.id}:${cand.id}`;
@@ -937,15 +908,7 @@ export function initBestOfNModal({ openAgentModal, apiClient, onMerged } = {}) {
         const deletions = Number(cand.deletions) || 0;
 
         const card = document.createElement('div');
-        card.className = 'agent-modal-card best-of-n-candidate-card';
-        card.style.boxShadow = 'none';
-        card.style.display = 'flex';
-        card.style.flexDirection = 'column';
-        card.style.gap = '10px';
-        card.style.padding = '12px';
-        if (isWinner) {
-          card.style.borderColor = 'var(--success-border)';
-        }
+        card.className = `agent-modal-card best-of-n-candidate-card${isWinner ? ' is-winner' : ''}`;
 
         // Card top row: label + status + model pill
         const cardTop = document.createElement('div');

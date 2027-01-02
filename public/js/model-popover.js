@@ -11,14 +11,29 @@ export function initModelPopover({
   modelPillLabel,
   clamp,
   onCloseWorkspacePopover,
+  onOpenSettings,
 }) {
   // Live Model, Endpoint & 7-step Thinking Intensity Popover (anchored to #model-pill)
   const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const PROTOCOL_OPTIONS = [
+    { value: '', label: '协议：跟随全局设置' },
+    { value: 'chat_completions', label: '协议：OpenAI Chat Completions' },
+    { value: 'responses', label: '协议：OpenAI Responses (/v1/responses)' },
+    { value: 'anthropic_messages', label: '协议：Anthropic Messages (/v1/messages)' },
+    { value: 'gemini_native', label: '协议：Gemini Native' },
+  ];
+  const PROTOCOL_SHORT_LABELS = {
+    chat_completions: 'Chat',
+    responses: 'Responses',
+    anthropic_messages: 'Anthropic',
+    gemini_native: 'Gemini',
+  };
   let modelPopoverEl = null;
   let modelConfigOpen = false;
   let modelMeta = {
     hasApiKey: false,
     apiKeyMasked: '',
+    apiProtocol: 'chat_completions',
     activeProfileId: null,
     profiles: [],
   };
@@ -26,7 +41,7 @@ export function initModelPopover({
   let modelTestStatus = null; // { ok: boolean, text: string } | null
   let modelTestBusy = false;
   let apiKeyVisible = false;
-  let draftConn = { name: '', baseUrl: '', model: '', apiKey: '', useCurrentKey: false };
+  let draftConn = { name: '', baseUrl: '', model: '', apiKey: '', apiProtocol: '', useCurrentKey: false };
 
   function updateModelPillDisplay() {
     const health = getState('health') || {};
@@ -43,12 +58,17 @@ export function initModelPopover({
     }
   }
 
-  function closeModelPopover() {
+  function closeModelPopover({ restoreFocus = false } = {}) {
     apiKeyVisible = false;
     if (!modelPopoverEl) return;
     modelPopoverEl.remove();
     modelPopoverEl = null;
-    if (modelPill) modelPill.setAttribute('aria-expanded', 'false');
+    if (modelPill) {
+      modelPill.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) {
+        try { modelPill.focus(); } catch {}
+      }
+    }
     document.removeEventListener('pointerdown', handlePopoverOutsideClick, true);
     window.removeEventListener('resize', positionModelPopover);
   }
@@ -86,6 +106,7 @@ export function initModelPopover({
     }
     if (typeof data.hasApiKey === 'boolean') modelMeta.hasApiKey = data.hasApiKey;
     if (typeof data.apiKeyMasked === 'string') modelMeta.apiKeyMasked = data.apiKeyMasked;
+    if (typeof data.apiProtocol === 'string' && data.apiProtocol) modelMeta.apiProtocol = data.apiProtocol;
     if (data.activeProfileId !== undefined) modelMeta.activeProfileId = data.activeProfileId || null;
     if (Array.isArray(data.profiles)) modelMeta.profiles = data.profiles;
     const nextContextWindowTokens = data.contextWindowTokens ?? data.modelMeta?.contextWindowTokens;
@@ -120,10 +141,14 @@ export function initModelPopover({
 
   function syncDraftFromCurrent() {
     const health = getState('health') || {};
+    const activeProf = modelMeta.activeProfileId
+      ? (modelMeta.profiles || []).find((p) => p && p.id === modelMeta.activeProfileId)
+      : null;
     draftConn.baseUrl = health.baseUrl || '';
     draftConn.model = health.model || '';
     draftConn.apiKey = '';
     draftConn.name = '';
+    draftConn.apiProtocol = activeProf?.apiProtocol || '';
     draftConn.useCurrentKey = false;
     apiKeyVisible = false;
   }
@@ -161,6 +186,7 @@ export function initModelPopover({
         name: draftConn.name.trim() || undefined,
         baseUrl,
         model,
+        apiProtocol: draftConn.apiProtocol || '',
         ...(draftConn.apiKey.trim() ? { apiKey: draftConn.apiKey.trim() } : {}),
         ...(draftConn.useCurrentKey ? { useCurrentKey: true } : {}),
         activate: true,
@@ -168,6 +194,7 @@ export function initModelPopover({
       applyModelsPayload(updated);
       draftConn.apiKey = '';
       draftConn.name = '';
+      draftConn.apiProtocol = '';
       draftConn.useCurrentKey = false;
       apiKeyVisible = false;
       modelTestStatus = { ok: true, text: `已保存并切换至 ${updated?.model || model}` };
@@ -290,15 +317,25 @@ export function initModelPopover({
         pickBtn.type = 'button';
         pickBtn.className = 'model-profile-pick';
         pickBtn.title = `${prof.baseUrl} · ${prof.model}`;
+        const nameRow = document.createElement('span');
+        nameRow.className = 'model-profile-name-row';
         const nameEl = document.createElement('span');
         nameEl.className = 'model-profile-name';
         nameEl.textContent = prof.name || prof.model;
+        nameRow.appendChild(nameEl);
+        if (prof.apiProtocol && PROTOCOL_SHORT_LABELS[prof.apiProtocol]) {
+          const protoBadge = document.createElement('span');
+          protoBadge.className = 'model-protocol-badge';
+          protoBadge.textContent = PROTOCOL_SHORT_LABELS[prof.apiProtocol];
+          protoBadge.title = `接口协议：${prof.apiProtocol}`;
+          nameRow.appendChild(protoBadge);
+        }
         const metaEl = document.createElement('span');
         metaEl.className = 'model-profile-meta';
         let host = prof.baseUrl;
         try { host = new URL(prof.baseUrl).host; } catch { /* ignore */ }
         metaEl.textContent = `${prof.model} · ${host}`;
-        pickBtn.append(nameEl, metaEl);
+        pickBtn.append(nameRow, metaEl);
         pickBtn.addEventListener('click', () => handleActivateProfile(prof.id));
 
         const delBtn = document.createElement('button');
@@ -345,7 +382,9 @@ export function initModelPopover({
     if (currentBaseUrl) {
       const endpointBadge = document.createElement('div');
       endpointBadge.className = 'model-endpoint-badge';
-      endpointBadge.textContent = `${currentBaseUrl}${modelMeta.hasApiKey ? ` · Key ${modelMeta.apiKeyMasked}` : ' · 无 Key'}`;
+      const protoLabel = PROTOCOL_SHORT_LABELS[modelMeta.apiProtocol] || '';
+      const protoBit = protoLabel ? ` · ${protoLabel}` : '';
+      endpointBadge.textContent = `${currentBaseUrl}${protoBit}${modelMeta.hasApiKey ? ` · Key ${modelMeta.apiKeyMasked}` : ' · 无 Key'}`;
       endpointBadge.title = currentBaseUrl;
       modelSection.appendChild(endpointBadge);
     }
@@ -460,6 +499,20 @@ export function initModelPopover({
       nameInput.setAttribute('aria-label', '配置备注名');
       nameInput.addEventListener('input', () => { draftConn.name = nameInput.value; });
 
+      const protoSelect = document.createElement('select');
+      protoSelect.className = 'model-custom-input model-protocol-select';
+      protoSelect.setAttribute('aria-label', '接口协议');
+      for (const opt of PROTOCOL_OPTIONS) {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        protoSelect.appendChild(o);
+      }
+      protoSelect.value = draftConn.apiProtocol || '';
+      protoSelect.addEventListener('change', () => {
+        draftConn.apiProtocol = protoSelect.value;
+      });
+
       const useKeyLabel = document.createElement('label');
       useKeyLabel.className = 'model-use-key-row';
       const diffOriginNow = safeUrlOrigin(draftConn.baseUrl) && safeUrlOrigin(draftConn.baseUrl) !== safeUrlOrigin(currentBaseUrl);
@@ -528,7 +581,7 @@ export function initModelPopover({
         handleSaveModelProfile();
       });
 
-      connSection.append(urlInput, modelIdInput, keyRow, nameInput, useKeyLabel, actionRow);
+      connSection.append(urlInput, modelIdInput, keyRow, protoSelect, nameInput, useKeyLabel, actionRow);
 
       if (modelTestStatus) {
         const statusEl = document.createElement('div');
@@ -594,6 +647,33 @@ export function initModelPopover({
     thinkSection.appendChild(grid);
 
     modelPopoverEl.appendChild(thinkSection);
+
+    // Section 5: Quick Settings Links
+    if (typeof onOpenSettings === 'function') {
+      const footerLinks = document.createElement('div');
+      footerLinks.className = 'model-popover-footer-links';
+
+      const routingBtn = document.createElement('button');
+      routingBtn.type = 'button';
+      routingBtn.className = 'model-footer-link-btn';
+      routingBtn.textContent = '模型路由与策略 ↗';
+      routingBtn.addEventListener('click', () => {
+        closeModelPopover();
+        onOpenSettings({ tab: 'runtime' });
+      });
+
+      const usageBtn = document.createElement('button');
+      usageBtn.type = 'button';
+      usageBtn.className = 'model-footer-link-btn';
+      usageBtn.textContent = '用量与单价 ↗';
+      usageBtn.addEventListener('click', () => {
+        closeModelPopover();
+        onOpenSettings({ tab: 'usage' });
+      });
+
+      footerLinks.append(routingBtn, usageBtn);
+      modelPopoverEl.appendChild(footerLinks);
+    }
   }
 
   async function openModelPopover({ expandConfig = false } = {}) {

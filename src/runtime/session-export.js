@@ -2,6 +2,7 @@
 // Zero external dependencies.
 import { buildRolloutJsonl } from './codex-events.js';
 import { redactSecrets } from './redaction-trace.js';
+import { exportSessionToReplayHtml } from './session-replay-html.js';
 
 const HTML_ESCAPE_MAP = Object.freeze({
   '&': '&amp;',
@@ -66,11 +67,13 @@ function formatIsoTime(ts) {
  * Build a safe download filename stem for Content-Disposition.
  * @param {string} title
  * @param {string} sessionId
- * @param {'markdown' | 'html' | 'jsonl'} format
+ * @param {'markdown' | 'html' | 'jsonl' | 'replay'} format
  * @returns {string}
  */
 export function buildExportFilename(title, sessionId, format) {
-  const ext = format === 'html' ? 'html' : (format === 'jsonl' ? 'jsonl' : 'md');
+  const ext = format === 'replay'
+    ? 'replay.html'
+    : (format === 'html' ? 'html' : (format === 'jsonl' ? 'jsonl' : 'md'));
   const base = String(title || sessionId || 'session')
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
     .replace(/\s+/g, '-')
@@ -180,7 +183,10 @@ export function exportSessionToMarkdown({
         if (msg.metrics?.ttftMs != null) metaBits.push(`TTFT ${Math.round(msg.metrics.ttftMs)}ms`);
         if (msg.metrics?.tps != null) metaBits.push(`${Number(msg.metrics.tps).toFixed(1)} tok/s`);
         if (msg.usage?.totalTokens != null) metaBits.push(`${msg.usage.totalTokens} tokens`);
-        if (msg.metrics?.cacheRate != null) metaBits.push(`Cache ${Math.round(msg.metrics.cacheRate * 100)}%`);
+        if (msg.metrics?.cacheRate != null && Number.isFinite(Number(msg.metrics.cacheRate))) {
+          const pct = Math.min(100, Math.max(0, Number(msg.metrics.cacheRate)));
+          metaBits.push(`Cache ${Number.isInteger(pct) ? pct : pct.toFixed(1)}%`);
+        }
         if (metaBits.length > 0) {
           lines.push(`> _${metaBits.join(' · ')}_`, '');
         }
@@ -365,12 +371,29 @@ export function exportSessionTranscript({
   approvalPolicy
 } = {}) {
   const norm = String(format || 'markdown').trim().toLowerCase();
-  /** @type {'markdown' | 'html' | 'jsonl'} */
-  const resolvedFormat = norm === 'html'
-    ? 'html'
-    : (norm === 'jsonl' || norm === 'codex' || norm === 'rollout' ? 'jsonl' : 'markdown');
+  /** @type {'markdown' | 'html' | 'jsonl' | 'replay'} */
+  const resolvedFormat = norm === 'replay'
+    ? 'replay'
+    : norm === 'html'
+      ? 'html'
+      : (norm === 'jsonl' || norm === 'codex' || norm === 'rollout' ? 'jsonl' : 'markdown');
 
   const filename = buildExportFilename(title || header.title || sessionId, sessionId, resolvedFormat);
+
+  if (resolvedFormat === 'replay') {
+    return {
+      format: 'replay',
+      contentType: 'text/html; charset=utf-8',
+      filename,
+      content: exportSessionToReplayHtml({
+        sessionId,
+        title: title || header.title || sessionId,
+        entries,
+        includeThinking,
+        includeTools
+      })
+    };
+  }
 
   if (resolvedFormat === 'jsonl') {
     const content = buildRolloutJsonl(

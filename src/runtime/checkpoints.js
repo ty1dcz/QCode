@@ -1312,13 +1312,49 @@ export function createCheckpointStore({
     };
   };
 
+  /**
+   * Release pending-turn tracking when a turn finishes (avoids memory leak on read-only turns).
+   * @param {string} checkpointId
+   */
+  const endTurn = (checkpointId) => {
+    if (!checkpointId) return false;
+    return pendingTurns.delete(String(checkpointId));
+  };
+
+  /**
+   * Permanently delete a checkpoint and its stored file snapshots without modifying files on disk.
+   * @param {string} checkpointId
+   * @returns {{ ok: boolean, deleted: boolean, checkpointId: string }}
+   */
+  const deleteCheckpoint = (checkpointId) => {
+    const id = String(checkpointId ?? '').trim();
+    if (!id) return { ok: false, deleted: false, checkpointId: '' };
+    pendingTurns.delete(id);
+    if (db) {
+      const existing = getCheckpointRow(id);
+      if (!existing) return { ok: false, deleted: false, checkpointId: id };
+      db.prepare('DELETE FROM checkpoint_files WHERE checkpoint_id = ?').run(id);
+      db.prepare('DELETE FROM checkpoints WHERE id = ?').run(id);
+      return { ok: true, deleted: true, checkpointId: id };
+    }
+    const existed = memCheckpoints.delete(id);
+    for (const [fileId, row] of memFiles.entries()) {
+      if (row.checkpoint_id === id) {
+        memFiles.delete(fileId);
+      }
+    }
+    return { ok: existed, deleted: existed, checkpointId: id };
+  };
+
   return {
     beginTurn,
+    endTurn,
     captureBefore,
     captureAfter,
     listCheckpoints,
     getCheckpointDetail,
     rollbackCheckpoint,
+    deleteCheckpoint,
     pruneOldCheckpoints
   };
 }

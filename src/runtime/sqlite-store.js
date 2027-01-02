@@ -754,6 +754,13 @@ export class SqliteSessionStore {
       const existing = db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(id);
       db.prepare('DELETE FROM session_entries_fts WHERE session_id = ?').run(id);
       db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+      const cleanupTable = (sql) => {
+        try { db.prepare(sql).run(id); } catch { /* Table may not exist yet if feature unused. */ }
+      };
+      cleanupTable('DELETE FROM checkpoint_files WHERE checkpoint_id IN (SELECT id FROM checkpoints WHERE session_id = ?)');
+      cleanupTable('DELETE FROM checkpoints WHERE session_id = ?');
+      cleanupTable('DELETE FROM session_todos WHERE session_id = ?');
+      cleanupTable('DELETE FROM session_plans WHERE session_id = ?');
       return Boolean(existing);
     });
     return { deleted, sessionId: id };
@@ -1265,6 +1272,12 @@ export function createMemoryRepository(dbHandle) {
           SET content = ?, category = ?, tags_json = ?, source_session_id = ?, updated_at = ?
           WHERE id = ?
         `).run(cleanContent, cleanCategory, tagsJson, cleanSource, now, id);
+        // Invalidate stale semantic embedding when content/category/tags change.
+        try {
+          db.prepare('DELETE FROM memory_embeddings WHERE memory_id = ?').run(id);
+        } catch {
+          // Table may not exist on older handle fixtures.
+        }
       } else {
         db.prepare(`
           INSERT INTO memories (id, key, content, category, tags_json, source_session_id, created_at, updated_at)

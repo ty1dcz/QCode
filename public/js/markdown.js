@@ -228,6 +228,8 @@ function formatMathTex(rawTex) {
   return s;
 }
 
+let mermaidMarkerSeq = 0;
+
 /**
  * Zero-dependency SVG renderer for common Mermaid diagrams (`flowchart`/`graph` and `sequenceDiagram`).
  * Returns an SVG markup string or `null` if diagram syntax is unsupported (falling back to code block).
@@ -292,15 +294,16 @@ export function renderMermaidSvg(rawCode) {
     const svgH = bodyStartY + Math.max(1, messages.length) * rowH + 26;
     const xOf = (idx) => padX + idx * colW + colW / 2;
 
+    const arrowId = `mmd-arrow-${++mermaidMarkerSeq}`;
     const parts = [
       `<svg class="md-mermaid-svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mermaid sequence diagram">`,
-      `<defs><marker id="mmd-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
+      `<defs><marker id="${arrowId}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
     ];
     for (let i = 0; i < actors.length; i += 1) {
       const cx = xOf(i);
       const bx = cx - 58;
       parts.push(`<line x1="${cx}" y1="${topY + boxH}" x2="${cx}" y2="${svgH - 16}" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="4 4"/>`);
-      parts.push(`<rect x="${bx}" y="${topY}" width="116" height="${boxH}" rx="7" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.45"/>`);
+      parts.push(`<rect x="${bx}" y="${topY}" width="116" height="${boxH}" rx="4" fill="var(--bg-elevated, #1c1b19)" stroke="currentColor" stroke-opacity="0.45"/>`);
       parts.push(`<text x="${cx}" y="${topY + 21}" text-anchor="middle" font-size="12" fill="currentColor">${escapeHtml(actors[i].label.slice(0, 18))}</text>`);
     }
     for (let i = 0; i < messages.length; i += 1) {
@@ -310,11 +313,11 @@ export function renderMermaidSvg(rawCode) {
       const x2 = xOf(m.to);
       const dash = m.dashed ? ' stroke-dasharray="5 3"' : '';
       if (m.from === m.to) {
-        parts.push(`<path d="M${x1},${y} L${x1 + 36},${y} L${x1 + 36},${y + 18} L${x1 + 4},${y + 18}" fill="none" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#mmd-arrow)"/>`);
+        parts.push(`<path d="M${x1},${y} L${x1 + 36},${y} L${x1 + 36},${y + 18} L${x1 + 4},${y + 18}" fill="none" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#${arrowId})"/>`);
         parts.push(`<text x="${x1 + 42}" y="${y + 12}" font-size="11" fill="currentColor">${escapeHtml(m.label.slice(0, 32))}</text>`);
       } else {
         const mid = (x1 + x2) / 2;
-        parts.push(`<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#mmd-arrow)"/>`);
+        parts.push(`<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="currentColor" stroke-width="1.5"${dash} marker-end="url(#${arrowId})"/>`);
         parts.push(`<text x="${mid}" y="${y - 6}" text-anchor="middle" font-size="11" fill="currentColor">${escapeHtml(m.label.slice(0, 36))}</text>`);
       }
     }
@@ -463,10 +466,13 @@ export function renderMermaidSvg(rawCode) {
   return buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizontal: false });
 }
 
+let mermaidFlowMarkerSeq = 0;
+
 function buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizontal }) {
+  const flowArrowId = `mmd-flow-arrow-${++mermaidFlowMarkerSeq}`;
   const parts = [
     `<svg class="md-mermaid-svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mermaid flowchart diagram">`,
-    `<defs><marker id="mmd-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
+    `<defs><marker id="${flowArrowId}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="currentColor"/></marker></defs>`
   ];
 
   for (const e of edges) {
@@ -485,7 +491,7 @@ function buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizo
       else if (b.cy < a.cy) { y1 = a.y; y2 = b.y + nodeH; }
     }
     const dash = e.dashed ? ' stroke-dasharray="5 3"' : '';
-    const marker = e.arrow ? ' marker-end="url(#mmd-flow-arrow)"' : '';
+    const marker = e.arrow ? ` marker-end="url(#${flowArrowId})"` : '';
     const mx = (x1 + x2) / 2;
     const my = (y1 + y2) / 2;
     const ctrlX = horizontal ? mx : x1;
@@ -501,10 +507,10 @@ function buildFlowchartSvg({ svgW, svgH, nodeW, nodeH, nodes, edges, pos, horizo
     if (!p) continue;
     if (n.shape === 'diamond') {
       const pts = `${p.cx},${p.y - 4} ${p.x + nodeW + 4},${p.cy} ${p.cx},${p.y + nodeH + 4} ${p.x - 4},${p.cy}`;
-      parts.push(`<polygon points="${pts}" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.5"/>`);
+      parts.push(`<polygon points="${pts}" fill="var(--bg-elevated, #1c1b19)" stroke="currentColor" stroke-opacity="0.5"/>`);
     } else {
-      const rx = n.shape === 'round' || n.shape === 'stadium' || n.shape === 'circle' ? 18 : 7;
-      parts.push(`<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="${rx}" fill="var(--surface-2, #1e2430)" stroke="currentColor" stroke-opacity="0.5"/>`);
+      const rx = n.shape === 'round' || n.shape === 'stadium' || n.shape === 'circle' ? 18 : 4;
+      parts.push(`<rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="${rx}" fill="var(--bg-elevated, #1c1b19)" stroke="currentColor" stroke-opacity="0.5"/>`);
     }
     const shortLabel = n.label.length > 20 ? `${n.label.slice(0, 19)}…` : n.label;
     parts.push(`<text x="${p.cx}" y="${p.cy + 4}" text-anchor="middle" font-size="12" fill="currentColor">${escapeHtml(shortLabel)}</text>`);
@@ -528,6 +534,7 @@ function renderCodeBlock(rawLang, code) {
         `<span class="code-lang">mermaid</span>` +
         `<div class="code-block-actions">` +
         `<button type="button" class="code-toggle-btn md-mermaid-toggle" aria-label="切换源码与图表">源码</button>` +
+        `<button type="button" class="code-toggle-btn code-wrap-btn" aria-pressed="false" title="切换代码自动换行" aria-label="切换代码自动换行">换行</button>` +
         `<button type="button" class="copy-code-btn" aria-label="复制代码">复制</button>` +
         `</div>` +
         `</div>` +
@@ -549,6 +556,7 @@ function renderCodeBlock(rawLang, code) {
     `<span class="code-lang">${safeLang}</span>` +
     `<div class="code-block-actions">` +
     `${previewBtnHtml}` +
+    `<button type="button" class="code-toggle-btn code-wrap-btn" aria-pressed="false" title="切换代码自动换行" aria-label="切换代码自动换行">换行</button>` +
     `<button type="button" class="copy-code-btn" aria-label="复制代码">复制</button>` +
     `</div>` +
     `</div>` +
@@ -1030,6 +1038,18 @@ export function attachCopyHandler(container) {
         stage.hidden = showSource;
         pre.hidden = !showSource;
         mermaidToggle.textContent = showSource ? '图表' : '源码';
+      }
+      return;
+    }
+
+    const wrapToggle = event.target.closest('.code-wrap-btn');
+    if (wrapToggle && container.contains(wrapToggle)) {
+      const block = wrapToggle.closest('.code-block');
+      if (block) {
+        const wrapped = block.classList.toggle('is-wrapped');
+        wrapToggle.classList.toggle('is-active', wrapped);
+        wrapToggle.setAttribute('aria-pressed', wrapped ? 'true' : 'false');
+        wrapToggle.textContent = wrapped ? '不换行' : '换行';
       }
       return;
     }

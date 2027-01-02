@@ -25,12 +25,23 @@ import { normalizeOptionalSessionMode } from '../runtime-settings.js';
  * @param {Record<string, any>} rt
  */
 export function createSessionService(rt) {
+  const MAX_CACHED_SESSIONS = 80;
   const invoke = (name, ...args) => (
     typeof rt?.[name] === 'function' ? rt[name](...args) : service[name](...args)
   );
   const ensureInitialized = async () => {
     if (typeof rt?._ensureInitialized === 'function') {
       await rt._ensureInitialized();
+    }
+  };
+  const evictIdleSessionsIfNeeded = (preserveId = null) => {
+    if (!rt?._sessions || rt._sessions.size <= MAX_CACHED_SESSIONS) return;
+    for (const [sid, state] of rt._sessions.entries()) {
+      if (rt._sessions.size <= MAX_CACHED_SESSIONS) break;
+      if (sid === preserveId) continue;
+      if (!state?.isStreaming && !state?.activeRunPromise) {
+        rt._sessions.delete(sid);
+      }
     }
   };
 
@@ -140,6 +151,9 @@ export function createSessionService(rt) {
       const id = String(sessionId || '').trim() || randomUUID();
       const existing = rt._sessions.get(id);
       if (existing) {
+        // Refresh LRU order in the in-memory session cache.
+        rt._sessions.delete(id);
+        rt._sessions.set(id, existing);
         const isEmptyTree = (tree) => (
           typeof tree?.getEntries === 'function'
             ? tree.getEntries().length === 0
@@ -162,46 +176,67 @@ export function createSessionService(rt) {
         return existing;
       }
 
-      const existsInStore = typeof rt.sessionStore.exists === 'function'
-        ? await rt.sessionStore.exists(id)
-        : null;
-
-      let tree;
-      let isNew;
-      if (existsInStore === false) {
-        tree = invoke('_createUnpersistedSessionTree', id, defaults);
-        isNew = true;
-      } else {
-        tree = await rt.sessionStore.load(id);
-        if (existsInStore === null && tree.entries.length === 0 && (defaults?.mode || defaults?.workspaceId !== undefined)) {
-          tree = invoke('_createUnpersistedSessionTree', id, defaults);
-        }
-        isNew = tree.entries.length === 0;
+      if (!rt._sessionLoadPromises) {
+        rt._sessionLoadPromises = new Map();
+      }
+      const inFlight = rt._sessionLoadPromises.get(id);
+      if (inFlight) {
+        return inFlight;
       }
 
-      const state = {
-        sessionId: id,
-        tree,
-        agent: null,
-        controller: null,
-        isStreaming: false,
-        abortedByReset: false,
-        activeRunPromise: null,
-        persistChain: Promise.resolve(),
-        queueCounts: { steering: 0, followUp: 0 },
-        activatedToolNames: new Set(),
-        onEvent: null
-      };
-      rt._sessions.set(id, state);
+      const loadPromise = (async () => {
+        const existsInStore = typeof rt.sessionStore.exists === 'function'
+          ? await rt.sessionStore.exists(id)
+          : null;
 
-      if (rt.extensionHost) {
-        await rt.extensionHost.emitHook('session_start', {
+        let tree;
+        let isNew;
+        if (existsInStore === false) {
+          tree = invoke('_createUnpersistedSessionTree', id, defaults);
+          isNew = true;
+        } else {
+          tree = await rt.sessionStore.load(id);
+          if (existsInStore === null && tree.entries.length === 0 && (defaults?.mode || defaults?.workspaceId !== undefined)) {
+            tree = invoke('_createUnpersistedSessionTree', id, defaults);
+          }
+          isNew = tree.entries.length === 0;
+        }
+
+        const alreadyLoaded = rt._sessions.get(id);
+        if (alreadyLoaded) return alreadyLoaded;
+
+        const state = {
           sessionId: id,
           tree,
-          isNew
-        });
-      }
-      return state;
+          agent: null,
+          controller: null,
+          isStreaming: false,
+          abortedByReset: false,
+          activeRunPromise: null,
+          persistChain: Promise.resolve(),
+          queueCounts: { steering: 0, followUp: 0 },
+          activatedToolNames: new Set(),
+          onEvent: null
+        };
+        rt._sessions.set(id, state);
+        evictIdleSessionsIfNeeded(id);
+
+        if (rt.extensionHost) {
+          await rt.extensionHost.emitHook('session_start', {
+            sessionId: id,
+            tree,
+            isNew
+          });
+        }
+        return state;
+      })().finally(() => {
+        if (rt._sessionLoadPromises?.get(id) === loadPromise) {
+          rt._sessionLoadPromises.delete(id);
+        }
+      });
+
+      rt._sessionLoadPromises.set(id, loadPromise);
+      return loadPromise;
     },
 
     /**
@@ -251,6 +286,7 @@ export function createSessionService(rt) {
         onEvent: null
       };
       rt._sessions.set(sessionId, state);
+      evictIdleSessionsIfNeeded(sessionId);
 
       if (rt.extensionHost) {
         await rt.extensionHost.emitHook('session_start', {
@@ -286,27 +322,121 @@ export function createSessionService(rt) {
     },
 
     /**
-     * Full-text search across persisted session entries (FTS5 trigram + LIKE fallback).
+     * Full-text search across persisted session entries (FTS5 trigram + LIKE fallback,
+     * plus in-memory scan fallback when running with the JSONL session store).
      * @param {string} query
      * @param {{ sessionId?: string, mode?: 'all' | 'chat' | 'project', workspaceId?: string, limit?: number }} [options]
      */
     async searchMessages(query, options = {}) {
       await ensureInitialized();
-      if (typeof rt.sessionStore.searchMessages !== 'function') {
-        return [];
+      if (typeof rt.sessionStore.searchMessages === 'function') {
+        const results = await rt.sessionStore.searchMessages(query, options);
+        return results.map((item) => {
+          const mode = item.mode === 'chat' ? 'chat' : 'project';
+          const workspaceId = mode === 'chat' ? null : (item.workspaceId ?? null);
+          const workspaceName = rt._resolveWorkspaceDisplayName(mode, workspaceId, item.cwd || '');
+          return {
+            ...item,
+            mode,
+            workspaceId,
+            workspaceName
+          };
+        });
       }
-      const results = await rt.sessionStore.searchMessages(query, options);
-      return results.map((item) => {
-        const mode = item.mode === 'chat' ? 'chat' : 'project';
-        const workspaceId = mode === 'chat' ? null : (item.workspaceId ?? null);
-        const workspaceName = rt._resolveWorkspaceDisplayName(mode, workspaceId, item.cwd || '');
-        return {
-          ...item,
-          mode,
-          workspaceId,
-          workspaceName
-        };
-      });
+
+      // Fallback search for JSONL session store (no SQLite FTS5).
+      const trimmed = String(query || '').trim();
+      if (!trimmed) return [];
+      const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) return [];
+      const safeLimit = Math.min(Math.max(1, Math.floor(Number(options.limit) || 30)), 100);
+      const filterSessionId = typeof options.sessionId === 'string' && options.sessionId.trim()
+        ? options.sessionId.trim()
+        : null;
+      const filterMode = options.mode === 'chat' || options.mode === 'project' ? options.mode : undefined;
+      const filterWorkspaceId = typeof options.workspaceId === 'string' && options.workspaceId.trim()
+        ? options.workspaceId.trim()
+        : undefined;
+
+      const candidates = filterSessionId
+        ? [{ sessionId: filterSessionId }]
+        : await rt.sessionStore.listSessions(100, {
+            ...(filterMode ? { mode: filterMode } : {}),
+            ...(filterWorkspaceId ? { workspaceId: filterWorkspaceId } : {}),
+            includeArchived: true
+          });
+
+      const extractText = (entry) => {
+        if (!entry || typeof entry !== 'object') return { role: '', text: '' };
+        if (entry.type === 'compaction') {
+          return { role: 'compaction', text: String(entry.summary || '').trim() };
+        }
+        const msg = entry.message;
+        if (!msg || typeof msg !== 'object') return { role: '', text: '' };
+        const role = String(msg.role || '');
+        if (typeof msg.content === 'string') return { role, text: msg.content };
+        if (Array.isArray(msg.content)) {
+          const text = msg.content
+            .map((part) => (typeof part === 'string' ? part : (part?.text ?? '')))
+            .filter(Boolean)
+            .join('\n');
+          return { role, text };
+        }
+        return { role, text: '' };
+      };
+
+      const makeSnippet = (text, needle) => {
+        const compact = String(text || '').replace(/\s+/g, ' ').trim();
+        if (compact.length <= 120) return compact;
+        const idx = compact.toLowerCase().indexOf(needle);
+        if (idx < 0) return `${compact.slice(0, 120)}…`;
+        const start = Math.max(0, idx - 40);
+        const end = Math.min(compact.length, start + 120);
+        return `${start > 0 ? '…' : ''}${compact.slice(start, end)}${end < compact.length ? '…' : ''}`;
+      };
+
+      const hits = [];
+      for (const item of candidates) {
+        try {
+          const cached = rt._sessions.get(item.sessionId)?.tree;
+          const tree = cached || await rt.sessionStore.load(item.sessionId);
+          if (!tree) continue;
+          const header = tree.getHeader?.() || {};
+          const mode = header.mode === 'chat' ? 'chat' : 'project';
+          const workspaceId = mode === 'chat' ? null : (header.workspaceId ?? null);
+          if (filterMode && mode !== filterMode) continue;
+          if (filterWorkspaceId && workspaceId !== filterWorkspaceId) continue;
+          const cwd = mode === 'chat' ? '' : (header.cwd || '');
+          const workspaceName = rt._resolveWorkspaceDisplayName(mode, workspaceId, cwd);
+          const title = typeof tree.getTitle === 'function' ? tree.getTitle() : (item.title || '新对话');
+          const entries = Array.isArray(tree.entries) ? tree.entries : [];
+
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const entry = entries[i];
+            const { role, text } = extractText(entry);
+            if (!text) continue;
+            const lower = text.toLowerCase();
+            if (!tokens.every((tok) => lower.includes(tok))) continue;
+            hits.push({
+              sessionId: header.id || item.sessionId,
+              title,
+              entryId: String(entry.id || ''),
+              role,
+              snippet: makeSnippet(text, tokens[0]),
+              timestamp: Number(entry.timestamp) || 0,
+              mode,
+              workspaceId,
+              workspaceName,
+              cwd
+            });
+          }
+        } catch {
+          // Skip unreadable JSONL files.
+        }
+      }
+
+      hits.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+      return hits.slice(0, safeLimit);
     },
 
     /**
@@ -398,6 +528,7 @@ export function createSessionService(rt) {
         activatedToolNames: new Set(),
         onEvent: null
       });
+      evictIdleSessionsIfNeeded(newSessionId);
 
       if (rt.extensionHost) {
         await rt.extensionHost.emitHook('session_start', {
@@ -939,6 +1070,140 @@ export function createSessionService(rt) {
         activeToolsList,
         deferredToolsList
       });
+    },
+
+    /**
+     * Non-destructively prune turns or stub tool outputs on a session's active branch.
+     * Appends a `context_prune` custom entry while strictly preserving the tool-pair invariant.
+     * @param {string} sessionId
+     * @param {{ entryIds?: string[], toolCallIds?: string[], reason?: string }} [payload]
+     */
+    async pruneSessionContext(sessionId, { entryIds = [], toolCallIds = [], reason = '' } = {}) {
+      await ensureInitialized();
+      const id = String(sessionId || '').trim();
+      if (!id) {
+        const err = new Error('sessionId is required.');
+        err.statusCode = 400;
+        err.code = 'INVALID_SESSION_ID';
+        throw err;
+      }
+
+      const existsInMemory = rt._sessions.has(id);
+      const existsInStore = typeof rt.sessionStore.exists === 'function'
+        ? await rt.sessionStore.exists(id)
+        : true;
+      if (!existsInMemory && existsInStore === false) {
+        const err = new Error(`Session not found: ${id}`);
+        err.statusCode = 404;
+        err.code = 'SESSION_NOT_FOUND';
+        throw err;
+      }
+
+      const state = await invoke('_getSessionState', id);
+      if (state.isStreaming) {
+        const err = new Error('Cannot prune context while the session is streaming.');
+        err.statusCode = 409;
+        err.code = 'SESSION_STREAMING';
+        throw err;
+      }
+
+      let result;
+      try {
+        result = state.tree.pruneContext({ entryIds, toolCallIds, reason });
+      } catch (err) {
+        err.statusCode = 400;
+        err.code = err.code || 'INVALID_PRUNE_TARGET';
+        throw err;
+      }
+
+      state.persistChain = (state.persistChain || Promise.resolve())
+        .then(async () => {
+          if (typeof rt.sessionStore.appendEntry === 'function') {
+            await rt.sessionStore.appendEntry(id, result.entry);
+          } else {
+            await rt.sessionStore.saveTree(state.tree);
+          }
+        })
+        .catch(() => rt.sessionStore.saveTree(state.tree));
+      await state.persistChain;
+
+      const context = await invoke('getContextBreakdown', id);
+      return {
+        ok: true,
+        entry: result.entry,
+        pruneState: {
+          prunedEntryIds: Array.from(result.state.prunedEntryIds),
+          stubbedToolCallIds: Array.from(result.state.stubbedToolCallIds)
+        },
+        context
+      };
+    },
+
+    /**
+     * Non-destructively restore previously pruned turns or stubbed tool outputs.
+     * Appends a `context_restore` custom entry to the active branch.
+     * @param {string} sessionId
+     * @param {{ restoreAll?: boolean, entryIds?: string[], toolCallIds?: string[] }} [payload]
+     */
+    async restoreSessionContext(sessionId, { restoreAll = false, entryIds = [], toolCallIds = [] } = {}) {
+      await ensureInitialized();
+      const id = String(sessionId || '').trim();
+      if (!id) {
+        const err = new Error('sessionId is required.');
+        err.statusCode = 400;
+        err.code = 'INVALID_SESSION_ID';
+        throw err;
+      }
+
+      const existsInMemory = rt._sessions.has(id);
+      const existsInStore = typeof rt.sessionStore.exists === 'function'
+        ? await rt.sessionStore.exists(id)
+        : true;
+      if (!existsInMemory && existsInStore === false) {
+        const err = new Error(`Session not found: ${id}`);
+        err.statusCode = 404;
+        err.code = 'SESSION_NOT_FOUND';
+        throw err;
+      }
+
+      const state = await invoke('_getSessionState', id);
+      if (state.isStreaming) {
+        const err = new Error('Cannot restore context while the session is streaming.');
+        err.statusCode = 409;
+        err.code = 'SESSION_STREAMING';
+        throw err;
+      }
+
+      let result;
+      try {
+        result = state.tree.restoreContext({ restoreAll, entryIds, toolCallIds });
+      } catch (err) {
+        err.statusCode = 400;
+        err.code = err.code || 'INVALID_RESTORE_TARGET';
+        throw err;
+      }
+
+      state.persistChain = (state.persistChain || Promise.resolve())
+        .then(async () => {
+          if (typeof rt.sessionStore.appendEntry === 'function') {
+            await rt.sessionStore.appendEntry(id, result.entry);
+          } else {
+            await rt.sessionStore.saveTree(state.tree);
+          }
+        })
+        .catch(() => rt.sessionStore.saveTree(state.tree));
+      await state.persistChain;
+
+      const context = await invoke('getContextBreakdown', id);
+      return {
+        ok: true,
+        entry: result.entry,
+        pruneState: {
+          prunedEntryIds: Array.from(result.state.prunedEntryIds),
+          stubbedToolCallIds: Array.from(result.state.stubbedToolCallIds)
+        },
+        context
+      };
     }
   };
 

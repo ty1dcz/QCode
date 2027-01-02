@@ -140,9 +140,10 @@ function createEl(tag, className, text) {
 
 /**
  * Initialize the bottom terminal drawer.
+ * @param {{ onAskQ?: (payload: { command: string, exitCode: number | null, stdout: string, stderr: string, cwd: string, autoSend?: boolean }) => void }} [options]
  * @returns {{ toggle: () => boolean, open: () => void, close: () => void, runCommand: (command: string, opts?: { cwdRel?: string }) => Promise<any> }}
  */
-export function initTerminal() {
+export function initTerminal({ onAskQ } = {}) {
   const drawer = document.getElementById('terminal-drawer');
   const gutterBottom = document.getElementById('gutter-bottom');
   const toggleBtn = document.getElementById('toggle-terminal');
@@ -289,6 +290,13 @@ export function initTerminal() {
       outputEl.textContent = '';
     }
     setState({ terminalLogs: [] });
+    if (liveSessionId && outputEl) {
+      const banner = createEl('div', 'term-meta term-ws-divider', '── 终端已清屏（常驻会话仍在线）──');
+      liveOutputPre = createEl('div', 'term-stdout term-live-stream');
+      outputEl.append(banner, liveOutputPre);
+      scrollToBottom();
+      return;
+    }
     renderWelcomeIfEmpty();
   }
 
@@ -390,6 +398,24 @@ export function initTerminal() {
 
     meta.appendChild(createEl('span', statusClass, statusText));
     meta.appendChild(document.createTextNode(` · ${durationText}`));
+
+    if (typeof onAskQ === 'function' && !aborted && (timedOut || (exitCode !== null && exitCode !== 0))) {
+      const diagBtn = createEl('button', 'term-diagnose-btn', '让 Q 诊断');
+      diagBtn.type = 'button';
+      diagBtn.title = '把此报错发送到对话输入框让 Q 排查（Shift+点击立即发送）';
+      diagBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        onAskQ({
+          command: result.command || '',
+          exitCode: timedOut ? 124 : exitCode,
+          stdout: stripAnsi(result.stdout || ''),
+          stderr: stripAnsi(result.stderr || ''),
+          cwd: result.cwd || '',
+          autoSend: Boolean(ev.shiftKey),
+        });
+      });
+      meta.appendChild(diagBtn);
+    }
 
     scrollToBottom();
   }
@@ -510,16 +536,34 @@ export function initTerminal() {
   for (const btn of presetButtons) {
     btn.addEventListener('click', () => {
       const cmd = btn.getAttribute('data-cmd') || '';
-      if (cmd) runCommand(cmd);
+      if (!cmd) return;
+      if (liveSessionId) {
+        if (!getState('terminalOpen')) open();
+        pushHistory(cmd);
+        sendTerminalInput(liveSessionId, `${cmd}\n`).catch((err) => {
+          showToast(`发送终端输入失败：${err?.message || '未知错误'}`, 'error');
+        });
+        return;
+      }
+      runCommand(cmd);
     });
   }
 
   // Live persistent shell / optional PTY streaming mode
+  const MAX_LIVE_CHUNKS = 800;
   let liveSessionId = null;
   let liveEventSource = null;
   let liveOutputPre = null;
+  let liveConnecting = false;
   const actionsWrap = drawer?.querySelector('.terminal-actions');
   let liveToggleBtn = null;
+
+  const trimLiveOutput = () => {
+    if (!liveOutputPre) return;
+    while (liveOutputPre.childNodes.length > MAX_LIVE_CHUNKS) {
+      liveOutputPre.firstChild?.remove();
+    }
+  };
 
   const stopLiveSession = async (quiet = false) => {
     if (liveEventSource) {
@@ -529,7 +573,9 @@ export function initTerminal() {
     const oldId = liveSessionId;
     liveSessionId = null;
     liveOutputPre = null;
+    liveConnecting = false;
     if (liveToggleBtn) {
+      liveToggleBtn.disabled = false;
       liveToggleBtn.classList.remove('is-active');
       liveToggleBtn.textContent = '常驻 Shell';
     }
@@ -540,6 +586,12 @@ export function initTerminal() {
   };
 
   const startLiveSession = async () => {
+    if (liveConnecting || liveSessionId) return;
+    liveConnecting = true;
+    if (liveToggleBtn) {
+      liveToggleBtn.disabled = true;
+      liveToggleBtn.textContent = '连接中…';
+    }
     try {
       const res = await createTerminalSession({ cols: 100, rows: 28 });
       const sess = res?.session;
@@ -555,33 +607,57 @@ export function initTerminal() {
       outputEl?.append(banner, liveOutputPre);
       scrollToBottom();
       if (liveToggleBtn) {
+        liveToggleBtn.disabled = false;
         liveToggleBtn.classList.add('is-active');
         liveToggleBtn.textContent = sess.isPty ? 'PTY 在线' : 'Shell 在线';
       }
       if (typeof EventSource === 'function') {
-        liveEventSource = new EventSource(`/api/terminal/sessions/${encodeURIComponent(liveSessionId)}/stream`);
-        liveEventSource.onmessage = (ev) => {
+        const es = new EventSource(`/api/terminal/sessions/${encodeURIComponent(liveSessionId)}/stream`);
+        liveEventSource = es;
+        es.onmessage = (ev) => {
           try {
             const payload = JSON.parse(ev.data);
             if (payload.type === 'ready' && payload.buffer && liveOutputPre) {
               liveOutputPre.appendChild(renderAnsiToFragment(payload.buffer));
+              trimLiveOutput();
               scrollToBottom();
             } else if (payload.type === 'data' && payload.data && liveOutputPre) {
               liveOutputPre.appendChild(renderAnsiToFragment(payload.data));
+              trimLiveOutput();
               scrollToBottom();
             } else if (payload.type === 'exit') {
               outputEl?.appendChild(createEl('div', 'term-meta', `── 会话已退出 (code ${payload.exitCode ?? 0}) ──`));
+              scrollToBottom();
               void stopLiveSession(true);
             }
           } catch {}
+        };
+        es.onerror = () => {
+          if (liveEventSource !== es) return;
+          if (es.readyState === EventSource.CLOSED) {
+            outputEl?.appendChild(createEl('div', 'term-meta', '── 常驻终端流已断开 ──'));
+            scrollToBottom();
+            void stopLiveSession(true);
+          }
         };
       }
       showToast(`已启动常驻终端（${sess.isPty ? 'PTY' : '交互 Shell'}）`, 'success', 1800);
     } catch (err) {
       showToast(`启动常驻终端失败：${err?.message || '未知错误'}`, 'error');
       await stopLiveSession(true);
+    } finally {
+      liveConnecting = false;
+      if (liveToggleBtn) liveToggleBtn.disabled = false;
     }
   };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', () => {
+      if (liveEventSource) {
+        try { liveEventSource.close(); } catch {}
+      }
+    });
+  }
 
   if (actionsWrap) {
     liveToggleBtn = createEl('button', 'ghost-button small-button', '常驻 Shell');
@@ -652,9 +728,15 @@ export function initTerminal() {
     }
 
     if (event.key === 'c' && event.ctrlKey && !event.shiftKey && !event.metaKey) {
-      if (running && window.getSelection()?.toString() === '') {
-        event.preventDefault();
-        abortActiveCommand();
+      if (window.getSelection()?.toString() === '') {
+        if (liveSessionId) {
+          event.preventDefault();
+          sendTerminalInput(liveSessionId, '\x03').catch(() => {});
+          showToast('已向常驻终端发送 Ctrl+C', 'info', 1400);
+        } else if (running) {
+          event.preventDefault();
+          abortActiveCommand();
+        }
       }
       return;
     }

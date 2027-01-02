@@ -94,15 +94,30 @@ export function classifyToolPack(toolName) {
 
 export function sanitizeToolResultDetails(details) {
   if (!details || typeof details !== 'object' || Array.isArray(details)) return details;
-  if (!Array.isArray(details.activateTools)) return details;
-  const hasObjects = details.activateTools.some((item) => item && typeof item === 'object');
-  if (!hasObjects) return details;
-  return {
-    ...details,
-    activateTools: details.activateTools
-      .map((item) => (typeof item === 'string' ? item : item?.name))
-      .filter(Boolean)
-  };
+  let next = details;
+
+  if (Array.isArray(details.activateTools)) {
+    const hasObjects = details.activateTools.some((item) => item && typeof item === 'object');
+    if (hasObjects) {
+      next = {
+        ...next,
+        activateTools: details.activateTools
+          .map((item) => (typeof item === 'string' ? item : item?.name))
+          .filter(Boolean)
+      };
+    }
+  }
+
+  // Strip multi-MB inline image data URLs (e.g. from view_image) before SQLite persistence & SSE broadcast.
+  if (typeof next.imageDataUrl === 'string' && next.imageDataUrl.length > 4096) {
+    const copy = { ...next };
+    copy.imageDataUrlOmitted = true;
+    copy.imageDataUrlBytes = next.imageDataUrl.length;
+    delete copy.imageDataUrl;
+    next = copy;
+  }
+
+  return next;
 }
 
 export function resolveCanonicalPathForGuard(targetPath) {

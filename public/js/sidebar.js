@@ -313,6 +313,41 @@ const ICONS = {
       ],
       13
     ),
+  more: () =>
+    createSvgIcon(
+      [
+        { tag: 'circle', cx: 12, cy: 12, r: 1.25 },
+        { tag: 'circle', cx: 19, cy: 12, r: 1.25 },
+        { tag: 'circle', cx: 5, cy: 12, r: 1.25 },
+      ],
+      14
+    ),
+  archive: () =>
+    createSvgIcon(
+      [
+        { tag: 'rect', width: 20, height: 5, x: 2, y: 3, rx: 1 },
+        { d: 'M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8' },
+        { d: 'M10 12h4' },
+      ],
+      13
+    ),
+  tag: () =>
+    createSvgIcon(
+      [
+        { d: 'M12 2H2v10l9.29 9.29c.94.94 2.48.94 3.42 0l6.58-6.58c.94-.94.94-2.48 0-3.42L12 2Z' },
+        { d: 'M7 7h.01' },
+      ],
+      13
+    ),
+  layers: () =>
+    createSvgIcon(
+      [
+        { d: 'm12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z' },
+        { d: 'm22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65' },
+        { d: 'm22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65' },
+      ],
+      13
+    ),
   download: () =>
     createSvgIcon(
       [
@@ -613,6 +648,9 @@ export function initSidebar({
   onActivateWorkspace,
   onRenameWorkspace,
   onDeleteWorkspace,
+  onOpenWorktrees,
+  onOpenBestOfN,
+  onOpenMemoryAtlas,
 } = {}) {
   const activityButtons = Array.from(document.querySelectorAll('.activity-btn[data-view]'));
   const leftDock = document.getElementById('left-dock');
@@ -638,6 +676,10 @@ export function initSidebar({
   let confirmingDeleteId = null;
   let confirmingDeleteTimer = null;
   let editingSessionId = null;
+  let editingTagsSessionId = null;
+  let showArchivedSessions = false;
+  let activeSessionMenuEl = null;
+  let activeSessionMenuCleanup = null;
   const collapsedProjectGroups = new Set();
   let explorerWorkspacesOpen = true;
   let editingWorkspaceId = null;
@@ -662,6 +704,7 @@ export function initSidebar({
   let memorySearchAbort = null;
   let memoryAddOpen = false;
   let memorySaving = false;
+  let editingMemoryId = null;
   let confirmingMemoryDeleteId = null;
   let confirmingMemoryDeleteTimer = null;
 
@@ -884,6 +927,24 @@ export function initSidebar({
     sessionFilterStrip.appendChild(btn);
   }
 
+  sessionFilterStrip.addEventListener('keydown', (e) => {
+    const keys = SESSION_FILTER_MODES.map((s) => s.key);
+    const currentKey = ['all', 'chat', 'project'].includes(getState('sessionFilterMode'))
+      ? getState('sessionFilterMode')
+      : 'all';
+    const curIdx = keys.indexOf(currentKey);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % keys.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + keys.length) % keys.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = keys.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const nextKey = keys[nextIdx];
+    setState({ sessionFilterMode: nextKey });
+    sessionFilterButtons.get(nextKey)?.focus();
+  });
+
   function syncSessionFilterStrip(filterMode, wsInfo) {
     for (const [key, btn] of sessionFilterButtons.entries()) {
       const isActive = key === filterMode;
@@ -894,6 +955,15 @@ export function initSidebar({
       }
     }
   }
+
+  const sessionsArchiveBtn = createIconActionBtn(ICONS.archive(), '查看已归档会话', () => {
+    showArchivedSessions = !showArchivedSessions;
+    sessionsArchiveBtn.classList.toggle('is-active', showArchivedSessions);
+    sessionsArchiveBtn.setAttribute('aria-pressed', showArchivedSessions ? 'true' : 'false');
+    sessionsArchiveBtn.title = showArchivedSessions ? '返回活跃会话' : '查看已归档会话';
+    void refreshSessions();
+  });
+  sessionsArchiveBtn.setAttribute('aria-pressed', 'false');
 
   const sessionsWorkspaceBtn = createIconActionBtn(ICONS.folder(), '新建或管理项目空间', () => {
     onOpenWorkspacePicker?.(sessionsWorkspaceBtn, { focus: 'create' });
@@ -930,12 +1000,20 @@ export function initSidebar({
   memoryCountEl.hidden = true;
   memoryToggleBtn.append(memoryChevron, memoryIcon, memoryTitleEl, memoryCountEl);
 
+  const memoryAtlasBtn = el('button', 'memory-atlas-btn', '图谱/去重');
+  memoryAtlasBtn.type = 'button';
+  memoryAtlasBtn.title = '打开 Memory Atlas（语义聚类、去重与 JSON 备份）';
+  memoryAtlasBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    onOpenMemoryAtlas?.();
+  });
+
   const memoryRefreshBtn = createIconActionBtn(ICONS.refresh(), '刷新长期记忆', (e) => {
     e.stopPropagation();
     void loadMemories({ query: memorySearchQuery, silent: false });
   }, 'memory-header-action');
 
-  memoryHeaderRow.append(memoryToggleBtn, memoryRefreshBtn);
+  memoryHeaderRow.append(memoryToggleBtn, memoryAtlasBtn, memoryRefreshBtn);
 
   const memoryBody = el('div', 'memory-dock-body');
   memoryBody.hidden = true;
@@ -994,6 +1072,12 @@ export function initSidebar({
   memoryContentInput.placeholder = '输入要长期记住的事实、偏好或约定...';
   memoryContentInput.setAttribute('aria-label', '记忆内容');
 
+  const memoryTagsInput = el('input', 'memory-input memory-tags-input');
+  memoryTagsInput.type = 'text';
+  memoryTagsInput.autocomplete = 'off';
+  memoryTagsInput.placeholder = '标签（逗号分隔，可选，如 偏好, 规范）';
+  memoryTagsInput.setAttribute('aria-label', '记忆标签');
+
   const memoryFormActions = el('div', 'memory-form-actions');
   const memoryCancelBtn = el('button', 'memory-cancel-btn', '取消');
   memoryCancelBtn.type = 'button';
@@ -1001,11 +1085,19 @@ export function initSidebar({
   memorySaveBtn.type = 'submit';
   memoryFormActions.append(memoryCancelBtn, memorySaveBtn);
 
-  memoryAddForm.append(memoryFormRow, memoryContentInput, memoryFormActions);
+  memoryAddForm.append(memoryFormRow, memoryContentInput, memoryTagsInput, memoryFormActions);
 
   const memoryListEl = el('div', 'memory-list');
   memoryBody.append(memoryToolbar, memoryAddForm, memoryListEl);
   memoryDock.append(memoryHeaderRow, memoryBody);
+
+  function parseMemoryTagsInput(raw) {
+    return String(raw || '')
+      .split(/[,，]+/)
+      .map((t) => t.replace(/^#+/, '').trim())
+      .filter(Boolean)
+      .slice(0, 8);
+  }
 
   function syncMemoryAddForm() {
     memoryAddForm.hidden = !memoryAddOpen;
@@ -1016,6 +1108,7 @@ export function initSidebar({
     memoryKeyInput.disabled = memorySaving;
     memoryCategorySelect.disabled = memorySaving;
     memoryContentInput.disabled = memorySaving;
+    memoryTagsInput.disabled = memorySaving;
   }
 
   function renderMemories() {
@@ -1067,6 +1160,37 @@ export function initSidebar({
       );
       top.querySelector('.memory-item-key').title = displayKey;
 
+      if (memorySearchQuery && mem?.matchType) {
+        const mtLabel = mem.matchType === 'hybrid'
+          ? '混合'
+          : (mem.matchType === 'semantic' ? '语义' : '精确');
+        const simPct = Number.isFinite(Number(mem.semanticSimilarity)) && Number(mem.semanticSimilarity) > 0
+          ? ` ${Math.round(Number(mem.semanticSimilarity) * 100)}%`
+          : '';
+        const matchPill = el(
+          'span',
+          `memory-match-pill is-${String(mem.matchType).replace(/[^a-z]/g, '')}`,
+          `${mtLabel}${simPct}`
+        );
+        matchPill.title = mem.matchType === 'hybrid'
+          ? '全文 + 语义混合检索命中'
+          : (mem.matchType === 'semantic' ? '语义相似度检索命中' : '关键词精确检索命中');
+        top.appendChild(matchPill);
+      }
+
+      const editBtn = el('button', 'row-action-btn memory-edit-btn');
+      editBtn.type = 'button';
+      editBtn.title = '编辑记忆';
+      editBtn.setAttribute('aria-label', `编辑记忆 ${displayKey}`);
+      editBtn.appendChild(ICONS.pencil());
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        clearMemoryDeleteConfirm();
+        editingMemoryId = editingMemoryId === String(idOrKey) ? null : String(idOrKey);
+        renderMemories();
+      });
+      top.appendChild(editBtn);
+
       const delBtn = el('button', `row-action-btn danger-hover memory-del-btn${isConfirming ? ' is-confirming' : ''}`);
       delBtn.type = 'button';
       delBtn.title = isConfirming ? '再次点击确认删除此记忆' : '删除记忆';
@@ -1098,26 +1222,112 @@ export function initSidebar({
       top.appendChild(delBtn);
       card.appendChild(top);
 
-      if (content) {
-        const contentEl = el('div', 'memory-item-content');
-        contentEl.title = content;
-        if (memorySearchQuery) {
-          appendHighlightedSnippet(contentEl, content, memorySearchQuery);
-        } else {
-          contentEl.textContent = content;
-        }
-        card.appendChild(contentEl);
-      }
-
       const tags = Array.isArray(mem?.tags)
         ? mem.tags.map((t) => String(t ?? '').trim()).filter(Boolean)
         : [];
-      if (tags.length) {
-        const tagsRow = el('div', 'memory-tags');
-        for (const tag of tags.slice(0, 6)) {
-          tagsRow.appendChild(el('span', 'memory-tag', tag));
+
+      if (editingMemoryId === String(idOrKey)) {
+        const editForm = el('form', 'memory-edit-form');
+        const editRow = el('div', 'memory-form-row');
+
+        const editCatSelect = el('select', 'memory-select');
+        editCatSelect.setAttribute('aria-label', '编辑记忆分类');
+        for (const cat of MEMORY_CATEGORIES) {
+          const opt = el('option', '', cat.label);
+          opt.value = cat.value;
+          editCatSelect.appendChild(opt);
         }
-        card.appendChild(tagsRow);
+        editCatSelect.value = MEMORY_CATEGORY_LABELS[catKey] ? catKey : 'general';
+
+        const editTagsInput = el('input', 'memory-input memory-tags-input');
+        editTagsInput.type = 'text';
+        editTagsInput.placeholder = '标签（逗号分隔）';
+        editTagsInput.value = tags.join(', ');
+        editTagsInput.setAttribute('aria-label', '编辑记忆标签');
+
+        editRow.append(editCatSelect, editTagsInput);
+
+        const editTextarea = el('textarea', 'memory-textarea');
+        editTextarea.rows = 3;
+        editTextarea.value = content;
+        editTextarea.setAttribute('aria-label', '编辑记忆内容');
+
+        const editActions = el('div', 'memory-form-actions');
+        const cancelEditBtn = el('button', 'memory-cancel-btn', '取消');
+        cancelEditBtn.type = 'button';
+        const saveEditBtn = el('button', 'memory-save-btn', '保存更改');
+        saveEditBtn.type = 'submit';
+        editActions.append(cancelEditBtn, saveEditBtn);
+
+        cancelEditBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          editingMemoryId = null;
+          renderMemories();
+        });
+        editTextarea.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            editingMemoryId = null;
+            renderMemories();
+          } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            editForm.requestSubmit();
+          }
+        });
+        editForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const nextContent = editTextarea.value.trim();
+          if (!nextContent) {
+            showToast('记忆内容不能为空', 'warning');
+            editTextarea.focus();
+            return;
+          }
+          saveEditBtn.disabled = true;
+          saveEditBtn.textContent = '保存中...';
+          try {
+            await api.saveMemory({
+              key: mem?.key || undefined,
+              content: nextContent,
+              category: editCatSelect.value || 'general',
+              tags: parseMemoryTagsInput(editTagsInput.value),
+            });
+            editingMemoryId = null;
+            showToast('已更新长期记忆', 'success', 1800);
+            await loadMemories({ query: memorySearchQuery, silent: false });
+          } catch (err) {
+            saveEditBtn.disabled = false;
+            saveEditBtn.textContent = '保存更改';
+            showToast(`更新记忆失败：${err.message}`, 'error');
+          }
+        });
+
+        editForm.append(editRow, editTextarea, editActions);
+        card.appendChild(editForm);
+        queueMicrotask(() => {
+          if (editTextarea.isConnected) {
+            editTextarea.focus();
+            editTextarea.setSelectionRange(editTextarea.value.length, editTextarea.value.length);
+          }
+        });
+      } else {
+        if (content) {
+          const contentEl = el('div', 'memory-item-content');
+          contentEl.title = content;
+          if (memorySearchQuery) {
+            appendHighlightedSnippet(contentEl, content, memorySearchQuery);
+          } else {
+            contentEl.textContent = content;
+          }
+          card.appendChild(contentEl);
+        }
+
+        if (tags.length) {
+          const tagsRow = el('div', 'memory-tags');
+          for (const tag of tags.slice(0, 6)) {
+            tagsRow.appendChild(el('span', 'memory-tag', tag));
+          }
+          card.appendChild(tagsRow);
+        }
       }
 
       memoryListEl.appendChild(card);
@@ -1186,6 +1396,7 @@ export function initSidebar({
     memoryAddOpen = false;
     memoryKeyInput.value = '';
     memoryContentInput.value = '';
+    memoryTagsInput.value = '';
     memoryCategorySelect.value = 'general';
     syncMemoryAddForm();
   });
@@ -1196,6 +1407,7 @@ export function initSidebar({
     const content = memoryContentInput.value.trim();
     const key = memoryKeyInput.value.trim();
     const category = memoryCategorySelect.value || 'general';
+    const tags = parseMemoryTagsInput(memoryTagsInput.value);
     if (!content) {
       showToast('请输入记忆内容', 'warning');
       memoryContentInput.focus();
@@ -1204,9 +1416,10 @@ export function initSidebar({
     memorySaving = true;
     syncMemoryAddForm();
     try {
-      await api.saveMemory({ key: key || undefined, content, category });
+      await api.saveMemory({ key: key || undefined, content, category, tags });
       memoryKeyInput.value = '';
       memoryContentInput.value = '';
+      memoryTagsInput.value = '';
       memoryCategorySelect.value = 'general';
       memoryAddOpen = false;
       showToast('已保存到长期记忆', 'success');
@@ -1221,11 +1434,22 @@ export function initSidebar({
 
   mountPanelShell(
     panels.sessions,
-    createPanelHeader('会话', [sessionsWorkspaceBtn, sessionsRefreshBtn]),
+    createPanelHeader('会话', [sessionsArchiveBtn, sessionsWorkspaceBtn, sessionsRefreshBtn]),
     sessionsBody,
     sessionsControls,
     memoryDock
   );
+
+  function closeSessionActionMenu() {
+    if (typeof activeSessionMenuCleanup === 'function') {
+      activeSessionMenuCleanup();
+      activeSessionMenuCleanup = null;
+    }
+    if (activeSessionMenuEl) {
+      activeSessionMenuEl.remove();
+      activeSessionMenuEl = null;
+    }
+  }
 
   function clearDeleteConfirm() {
     confirmingDeleteId = null;
@@ -1236,8 +1460,9 @@ export function initSidebar({
   }
 
   async function refreshSessions() {
+    closeSessionActionMenu();
     try {
-      const data = await api.listSessions(60);
+      const data = await api.listSessions(60, showArchivedSessions ? { archived: 'only' } : {});
       const list = Array.isArray(data?.sessions) ? data.sessions : [];
       setState({ sessions: list });
     } catch (err) {
@@ -1356,41 +1581,88 @@ export function initSidebar({
     if (entryCount !== null && entryCount > 0) {
       metaRow.appendChild(el('span', 'session-entry-badge tabular-nums', `${entryCount}`));
     }
+    const sessionTags = Array.isArray(session?.tags)
+      ? session.tags.map((t) => String(t ?? '').trim()).filter(Boolean)
+      : [];
+    if (sessionTags.length > 0) {
+      for (const tag of sessionTags.slice(0, 3)) {
+        metaRow.appendChild(el('span', 'session-tag-chip', `#${tag}`));
+      }
+      if (sessionTags.length > 3) {
+        metaRow.appendChild(el('span', 'session-tag-chip is-more', `+${sessionTags.length - 3}`));
+      }
+    }
 
     mainEl.append(titleRow, metaRow);
 
+    if (editingTagsSessionId === sid) {
+      const tagForm = el('form', 'session-tags-editor');
+      const tagInput = el('input', 'session-title-input');
+      tagInput.type = 'text';
+      tagInput.placeholder = '输入标签（逗号分隔，如 bugfix, release）';
+      tagInput.value = sessionTags.join(', ');
+      tagInput.setAttribute('aria-label', '编辑会话标签');
+      const saveTagsBtn = el('button', 'primary-button small-button', '保存');
+      saveTagsBtn.type = 'submit';
+      const cancelTagsBtn = el('button', 'ghost-button small-button', '取消');
+      cancelTagsBtn.type = 'button';
+      tagForm.addEventListener('click', (e) => e.stopPropagation());
+      cancelTagsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        editingTagsSessionId = null;
+        renderSessions(getState('sessions'));
+      });
+      tagInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          editingTagsSessionId = null;
+          renderSessions(getState('sessions'));
+        }
+      });
+      tagForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextTags = tagInput.value
+          .split(/[,，\s]+/)
+          .map((t) => t.replace(/^#+/, '').trim())
+          .filter(Boolean)
+          .slice(0, 8);
+        editingTagsSessionId = null;
+        try {
+          await api.updateSessionMeta(sid, { tags: nextTags });
+          showToast('会话标签已更新', 'success', 1600);
+          await refreshSessions();
+        } catch (err) {
+          showToast(`更新标签失败：${err.message}`, 'error');
+        }
+      });
+      tagForm.append(tagInput, saveTagsBtn, cancelTagsBtn);
+      mainEl.appendChild(tagForm);
+      queueMicrotask(() => {
+        if (tagInput.isConnected) {
+          tagInput.focus();
+          tagInput.select();
+        }
+      });
+    }
+
     const actions = el('div', 'session-item-actions');
 
-    const renameBtn = el('button', 'row-action-btn');
-    renameBtn.type = 'button';
-    renameBtn.title = '重命名会话';
-    renameBtn.setAttribute('aria-label', `重命名会话 ${titleText}`);
-    renameBtn.appendChild(ICONS.pencil());
-    renameBtn.addEventListener('click', startInlineRename);
+    const triggerExport = (format) => {
+      const link = document.createElement('a');
+      link.href = api.getExportSessionUrl(sid, { format, download: true });
+      link.download = '';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      showToast(`正在导出 ${format.toUpperCase()}`, 'success', 1600);
+    };
 
     const canFork = Boolean(session?.leafId);
-    const forkBtn = el('button', 'row-action-btn');
-    forkBtn.type = 'button';
-    forkBtn.disabled = !canFork;
-    forkBtn.title = canFork ? '分叉此会话' : '空会话无法分支';
-    forkBtn.setAttribute('aria-label', canFork ? `分叉会话 ${titleText}` : `空会话无法分支 ${titleText}`);
-    forkBtn.appendChild(ICONS.fork());
-    forkBtn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      if (!session?.leafId) return;
-      try {
-        const res = await api.forkSession(sid, session.leafId);
-        showToast('已创建分叉会话', 'success');
-        await refreshSessions();
-        if (res?.sessionId) {
-          onSelectSession?.(res.sessionId, `${titleText} (分叉)`);
-        }
-      } catch (err) {
-        showToast(`分叉失败：${err.message}`, 'error');
-      }
-    });
-
     const isPinned = Boolean(session?.pinned);
+    const isArchived = Boolean(session?.archived || showArchivedSessions);
+
     const pinBtn = el('button', `row-action-btn${isPinned ? ' is-pinned' : ''}`);
     pinBtn.type = 'button';
     pinBtn.title = isPinned ? '取消置顶' : '置顶会话';
@@ -1398,6 +1670,7 @@ export function initSidebar({
     pinBtn.appendChild(ICONS.pin());
     pinBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      closeSessionActionMenu();
       try {
         await api.updateSessionMeta(sid, { pinned: !isPinned });
         showToast(isPinned ? '已取消置顶' : '已置顶会话', 'success', 1600);
@@ -1407,80 +1680,175 @@ export function initSidebar({
       }
     });
 
-    const exportBtn = el('button', 'row-action-btn');
-    exportBtn.type = 'button';
-    exportBtn.title = '导出会话（点击导出 Markdown，Shift+点击导出 JSONL，Alt+点击导出 HTML）';
-    exportBtn.setAttribute('aria-label', `导出会话 ${titleText}`);
-    exportBtn.appendChild(ICONS.download());
-    exportBtn.addEventListener('click', (e) => {
+    const moreBtn = el('button', 'row-action-btn session-more-btn');
+    moreBtn.type = 'button';
+    moreBtn.title = '更多操作（导出 / 标签 / 归档 / 重命名 / 分叉 / 删除）';
+    moreBtn.setAttribute('aria-label', `更多操作 ${titleText}`);
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.appendChild(ICONS.more());
+    moreBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const format = e.shiftKey ? 'jsonl' : (e.altKey ? 'html' : 'markdown');
-      const link = document.createElement('a');
-      link.href = api.getExportSessionUrl(sid, { format, download: true });
-      link.download = '';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      showToast(`正在导出 ${format.toUpperCase()}`, 'success', 1600);
-    });
+      if (activeSessionMenuEl && activeSessionMenuEl.dataset.sessionId === sid) {
+        closeSessionActionMenu();
+        return;
+      }
+      closeSessionActionMenu();
 
-    const isConfirming = confirmingDeleteId === sid;
-    const delBtn = el('button', `row-action-btn danger-hover${isConfirming ? ' is-confirming' : ''}`);
-    delBtn.type = 'button';
-    delBtn.title = isConfirming ? '再次点击确认删除此会话' : '删除会话';
-    delBtn.setAttribute('aria-label', isConfirming ? '确认删除会话' : `删除会话 ${titleText}`);
-    delBtn.appendChild(ICONS.trash());
-    delBtn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      editingSessionId = null;
-      if (confirmingDeleteId !== sid) {
-        clearDeleteConfirm();
-        confirmingDeleteId = sid;
-        confirmingDeleteTimer = setTimeout(() => {
-          clearDeleteConfirm();
-          renderSessions(getState('sessions'));
-        }, 3200);
+      const menu = el('div', 'session-action-menu');
+      menu.setAttribute('role', 'menu');
+      menu.dataset.sessionId = sid;
+
+      const addMenuItem = (label, iconNode, onClick, { danger = false, disabled = false } = {}) => {
+        const item = el('button', `session-menu-item${danger ? ' is-danger' : ''}`);
+        item.type = 'button';
+        item.setAttribute('role', 'menuitem');
+        item.disabled = disabled;
+        if (iconNode) item.appendChild(iconNode);
+        item.appendChild(el('span', '', label));
+        item.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          onClick(item, ev);
+        });
+        menu.appendChild(item);
+        return item;
+      };
+
+      addMenuItem('重命名', ICONS.pencil(), (item, ev) => {
+        closeSessionActionMenu();
+        startInlineRename(ev);
+      });
+      addMenuItem('编辑标签', ICONS.tag(), () => {
+        closeSessionActionMenu();
+        editingSessionId = null;
+        editingTagsSessionId = sid;
         renderSessions(getState('sessions'));
-        showToast('再次点击垃圾桶图标确认删除该会话', 'warning', 2800);
-        return;
-      }
-      const wasActive = sid === getState('sessionId');
-      if (wasActive && getState('isStreaming')) {
-        clearDeleteConfirm();
-        showToast('请先停止当前生成后再删除', 'warning');
-        return;
-      }
-      const deletedSessionMode =
-        session?.mode === 'chat' || session?.mode === 'project'
-          ? session.mode
-          : (wasActive && getState('sessionMode') === 'chat' ? 'chat' : 'project');
-      clearDeleteConfirm();
-      try {
+      });
+      addMenuItem(isArchived ? '取消归档' : '归档会话', ICONS.archive(), async () => {
+        closeSessionActionMenu();
         try {
-          await api.deleteSession(sid);
-        } catch (delErr) {
-          if (delErr?.status === 404) {
-            await api.resetSession(sid);
-          } else {
-            throw delErr;
+          await api.updateSessionMeta(sid, { archived: !isArchived });
+          showToast(isArchived ? '已恢复到活跃会话' : '会话已归档', 'success', 1800);
+          await refreshSessions();
+        } catch (err) {
+          showToast(`更新归档状态失败：${err.message}`, 'error');
+        }
+      });
+      addMenuItem(canFork ? '分叉新会话' : '分叉（空会话不可用）', ICONS.fork(), async () => {
+        closeSessionActionMenu();
+        if (!session?.leafId) return;
+        try {
+          const res = await api.forkSession(sid, session.leafId);
+          showToast('已创建分叉会话', 'success');
+          await refreshSessions();
+          if (res?.sessionId) {
+            onSelectSession?.(res.sessionId, `${titleText} (分叉)`);
           }
+        } catch (err) {
+          showToast(`分叉失败：${err.message}`, 'error');
         }
-        showToast('会话已删除', 'success');
-        await refreshSessions();
-        if (wasActive && sid === getState('sessionId')) {
-          await onNewSession?.({ mode: deletedSessionMode, quiet: true });
+      }, { disabled: !canFork });
+
+      menu.appendChild(el('div', 'session-menu-sep'));
+      addMenuItem('导出 Markdown (.md)', ICONS.download(), () => {
+        closeSessionActionMenu();
+        triggerExport('markdown');
+      });
+      addMenuItem('导出离线网页 (.html)', ICONS.download(), () => {
+        closeSessionActionMenu();
+        triggerExport('html');
+      });
+      addMenuItem('导出交互回放 (.replay.html)', ICONS.download(), () => {
+        closeSessionActionMenu();
+        triggerExport('replay');
+      });
+      addMenuItem('导出 JSONL (.jsonl)', ICONS.download(), () => {
+        closeSessionActionMenu();
+        triggerExport('jsonl');
+      });
+      menu.appendChild(el('div', 'session-menu-sep'));
+
+      let confirmDel = false;
+      addMenuItem('删除会话', ICONS.trash(), async (delItem) => {
+        if (!confirmDel) {
+          confirmDel = true;
+          delItem.classList.add('is-confirming');
+          const span = delItem.querySelector('span');
+          if (span) span.textContent = '再次点击确认删除';
+          return;
         }
-      } catch (err) {
-        showToast(`删除失败：${err.message}`, 'error');
-      }
+        closeSessionActionMenu();
+        const wasActive = sid === getState('sessionId');
+        if (wasActive && getState('isStreaming')) {
+          showToast('请先停止当前生成后再删除', 'warning');
+          return;
+        }
+        const deletedSessionMode =
+          session?.mode === 'chat' || session?.mode === 'project'
+            ? session.mode
+            : (wasActive && getState('sessionMode') === 'chat' ? 'chat' : 'project');
+        try {
+          try {
+            await api.deleteSession(sid);
+          } catch (delErr) {
+            if (delErr?.status === 404) {
+              await api.resetSession(sid);
+            } else {
+              throw delErr;
+            }
+          }
+          showToast('会话已删除', 'success');
+          await refreshSessions();
+          if (wasActive && sid === getState('sessionId')) {
+            await onNewSession?.({ mode: deletedSessionMode, quiet: true });
+          }
+        } catch (err) {
+          showToast(`删除失败：${err.message}`, 'error');
+        }
+      }, { danger: true });
+
+      document.body.appendChild(menu);
+      const rect = moreBtn.getBoundingClientRect();
+      const menuW = menu.offsetWidth || 184;
+      const menuH = menu.offsetHeight || 260;
+      const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+      const top = rect.bottom + 4 + menuH <= window.innerHeight - 8
+        ? rect.bottom + 4
+        : Math.max(8, rect.top - menuH - 4);
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+
+      const onOutside = (ev) => {
+        if (!menu.contains(ev.target) && !moreBtn.contains(ev.target)) {
+          closeSessionActionMenu();
+        }
+      };
+      const onKey = (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          closeSessionActionMenu();
+          moreBtn.focus();
+        }
+      };
+      const onScroll = () => closeSessionActionMenu();
+      document.addEventListener('pointerdown', onOutside, true);
+      document.addEventListener('keydown', onKey, true);
+      sessionsBody.addEventListener('scroll', onScroll, { passive: true });
+      activeSessionMenuEl = menu;
+      activeSessionMenuCleanup = () => {
+        document.removeEventListener('pointerdown', onOutside, true);
+        document.removeEventListener('keydown', onKey, true);
+        sessionsBody.removeEventListener('scroll', onScroll);
+      };
     });
 
-    actions.append(pinBtn, exportBtn, renameBtn, forkBtn, delBtn);
+    actions.append(pinBtn, moreBtn);
     row.append(mainEl, actions);
     return row;
   }
 
   function renderSessions(sessionsInput) {
+    closeSessionActionMenu();
     const list = Array.isArray(sessionsInput) ? sessionsInput : [];
     const activeId = getState('sessionId');
     const filterMode = ['all', 'chat', 'project'].includes(getState('sessionFilterMode'))
@@ -1490,15 +1858,33 @@ export function initSidebar({
     syncSessionFilterStrip(filterMode, wsInfo);
     sessionsBody.textContent = '';
 
+    if (showArchivedSessions) {
+      const banner = el('div', 'session-archive-banner');
+      banner.appendChild(el('span', '', `已归档会话 (${list.length})`));
+      const backBtn = el('button', 'ghost-button small-button', '返回活跃');
+      backBtn.type = 'button';
+      backBtn.addEventListener('click', () => {
+        showArchivedSessions = false;
+        sessionsArchiveBtn.classList.remove('is-active');
+        sessionsArchiveBtn.setAttribute('aria-pressed', 'false');
+        sessionsArchiveBtn.title = '查看已归档会话';
+        void refreshSessions();
+      });
+      banner.appendChild(backBtn);
+      sessionsBody.appendChild(banner);
+    }
+
     const textFiltered = sessionFilter
       ? list.filter((s) => {
           const title = String(s?.title || '新对话').toLowerCase();
           const id = String(s?.sessionId || '').toLowerCase();
           const wsName = String(s?.workspaceName || '').toLowerCase();
+          const tagsStr = Array.isArray(s?.tags) ? s.tags.join(' ').toLowerCase() : '';
           return (
             title.includes(sessionFilter) ||
             id.includes(sessionFilter) ||
-            wsName.includes(sessionFilter)
+            wsName.includes(sessionFilter) ||
+            tagsStr.includes(sessionFilter)
           );
         })
       : list;
@@ -1784,13 +2170,18 @@ export function initSidebar({
       }
     } else {
       const groups = new Map([
+        ['置顶', []],
         ['今天', []],
         ['昨天', []],
         ['更早', []],
       ]);
       for (const session of filtered) {
-        const bucket = getDateBucket(session?.updatedAt || session?.createdAt);
-        groups.get(bucket).push(session);
+        if (session?.pinned) {
+          groups.get('置顶').push(session);
+        } else {
+          const bucket = getDateBucket(session?.updatedAt || session?.createdAt);
+          groups.get(bucket).push(session);
+        }
       }
 
       for (const [label, items] of groups.entries()) {
@@ -2446,6 +2837,28 @@ export function initSidebar({
       onOpenDiff?.('');
     });
     summary.appendChild(fullDiffBtn);
+
+    if (typeof onOpenWorktrees === 'function' || typeof onOpenBestOfN === 'function') {
+      const toolRow = el('div', 'git-quick-tools-row');
+      if (typeof onOpenWorktrees === 'function') {
+        const wtBtn = el('button', 'git-quick-tool-btn');
+        wtBtn.type = 'button';
+        wtBtn.title = '打开 Git Worktree 隔离分支管理 (/worktree)';
+        wtBtn.append(ICONS.branch(), el('span', '', 'Worktrees'));
+        wtBtn.addEventListener('click', () => onOpenWorktrees());
+        toolRow.appendChild(wtBtn);
+      }
+      if (typeof onOpenBestOfN === 'function') {
+        const bonBtn = el('button', 'git-quick-tool-btn');
+        bonBtn.type = 'button';
+        bonBtn.title = '启动 Best-of-N 多候选并行方案对比 (/best-of-n)';
+        bonBtn.append(ICONS.layers(), el('span', '', 'Best-of-N'));
+        bonBtn.addEventListener('click', () => onOpenBestOfN());
+        toolRow.appendChild(bonBtn);
+      }
+      summary.appendChild(toolRow);
+    }
+
     gitBody.appendChild(summary);
 
     if (!changes.length) {

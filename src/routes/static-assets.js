@@ -1,8 +1,32 @@
 // Layer 3 Route Module: Hardened static asset serving (path traversal guard, CSP, ETag/304, gzip/br).
 // Zero external dependencies.
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
-import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
+
+const brotliCompressAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+const MAX_COMPRESS_CACHE_ENTRIES = 64;
+/** @type {Map<string, Buffer>} */
+const compressedAssetCache = new Map();
+
+function getCachedCompressed(key) {
+  const hit = compressedAssetCache.get(key);
+  if (!hit) return null;
+  compressedAssetCache.delete(key);
+  compressedAssetCache.set(key, hit);
+  return hit;
+}
+
+function setCachedCompressed(key, buf) {
+  if (compressedAssetCache.size >= MAX_COMPRESS_CACHE_ENTRIES) {
+    const oldest = compressedAssetCache.keys().next().value;
+    if (oldest !== undefined) compressedAssetCache.delete(oldest);
+  }
+  compressedAssetCache.set(key, buf);
+}
 
 export const HTML_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
@@ -115,18 +139,21 @@ export async function serveStaticAsset(request, response, rawPath, resolvedPubli
     return sendJson(response, 400, { error: 'Malformed URL path' });
   }
 
+  const isHead = String(request?.method || 'GET').toUpperCase() === 'HEAD';
+
   if (decodedPath === '/favicon.ico') {
     const faviconPath = resolve(resolvedPublicDir, 'favicon.ico');
     if (isPathInside(resolvedPublicDir, faviconPath)) {
       try {
         const info = await stat(faviconPath);
         if (info.isFile()) {
-          const data = await readFile(faviconPath);
+          const data = isHead ? null : await readFile(faviconPath);
           response.writeHead(200, {
             'Content-Type': MIME_TYPES['.ico'],
+            'Content-Length': String(info.size),
             'X-Content-Type-Options': 'nosniff',
           });
-          return response.end(data);
+          return response.end(data || undefined);
         }
       } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -157,11 +184,18 @@ export async function serveStaticAsset(request, response, rawPath, resolvedPubli
   }
 
   try {
-    const info = await stat(targetPath);
+    const [realPublicDir, realTargetPath] = await Promise.all([
+      realpath(resolvedPublicDir),
+      realpath(targetPath),
+    ]);
+    if (!isPathInside(realPublicDir, realTargetPath)) {
+      return sendJson(response, 403, { error: 'Forbidden' });
+    }
+    const info = await stat(realTargetPath);
     if (!info.isFile()) {
       return sendJson(response, 404, { error: 'Static file not found' });
     }
-    const ext = extname(targetPath).toLowerCase();
+    const ext = extname(realTargetPath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const etag = `W/"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
     /** @type {Record<string, string>} */
@@ -180,21 +214,39 @@ export async function serveStaticAsset(request, response, rawPath, resolvedPubli
       response.writeHead(304, headers);
       return response.end();
     }
-    const content = await readFile(targetPath);
-    let payload = content;
-    if (COMPRESSIBLE_STATIC_EXTS.has(ext) && content.length >= 1024) {
-      const acceptEncoding = String(request?.headers?.['accept-encoding'] || '').toLowerCase();
-      if (acceptEncoding.includes('br')) {
-        payload = brotliCompressSync(content);
-        headers['Content-Encoding'] = 'br';
-      } else if (acceptEncoding.includes('gzip')) {
-        payload = gzipSync(content);
-        headers['Content-Encoding'] = 'gzip';
+
+    const canCompress = COMPRESSIBLE_STATIC_EXTS.has(ext) && info.size >= 1024;
+    const acceptEncoding = canCompress
+      ? String(request?.headers?.['accept-encoding'] || '').toLowerCase()
+      : '';
+    const encoding = canCompress
+      ? (acceptEncoding.includes('br') ? 'br' : (acceptEncoding.includes('gzip') ? 'gzip' : ''))
+      : '';
+
+    let payload;
+    if (encoding) {
+      const cacheKey = `${realTargetPath}|${etag}|${encoding}`;
+      payload = getCachedCompressed(cacheKey);
+      if (!payload) {
+        const content = await readFile(realTargetPath);
+        payload = encoding === 'br'
+          ? await brotliCompressAsync(content, {
+              params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 }
+            })
+          : await gzipAsync(content, { level: 6 });
+        setCachedCompressed(cacheKey, payload);
       }
+      headers['Content-Encoding'] = encoding;
+      headers['Content-Length'] = String(payload.length);
+    } else if (isHead) {
+      headers['Content-Length'] = String(info.size);
+    } else {
+      payload = await readFile(realTargetPath);
+      headers['Content-Length'] = String(payload.length);
     }
-    headers['Content-Length'] = String(payload.length);
+
     response.writeHead(200, headers);
-    return response.end(payload);
+    return response.end(isHead ? undefined : payload);
   } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
       return sendJson(response, 404, { error: 'Static file not found' });

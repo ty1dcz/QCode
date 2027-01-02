@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { discoverSkills } from './skills.js';
 import { loadContextFiles } from './prompt-loader.js';
+import { findRipgrepBinary } from '../tools/pack-coding.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +17,8 @@ const IGNORED_DIRS = new Set([
   '.git',
   '.pgdata',
   '.agent-sessions',
+  '.agent-data',
+  '.agent-uploads',
   'dist'
 ]);
 
@@ -555,6 +558,7 @@ export async function readWorkspaceFile(root, relPath, { maxBytes = DEFAULT_MAX_
       name,
       ext,
       size: info.size,
+      mtimeMs: info.mtimeMs,
       lineCount: 0,
       content: '',
       truncated: false,
@@ -685,16 +689,17 @@ export async function writeWorkspaceFile(
 
 /**
  * 3. Fast case-insensitive substring search across workspace text files.
+ * Uses ripgrep (`rg --json`) when available, falling back to a bounded pure-JS scan.
  *
  * @param {string} root
  * @param {string} query
- * @param {{ limit?: number, maxFileBytes?: number }} [options]
+ * @param {{ limit?: number, maxFileBytes?: number, maxFilesScanned?: number, signal?: AbortSignal }} [options]
  * @returns {Promise<{ query: string, matches: Array<{ path: string, line: number, text: string }> }>}
  */
 export async function searchWorkspace(
   root,
   query,
-  { limit = 60, maxFileBytes = DEFAULT_MAX_SEARCH_FILE_BYTES } = {}
+  { limit = 60, maxFileBytes = DEFAULT_MAX_SEARCH_FILE_BYTES, maxFilesScanned = 4000, signal } = {}
 ) {
   const { rootAbs, rootReal } = await resolveSafeWorkspacePath(root, '', { allowEmpty: true });
   const cleanQuery = String(query ?? '');
@@ -704,15 +709,84 @@ export async function searchWorkspace(
 
   const effectiveLimit = clampInt(limit, 60, 1, 500);
   const effectiveMaxFileBytes = clampInt(maxFileBytes, DEFAULT_MAX_SEARCH_FILE_BYTES, 1, 2 * 1024 * 1024);
+  const effectiveMaxFiles = clampInt(maxFilesScanned, 4000, 50, 50_000);
   const needleLower = cleanQuery.toLowerCase();
+
+  // Fast path: async ripgrep JSON search when `rg` binary is available and query is single-line.
+  const rgBin = !cleanQuery.includes('\n') && !cleanQuery.includes('\r') ? findRipgrepBinary() : null;
+  if (rgBin && !signal?.aborted) {
+    try {
+      const globArgs = [];
+      for (const dir of IGNORED_DIRS) {
+        globArgs.push('--glob', `!${dir}/**`);
+      }
+      globArgs.push('--glob', '!desktop/node_modules/**');
+      const rgArgs = [
+        '--json',
+        '--fixed-strings',
+        '--ignore-case',
+        '--hidden',
+        '--no-ignore',
+        '--max-filesize',
+        String(effectiveMaxFileBytes),
+        '--no-messages',
+        ...globArgs,
+        '--',
+        cleanQuery,
+        '.'
+      ];
+      let stdout = '';
+      try {
+        const res = await execFileAsync(rgBin, rgArgs, {
+          cwd: rootAbs,
+          timeout: 8_000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+          signal
+        });
+        stdout = res.stdout || '';
+      } catch (err) {
+        if (err?.code === 1) {
+          // ripgrep exits with 1 when no matches were found.
+          return { query: cleanQuery, matches: [] };
+        }
+        throw err;
+      }
+
+      /** @type {Array<{ path: string, line: number, text: string }>} */
+      const rgMatches = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        if (!rawLine) continue;
+        let evt;
+        try { evt = JSON.parse(rawLine); } catch { continue; }
+        if (evt?.type !== 'match') continue;
+        const rawFile = evt.data?.path?.text;
+        const lineNum = Number(evt.data?.line_number);
+        const lineText = evt.data?.lines?.text ?? '';
+        if (!rawFile || !Number.isFinite(lineNum)) continue;
+        const relPosix = toPosixPath(rawFile).replace(/^\.\//, '');
+        if (!relPosix || relPosix.startsWith('..') || path.isAbsolute(relPosix)) continue;
+        rgMatches.push({
+          path: relPosix,
+          line: lineNum,
+          text: formatMatchLine(lineText.replace(/\r?\n$/, ''), needleLower)
+        });
+        if (rgMatches.length >= effectiveLimit) break;
+      }
+      return { query: cleanQuery, matches: rgMatches };
+    } catch {
+      // Fall back cleanly to bounded pure-JS scan on any ripgrep error/timeout.
+    }
+  }
 
   /** @type {Array<{ path: string, line: number, text: string }>} */
   const matches = [];
   const visitedDirs = new Set([rootReal]);
   /** @type {string[]} */
   const queue = [rootAbs];
+  let filesScanned = 0;
 
-  while (queue.length > 0 && matches.length < effectiveLimit) {
+  while (queue.length > 0 && matches.length < effectiveLimit && filesScanned < effectiveMaxFiles && !signal?.aborted) {
     const dir = queue.shift();
     if (!dir) continue;
 
@@ -727,7 +801,7 @@ export async function searchWorkspace(
     dirents.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const dirent of dirents) {
-      if (matches.length >= effectiveLimit) break;
+      if (matches.length >= effectiveLimit || filesScanned >= effectiveMaxFiles || signal?.aborted) break;
 
       const fullPath = path.join(dir, dirent.name);
       const relPosix = toPosixPath(path.relative(rootAbs, fullPath));
@@ -760,6 +834,7 @@ export async function searchWorkspace(
       }
 
       if (!isFile) continue;
+      filesScanned += 1;
 
       try {
         const info = await stat(fullPath);

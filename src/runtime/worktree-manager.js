@@ -788,7 +788,7 @@ export function createWorktreeManager({ storageRoot, gitPath = 'git' } = {}) {
       }
     }
 
-    const manifest = readManifest();
+    const manifest = await withLock(async () => readManifest());
     const matched = filterRepoCmp
       ? manifest.worktrees.filter((entry) => canonicalForCompare(entry.repoRoot) === filterRepoCmp)
       : manifest.worktrees;
@@ -821,7 +821,7 @@ export function createWorktreeManager({ storageRoot, gitPath = 'git' } = {}) {
    */
   const getWorktreeDiff = async (id) => {
     const wtId = validateWorktreeId(id);
-    const manifest = readManifest();
+    const manifest = await withLock(async () => readManifest());
     const record = manifest.worktrees.find((item) => item.id === wtId);
     if (!record) {
       throw createWorktreeError(`Worktree not found: ${wtId}`, 404, 'WORKTREE_NOT_FOUND');

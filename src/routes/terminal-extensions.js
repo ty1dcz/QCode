@@ -118,12 +118,33 @@ export async function handlePlatformControlRoutes({
       'X-Content-Type-Options': 'nosniff',
     });
     sendEvent(response, { type: 'ready', session: sess.snapshot(), buffer: sess.getBuffer() });
-    const unsub = sess.subscribe((ev) => sendEvent(response, ev));
+    let cleanedUp = false;
+    let unsub = () => {};
     const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       unsub();
-      if (!response.writableEnded) response.end();
+      request.off?.('close', cleanup);
+      request.off?.('aborted', cleanup);
+      response.off?.('close', cleanup);
+      if (!response.writableEnded && !response.destroyed) {
+        response.end();
+      }
     };
+    unsub = sess.subscribe((ev) => {
+      sendEvent(response, ev);
+      if (ev?.type === 'exit') {
+        cleanup();
+      }
+    });
+    if (!sess.alive) {
+      sendEvent(response, { type: 'exit', sessionId: id, exitCode: sess.exitCode ?? 0, timestamp: Date.now() });
+      cleanup();
+      return true;
+    }
     request.on('close', cleanup);
+    request.on('aborted', cleanup);
+    response.on('close', cleanup);
     return true;
   }
   const termInputMatch = /^\/api\/terminal\/sessions\/([^/]+)\/input$/.exec(pathname);

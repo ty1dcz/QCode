@@ -655,11 +655,40 @@ export function createWebPack({ chromePath, getSearchConfig } = {}) {
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = (await assertAllowedUrl(nextUrl)).toString();
     }
-    const text = await response.text();
+    const maxReadBytes = Math.min(2 * 1024 * 1024, Math.max(maxBytes * 2, 64 * 1024));
+    let text = '';
+    let byteTruncated = false;
+    if (response?.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      try {
+        while (totalBytes < maxReadBytes) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          const remaining = maxReadBytes - totalBytes;
+          if (value.byteLength > remaining) {
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+            totalBytes += remaining;
+            byteTruncated = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          totalBytes += value.byteLength;
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      text = Buffer.concat(chunks, totalBytes).toString('utf8');
+    } else {
+      text = await response.text();
+    }
     return {
       response,
       text: text.slice(0, maxBytes),
-      truncated: text.length > maxBytes
+      truncated: byteTruncated || text.length > maxBytes
     };
   };
 

@@ -37,6 +37,8 @@ export function discoverExtensions({ appRoot = process.cwd(), workspaceRoot = ''
       const id = ent.name.slice(0, -3);
       if (!SAFE_EXT_ID_RE.test(id)) continue;
       if (id === 'safety-guard') continue; // Built-in safety-guard is always enforced by PermissionManager
+      // Prevent untrusted workspace extensions from shadowing built-in extension IDs.
+      if (source === 'workspace' && found.has(id)) continue;
       const filePath = path.join(dir, ent.name);
       let description = '';
       try {
@@ -204,7 +206,13 @@ export function createExtensionManager({
     for (const ext of discovered) {
       if (!enabledIds.has(ext.id)) continue;
       try {
-        const mod = await import(pathToFileURL(ext.filePath).href);
+        let cacheTag = '';
+        try {
+          cacheTag = `?mtime=${Math.floor(fs.statSync(ext.filePath).mtimeMs)}`;
+        } catch {
+          cacheTag = '';
+        }
+        const mod = await import(`${pathToFileURL(ext.filePath).href}${cacheTag}`);
         const fn = resolveExtensionFunction(mod, {
           cwd: typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : appRoot,
           ...factoryOpts

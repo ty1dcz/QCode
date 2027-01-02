@@ -370,7 +370,7 @@ function createDiffViewerElement(diffInfo) {
   return wrap;
 }
 
-export function initWorktreeModal({ openAgentModal, onActivateWorktree } = {}) {
+export function initWorktreeModal({ openAgentModal, onActivateWorktree, onMerged } = {}) {
   function openWorktreeModal({ repoRoot: initialRepoRoot } = {}) {
     if (typeof openAgentModal !== 'function') {
       return null;
@@ -889,6 +889,7 @@ export function initWorktreeModal({ openAgentModal, onActivateWorktree } = {}) {
         showToast(`已合并 ${displayName}${mergedNote}`, 'success', 2400);
         diffCache.delete(wtId);
         if (expandedDiffId === wtId) expandedDiffId = null;
+        onMerged?.(res);
         await loadWorktrees();
       } catch (err) {
         if (!modal.isOpen()) return;

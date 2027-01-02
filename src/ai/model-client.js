@@ -1229,7 +1229,7 @@ export class ModelClient {
 
           if (!shouldRetry) {
             if (!response || !response.ok) {
-              const errorText = response ? await readErrorMessage(response) : '';
+              const errorText = response ? redactSecretText(await readErrorMessage(response), 600) : '';
               throw new Error(errorText || `Model request failed (${response?.status || 'unknown'})`);
             }
 
@@ -1381,7 +1381,13 @@ export class ModelClient {
               const payload = dataLines.join('\n').trim();
               if (!payload || payload === '[DONE]') return [];
 
-              const parsed = JSON.parse(payload);
+              let parsed;
+              try {
+                parsed = JSON.parse(payload);
+              } catch {
+                return [];
+              }
+              if (!parsed || typeof parsed !== 'object') return [];
               if (parsed.usage) usage = normalizeUsage(parsed.usage);
 
               const choice = parsed.choices?.[0];

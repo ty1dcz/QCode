@@ -115,12 +115,13 @@ export function discoverLocalModels() {
   return requestJson('/api/models/discover');
 }
 
-export function updateModels({ model, thinkingLevel, baseUrl, apiKey, clearApiKey, useCurrentKey } = {}) {
+export function updateModels({ model, thinkingLevel, baseUrl, apiKey, apiProtocol, clearApiKey, useCurrentKey } = {}) {
   const body = {};
   if (model !== undefined) body.model = model;
   if (thinkingLevel !== undefined) body.thinkingLevel = thinkingLevel;
   if (baseUrl !== undefined) body.baseUrl = baseUrl;
   if (apiKey !== undefined) body.apiKey = apiKey;
+  if (apiProtocol !== undefined) body.apiProtocol = apiProtocol;
   if (clearApiKey === true) body.clearApiKey = true;
   if (useCurrentKey === true) body.useCurrentKey = true;
   return requestJson('/api/models', {
@@ -140,11 +141,12 @@ export function testModelConnection({ baseUrl, apiKey, useCurrentKey } = {}) {
   });
 }
 
-export function saveModelProfile({ id, name, baseUrl, model, apiKey, clearApiKey, useCurrentKey, activate = true } = {}) {
+export function saveModelProfile({ id, name, baseUrl, model, apiKey, apiProtocol, clearApiKey, useCurrentKey, activate = true } = {}) {
   const body = { baseUrl, model, activate };
   if (id !== undefined) body.id = id;
   if (name !== undefined) body.name = name;
   if (apiKey !== undefined) body.apiKey = apiKey;
+  if (apiProtocol !== undefined) body.apiProtocol = apiProtocol;
   if (clearApiKey === true) body.clearApiKey = true;
   if (useCurrentKey === true) body.useCurrentKey = true;
   return requestJson('/api/models/profiles', {
@@ -837,6 +839,19 @@ export function revertCheckpointHunk(checkpointId, { relPath, hunkIndex }) {
   });
 }
 
+export function applyCheckpointHunk(checkpointId, { relPath, hunkIndex }) {
+  return requestJson(`/api/checkpoints/${encodeId(checkpointId)}/hunk-apply`, {
+    method: 'POST',
+    body: { relPath, hunkIndex },
+  });
+}
+
+export function deleteCheckpoint(checkpointId) {
+  return requestJson(`/api/checkpoints/${encodeId(checkpointId)}`, {
+    method: 'DELETE',
+  });
+}
+
 export function getAutomation() {
   return requestJson('/api/automation');
 }
@@ -1054,5 +1069,277 @@ export function discardBestOfNRun(runId) {
 export function abortBestOfNRun(runId) {
   return requestJson(`/api/best-of-n/${encodeId(runId)}/abort`, {
     method: 'POST',
+  });
+}
+
+// --- Prompt Library, System Health Doctor, Architecture Graph & Symbol Index API ---
+
+export function listPrompts({ category, query } = {}) {
+  return requestJson(`/api/prompts${buildQuery({ category, q: query })}`);
+}
+
+export function savePrompt(payload = {}) {
+  return requestJson('/api/prompts', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function deletePrompt(id) {
+  return requestJson(`/api/prompts/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getHealthDoctor() {
+  return requestJson('/api/doctor');
+}
+
+export function getArchGraph({ maxFiles } = {}) {
+  return requestJson(`/api/workspace/arch-graph${buildQuery({ maxFiles })}`);
+}
+
+export function searchWorkspaceSymbols({ query = '', limit = 60, signal } = {}) {
+  return requestJson(`/api/workspace/symbols${buildQuery({ q: query, limit })}`, { signal });
+}
+
+// --- Live Side-by-Side Chat Arena API ---
+
+export function getArenaLeaderboard() {
+  return requestJson('/api/arena/leaderboard');
+}
+
+export function listArenaRuns() {
+  return requestJson('/api/arena/runs');
+}
+
+export function pickArenaWinner(arenaId, { winner, commit = true } = {}) {
+  return requestJson(`/api/arena/${encodeId(arenaId)}/pick`, {
+    method: 'POST',
+    body: { winner, commit: commit !== false },
+  });
+}
+
+export function abortArena(arenaId) {
+  return requestJson(`/api/arena/${encodeId(arenaId)}/abort`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+// --- FlowRec Multi-Step Playbooks API ---
+
+export function listPlaybooks() {
+  return requestJson('/api/playbooks');
+}
+
+export function savePlaybook(payload = {}) {
+  return requestJson('/api/playbooks', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function deletePlaybook(id) {
+  return requestJson(`/api/playbooks/${encodeId(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function runPlaybookCheck({ command, timeoutMs, signal } = {}) {
+  const body = { command: String(command ?? '') };
+  if (timeoutMs !== undefined) body.timeoutMs = timeoutMs;
+  return requestJson('/api/playbooks/run-check', {
+    method: 'POST',
+    body,
+    signal,
+  });
+}
+
+// --- Memory Atlas (Clustering, Dedupe, Merge & Vault) API ---
+
+export function getMemoryClusters({ simThreshold, category } = {}) {
+  return requestJson(`/api/memories/clusters${buildQuery({ simThreshold, category })}`);
+}
+
+export function findMemoryDuplicates({ threshold, maxPairs, category } = {}) {
+  return requestJson(`/api/memories/dedupe${buildQuery({ threshold, maxPairs, category })}`);
+}
+
+export function mergeMemories({ keepId, dropIds, removeId, mergedContent, mergedTags } = {}) {
+  const normalizedDropIds = Array.isArray(dropIds)
+    ? dropIds
+    : (removeId ? [removeId] : []);
+  const body = { keepId, dropIds: normalizedDropIds };
+  if (mergedContent !== undefined) body.mergedContent = mergedContent;
+  if (mergedTags !== undefined) body.mergedTags = mergedTags;
+  return requestJson('/api/memories/merge', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function exportMemories() {
+  return requestJson('/api/memories/export');
+}
+
+export function importMemories({ payload, memories, dryRun = false } = {}) {
+  const body = payload !== undefined
+    ? { payload, dryRun: Boolean(dryRun) }
+    : { memories: Array.isArray(memories) ? memories : [], dryRun: Boolean(dryRun) };
+  return requestJson('/api/memories/import', {
+    method: 'POST',
+    body,
+  });
+}
+
+// --- Read-Only Workspace SQLite Explorer API ---
+
+export function queryWorkspaceSqlite({ path, table, sql, limit, signal } = {}) {
+  return requestJson(`/api/workspace/sqlite${buildQuery({ path, table, sql, limit })}`, { signal });
+}
+
+// --- Non-Destructive Session Context Pruning API ---
+
+export function pruneSessionContext(sessionId, { entryIds = [], toolCallIds = [], reason } = {}) {
+  const body = { entryIds, toolCallIds };
+  if (reason) body.reason = reason;
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/context-prune`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function restoreSessionContext(sessionId, { restoreAll = false, entryIds = [], toolCallIds = [] } = {}) {
+  return requestJson(`/api/sessions/${encodeId(sessionId)}/context-restore`, {
+    method: 'POST',
+    body: { restoreAll: Boolean(restoreAll), entryIds, toolCallIds },
+  });
+}
+
+// --- Personal Life OS: Knowledge Studio, Focus/Habits Hub, Roundtable, MindMaps & Ledger API ---
+
+export function listKbNotes({ query, tag } = {}) {
+  return requestJson(`/api/kb/notes${buildQuery({ q: query, tag })}`);
+}
+
+export function saveKbNote(payload = {}) {
+  return requestJson('/api/kb/notes', { method: 'POST', body: payload });
+}
+
+export function deleteKbNote(id) {
+  return requestJson(`/api/kb/notes/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function getKbGraph() {
+  return requestJson('/api/kb/graph');
+}
+
+export function listKbCards({ deck, dueOnly } = {}) {
+  return requestJson(`/api/kb/cards${buildQuery({ deck, dueOnly: dueOnly ? '1' : '' })}`);
+}
+
+export function saveKbCard(payload = {}) {
+  return requestJson('/api/kb/cards', { method: 'POST', body: payload });
+}
+
+export function reviewKbCard(id, quality) {
+  return requestJson(`/api/kb/cards/${encodeId(id)}/review`, {
+    method: 'POST',
+    body: { quality },
+  });
+}
+
+export function deleteKbCard(id) {
+  return requestJson(`/api/kb/cards/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function getLifeDashboard() {
+  return requestJson('/api/life/dashboard');
+}
+
+export function saveLifeHabit(payload = {}) {
+  return requestJson('/api/life/habits', { method: 'POST', body: payload });
+}
+
+export function toggleLifeHabit(id, dayIso) {
+  return requestJson(`/api/life/habits/${encodeId(id)}/toggle`, {
+    method: 'POST',
+    body: dayIso ? { dayIso } : {},
+  });
+}
+
+export function deleteLifeHabit(id) {
+  return requestJson(`/api/life/habits/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function logLifeFocusSession(payload = {}) {
+  return requestJson('/api/life/focus', { method: 'POST', body: payload });
+}
+
+export function saveLifeCapture(payload = {}) {
+  return requestJson('/api/life/captures', { method: 'POST', body: payload });
+}
+
+export function deleteLifeCapture(id) {
+  return requestJson(`/api/life/captures/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function listRoundtablePresets() {
+  return requestJson('/api/roundtable/presets');
+}
+
+export function listRoundtableRuns() {
+  return requestJson('/api/roundtable/runs');
+}
+
+export function getRoundtableRun(id) {
+  return requestJson(`/api/roundtable/runs/${encodeId(id)}`);
+}
+
+export function deleteRoundtableRun(id) {
+  return requestJson(`/api/roundtable/runs/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function abortRoundtable(id) {
+  return requestJson(`/api/roundtable/${encodeId(id)}/abort`, { method: 'POST', body: {} });
+}
+
+export function listMindMaps() {
+  return requestJson('/api/mindmaps');
+}
+
+export function getMindMap(id) {
+  return requestJson(`/api/mindmaps/${encodeId(id)}`);
+}
+
+export function saveMindMap(payload = {}) {
+  return requestJson('/api/mindmaps', { method: 'POST', body: payload });
+}
+
+export function deleteMindMap(id) {
+  return requestJson(`/api/mindmaps/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function listLedgerEntries({ month, type, category, limit } = {}) {
+  return requestJson(`/api/ledger/entries${buildQuery({ month, type, category, limit })}`);
+}
+
+export function addLedgerEntry(payload = {}) {
+  return requestJson('/api/ledger/entries', { method: 'POST', body: payload });
+}
+
+export function deleteLedgerEntry(id) {
+  return requestJson(`/api/ledger/entries/${encodeId(id)}`, { method: 'DELETE' });
+}
+
+export function getLedgerSummary(month) {
+  return requestJson(`/api/ledger/summary${buildQuery({ month })}`);
+}
+
+export function setLedgerBudget(monthIso, limitAmount) {
+  return requestJson('/api/ledger/budget', {
+    method: 'POST',
+    body: { monthIso, limitAmount },
   });
 }

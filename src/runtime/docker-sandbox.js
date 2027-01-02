@@ -1,6 +1,7 @@
 // Layer 3: Optional Docker container command sandbox for `run_command`.
 // Zero external dependencies; uses `child_process.spawn` with strict argv array (no host shell interpolation).
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 const SAFE_IMAGE_RE = /^[a-zA-Z0-9._/:@-]{1,128}$/;
@@ -45,7 +46,8 @@ export function buildDockerRunArgs({
   command,
   workspaceRoot,
   cwdRel = '',
-  config = {}
+  config = {},
+  containerName = ''
 }) {
   const norm = normalizeDockerSandboxConfig(config);
   const absRoot = path.resolve(String(workspaceRoot || process.cwd()));
@@ -55,11 +57,15 @@ export function buildDockerRunArgs({
   }
   const containerCwd = cleanRel ? `/workspace/${cleanRel}` : '/workspace';
   const mountMode = norm.readOnlyRoot ? 'ro' : 'rw';
+  const safeName = typeof containerName === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(containerName)
+    ? containerName
+    : '';
 
   const args = [
     'run',
     '--rm',
     '-i',
+    ...(safeName ? ['--name', safeName] : []),
     '--init',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true',
@@ -104,7 +110,8 @@ export function runCommandInDockerSandbox({
   onUpdate
 }) {
   const startedAt = performance.now();
-  const { bin, args, image } = buildDockerRunArgs({ command, workspaceRoot, cwdRel, config });
+  const containerName = `q-sbx-${randomUUID().slice(0, 12)}`;
+  const { bin, args, image } = buildDockerRunArgs({ command, workspaceRoot, cwdRel, config, containerName });
 
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
@@ -153,6 +160,17 @@ export function runCommandInDockerSandbox({
         child.kill('SIGKILL');
       } catch {
         // Ignore already exited errors
+      }
+      // Also stop and remove the container in Docker daemon so timed-out/aborted workloads do not leak.
+      try {
+        const cleaner = spawn(bin, ['rm', '-f', containerName], {
+          stdio: 'ignore',
+          windowsHide: true
+        });
+        cleaner.on('error', () => {});
+        cleaner.unref();
+      } catch {
+        // Ignore cleanup errors
       }
     };
 

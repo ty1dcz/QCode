@@ -147,6 +147,105 @@ function singleLineTruncate(value, maxLen = 60) {
 }
 
 /**
+ * Normalize an array of non-empty trimmed string IDs with order-preserving deduplication.
+ * @param {any} raw
+ * @returns {string[]}
+ */
+function normalizeIdList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  /** @type {string[]} */
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Measure the displayable text length of a message content field for tool output stubbing.
+ * @param {any} content
+ * @returns {number}
+ */
+export function measureMessageContentLength(content) {
+  if (typeof content === 'string') return content.length;
+  if (content === null || content === undefined) return 0;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && typeof part.text === 'string') return part.text;
+        return JSON.stringify(part);
+      })
+      .join('').length;
+  }
+  return JSON.stringify(content).length;
+}
+
+/**
+ * Format the compact placeholder replacing a stubbed toolResult's content.
+ * @param {number} origLen
+ * @returns {string}
+ */
+export function formatStubbedToolOutput(origLen) {
+  const safeLen = Number.isFinite(origLen) && origLen >= 0 ? Math.floor(origLen) : 0;
+  return `[已精简工具输出: 原长 ${safeLen} 字符]`;
+}
+
+/**
+ * Extract normalized tool calls array from an assistant message.
+ * @param {any} msg
+ * @returns {Array<any>}
+ */
+function getMessageToolCalls(msg) {
+  if (!msg || msg.role !== 'assistant') return [];
+  if (Array.isArray(msg.toolCalls)) return msg.toolCalls;
+  if (Array.isArray(msg.tool_calls)) return msg.tool_calls;
+  return [];
+}
+
+/**
+ * Extract non-empty trimmed tool call IDs from an assistant message.
+ * @param {any} msg
+ * @returns {string[]}
+ */
+function getMessageToolCallIds(msg) {
+  const calls = getMessageToolCalls(msg);
+  /** @type {string[]} */
+  const ids = [];
+  for (const call of calls) {
+    const raw = call?.id ?? '';
+    const id = typeof raw === 'string' ? raw.trim() : String(raw).trim();
+    if (id) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Check whether a message is a toolResult (canonical or legacy role).
+ * @param {any} msg
+ * @returns {boolean}
+ */
+function isToolResultMsg(msg) {
+  return msg?.role === 'toolResult' || msg?.role === 'tool';
+}
+
+/**
+ * Extract the non-empty trimmed toolCallId from a toolResult message.
+ * @param {any} msg
+ * @returns {string}
+ */
+function getToolResultMsgCallId(msg) {
+  if (!msg) return '';
+  const raw = msg.toolCallId ?? msg.tool_call_id ?? '';
+  return typeof raw === 'string' ? raw.trim() : String(raw).trim();
+}
+
+/**
  * Check whether an assistant message carries tool calls.
  * @param {SessionEntry | undefined} entry
  * @returns {boolean}
@@ -155,9 +254,288 @@ function isAssistantWithToolCalls(entry) {
   return (
     entry?.type === 'message' &&
     entry.message?.role === 'assistant' &&
-    Array.isArray(entry.message.toolCalls) &&
-    entry.message.toolCalls.length > 0
+    getMessageToolCalls(entry.message).length > 0
   );
+}
+
+/**
+ * Normalize an external prune state (accepting Sets or string arrays).
+ * @param {any} raw
+ * @returns {{ prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string> }}
+ */
+function normalizePruneState(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { prunedEntryIds: new Set(), stubbedToolCallIds: new Set() };
+  }
+  const toSet = (val) => {
+    if (val instanceof Set) return new Set(normalizeIdList(Array.from(val)));
+    if (Array.isArray(val)) return new Set(normalizeIdList(val));
+    return new Set();
+  };
+  return {
+    prunedEntryIds: toSet(raw.prunedEntryIds),
+    stubbedToolCallIds: toSet(raw.stubbedToolCallIds)
+  };
+}
+
+/**
+ * Replay `context_prune` and `context_restore` custom entries chronologically along a branch.
+ * @param {Array<SessionEntry>} branch
+ * @returns {{ prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string> }}
+ */
+export function replayContextPruneState(branch) {
+  /** @type {Set<string>} */
+  const prunedEntryIds = new Set();
+  /** @type {Set<string>} */
+  const stubbedToolCallIds = new Set();
+
+  if (!Array.isArray(branch)) {
+    return { prunedEntryIds, stubbedToolCallIds };
+  }
+
+  for (const entry of branch) {
+    if (!entry || entry.type !== 'custom') continue;
+    const data = entry.data && typeof entry.data === 'object' ? entry.data : {};
+
+    if (entry.customType === 'context_prune') {
+      const entryIds = Array.isArray(data.prunedEntryIds)
+        ? normalizeIdList(data.prunedEntryIds)
+        : normalizeIdList(data.entryIds);
+      const toolCallIds = Array.isArray(data.stubbedToolCallIds)
+        ? normalizeIdList(data.stubbedToolCallIds)
+        : normalizeIdList(data.toolCallIds);
+      for (const id of entryIds) prunedEntryIds.add(id);
+      for (const id of toolCallIds) stubbedToolCallIds.add(id);
+    } else if (entry.customType === 'context_restore') {
+      if (data.restoreAll === true) {
+        prunedEntryIds.clear();
+        stubbedToolCallIds.clear();
+        continue;
+      }
+      const entryIds = Array.isArray(data.entryIds)
+        ? normalizeIdList(data.entryIds)
+        : normalizeIdList(data.prunedEntryIds);
+      const toolCallIds = Array.isArray(data.toolCallIds)
+        ? normalizeIdList(data.toolCallIds)
+        : normalizeIdList(data.stubbedToolCallIds);
+      for (const id of entryIds) prunedEntryIds.delete(id);
+      for (const id of toolCallIds) stubbedToolCallIds.delete(id);
+    }
+  }
+
+  return { prunedEntryIds, stubbedToolCallIds };
+}
+
+/**
+ * Resolve the latest compaction boundary and return active post-compaction conversation entries.
+ * @param {Array<SessionEntry>} branch
+ * @returns {{ compactionEntry: CompactionEntry | null, startIdx: number, activeEntries: Array<SessionEntry> }}
+ */
+export function resolveActiveBranchWindow(branch) {
+  if (!Array.isArray(branch) || branch.length === 0) {
+    return { compactionEntry: null, startIdx: 0, activeEntries: [] };
+  }
+
+  /** @type {CompactionEntry | null} */
+  let compactionEntry = null;
+  let compactionIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    if (branch[i]?.type === 'compaction') {
+      compactionEntry = /** @type {CompactionEntry} */ (branch[i]);
+      compactionIdx = i;
+      break;
+    }
+  }
+
+  let startIdx = 0;
+  if (compactionEntry) {
+    const keptIdx = compactionEntry.firstKeptEntryId
+      ? branch.findIndex((entry) => entry?.id === compactionEntry.firstKeptEntryId)
+      : -1;
+    startIdx = keptIdx >= 0 && keptIdx <= compactionIdx ? keptIdx : compactionIdx + 1;
+  }
+
+  /** @type {Array<SessionEntry>} */
+  const activeEntries = [];
+  for (let i = startIdx; i < branch.length; i += 1) {
+    const entry = branch[i];
+    if (!entry) continue;
+    if ((entry.type === 'message' && entry.message) || entry.type === 'branch_summary') {
+      activeEntries.push(entry);
+    }
+  }
+
+  return { compactionEntry, startIdx, activeEntries };
+}
+
+/**
+ * Compute atomic tool-cluster closure over `entries`: every assistant with `toolCalls`
+ * and all matching `toolResult` entries form one atomic cluster. If ANY entry ID in a
+ * cluster is pruned, expand `effectivePrunedEntryIds` to prune the ENTIRE cluster.
+ * @param {Array<SessionEntry>} entries
+ * @param {Set<string> | Iterable<string>} rawPrunedEntryIds
+ * @returns {{
+ *   effectivePrunedEntryIds: Set<string>,
+ *   prunedToolCallIds: Set<string>
+ * }}
+ */
+export function computeEffectivePrunedEntryIds(entries, rawPrunedEntryIds) {
+  /** @type {Set<string>} */
+  const effectivePrunedEntryIds = new Set(
+    rawPrunedEntryIds ? normalizeIdList(Array.from(rawPrunedEntryIds)) : []
+  );
+  /** @type {Set<string>} */
+  const prunedToolCallIds = new Set();
+
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return { effectivePrunedEntryIds, prunedToolCallIds };
+  }
+
+  /** @type {Array<{ entryIds: string[], entryIdSet: Set<string>, toolCallIds: string[] }>} */
+  const clusters = [];
+  /** @type {Map<string, { entryIds: string[], entryIdSet: Set<string>, toolCallIds: string[] }>} */
+  const callIdToCluster = new Map();
+
+  for (const entry of entries) {
+    if (!entry || entry.type !== 'message' || !entry.message) continue;
+    const msg = entry.message;
+    if (msg.role === 'assistant') {
+      const callIds = getMessageToolCallIds(msg);
+      if (callIds.length > 0) {
+        const cluster = {
+          entryIds: [entry.id],
+          entryIdSet: new Set([entry.id]),
+          toolCallIds: callIds
+        };
+        clusters.push(cluster);
+        for (const cid of callIds) {
+          callIdToCluster.set(cid, cluster);
+        }
+      }
+    } else if (isToolResultMsg(msg)) {
+      const cid = getToolResultMsgCallId(msg);
+      if (cid && callIdToCluster.has(cid)) {
+        const cluster = callIdToCluster.get(cid);
+        if (!cluster.entryIdSet.has(entry.id)) {
+          cluster.entryIdSet.add(entry.id);
+          cluster.entryIds.push(entry.id);
+        }
+      }
+    }
+  }
+
+  for (const cluster of clusters) {
+    let clusterPruned = false;
+    for (const eid of cluster.entryIds) {
+      if (effectivePrunedEntryIds.has(eid)) {
+        clusterPruned = true;
+        break;
+      }
+    }
+    if (clusterPruned) {
+      for (const eid of cluster.entryIds) {
+        effectivePrunedEntryIds.add(eid);
+      }
+      for (const cid of cluster.toolCallIds) {
+        prunedToolCallIds.add(cid);
+      }
+    }
+  }
+
+  return { effectivePrunedEntryIds, prunedToolCallIds };
+}
+
+/**
+ * Pure context builder along a root-to-leaf branch, applying compaction, atomic tool-cluster
+ * pruning, orphan toolResult suppression, and non-destructive tool-output stubbing.
+ * Never mutates the input entries or stored messages.
+ * @param {Array<SessionEntry>} branch
+ * @param {{ prunedEntryIds?: Set<string> | string[], stubbedToolCallIds?: Set<string> | string[] } | null} [pruneStateOverride]
+ * @returns {{
+ *   messages: Array<Object>,
+ *   entries: Array<SessionEntry>,
+ *   activeEntries: Array<SessionEntry>,
+ *   compactionEntry: CompactionEntry | null,
+ *   pruneState: { prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string>, effectivePrunedEntryIds: Set<string> }
+ * }}
+ */
+export function buildContextFromBranch(branch, pruneStateOverride = null) {
+  const safeBranch = Array.isArray(branch) ? branch : [];
+  const { compactionEntry, activeEntries } = resolveActiveBranchWindow(safeBranch);
+  const basePruneState = pruneStateOverride
+    ? normalizePruneState(pruneStateOverride)
+    : replayContextPruneState(safeBranch);
+  const { effectivePrunedEntryIds, prunedToolCallIds } = computeEffectivePrunedEntryIds(
+    activeEntries,
+    basePruneState.prunedEntryIds
+  );
+
+  /** @type {Array<Object>} */
+  const messages = [];
+
+  if (compactionEntry) {
+    messages.push({
+      role: 'compactionSummary',
+      summary: compactionEntry.summary,
+      ...(compactionEntry.tokensBefore !== undefined
+        ? { tokensBefore: compactionEntry.tokensBefore }
+        : {}),
+      timestamp: compactionEntry.timestamp
+    });
+  }
+
+  /** @type {Set<string>} */
+  const emittedToolCallIds = new Set();
+
+  for (const entry of activeEntries) {
+    if (effectivePrunedEntryIds.has(entry.id)) continue;
+
+    if (entry.type === 'message' && entry.message) {
+      const msg = entry.message;
+      if (msg.role === 'assistant') {
+        for (const cid of getMessageToolCallIds(msg)) {
+          emittedToolCallIds.add(cid);
+        }
+        messages.push(structuredClone(msg));
+      } else if (isToolResultMsg(msg)) {
+        const cid = getToolResultMsgCallId(msg);
+        // Defensive tool-pair invariant: never emit an orphan toolResult whose
+        // matching assistant toolCall was pruned or is absent from emitted messages.
+        if (!cid || prunedToolCallIds.has(cid) || !emittedToolCallIds.has(cid)) {
+          continue;
+        }
+        const cloned = structuredClone(msg);
+        if (basePruneState.stubbedToolCallIds.has(cid)) {
+          const origLen = measureMessageContentLength(cloned.content);
+          cloned.content = formatStubbedToolOutput(origLen);
+        }
+        messages.push(cloned);
+      } else {
+        messages.push(structuredClone(msg));
+      }
+    } else if (entry.type === 'branch_summary') {
+      messages.push({
+        role: 'custom',
+        customType: 'branch_summary',
+        content: entry.summary,
+        display: true,
+        includeInLlm: true,
+        timestamp: entry.timestamp
+      });
+    }
+  }
+
+  return {
+    messages,
+    entries: safeBranch,
+    activeEntries,
+    compactionEntry,
+    pruneState: {
+      prunedEntryIds: new Set(basePruneState.prunedEntryIds),
+      stubbedToolCallIds: new Set(basePruneState.stubbedToolCallIds),
+      effectivePrunedEntryIds: new Set(effectivePrunedEntryIds)
+    }
+  };
 }
 
 /**
@@ -690,68 +1068,86 @@ export class SessionTree {
   }
 
   /**
-   * Build LLM context along the active branch, applying the latest compaction entry
-   * and including branch summaries while skipping label entries.
+   * Replay `context_prune` and `context_restore` custom entries chronologically along
+   * the root-to-leaf branch and return the effective prune/stub ID sets.
    * @param {string | null} [leafId]
-   * @returns {{ messages: Array<Object>, entries: Array<SessionEntry>, compactionEntry: CompactionEntry | null }}
+   * @returns {{ prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string> }}
+   */
+  getContextPruneState(leafId = this.leafId) {
+    return replayContextPruneState(this.getBranch(leafId));
+  }
+
+  /**
+   * Non-destructively prune entries and/or stub toolResult outputs on the active branch
+   * by appending an append-only `context_prune` custom entry.
+   * @param {{ entryIds?: string[], toolCallIds?: string[], reason?: string }} [options]
+   * @returns {{ entry: CustomEntry, state: { prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string> } }}
+   */
+  pruneContext({ entryIds = [], toolCallIds = [], reason = '' } = {}) {
+    const prunedEntryIds = normalizeIdList(entryIds);
+    const stubbedToolCallIds = normalizeIdList(toolCallIds);
+    if (prunedEntryIds.length === 0 && stubbedToolCallIds.length === 0) {
+      throw new Error('pruneContext requires at least one non-empty entryId or toolCallId.');
+    }
+    const cleanedReason = typeof reason === 'string' ? reason.trim() : '';
+    const data = {
+      prunedEntryIds,
+      stubbedToolCallIds,
+      ...(cleanedReason ? { reason: cleanedReason } : {})
+    };
+    const entry = this.appendCustom('context_prune', data);
+    const state = this.getContextPruneState();
+    return { entry, state };
+  }
+
+  /**
+   * Restore previously pruned entries and/or stubbed toolResult outputs on the active branch
+   * by appending an append-only `context_restore` custom entry.
+   * @param {{ restoreAll?: boolean, entryIds?: string[], toolCallIds?: string[] }} [options]
+   * @returns {{ entry: CustomEntry, state: { prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string> } }}
+   */
+  restoreContext({ restoreAll = false, entryIds = [], toolCallIds = [] } = {}) {
+    const flagAll = Boolean(restoreAll);
+    const cleanEntryIds = flagAll ? [] : normalizeIdList(entryIds);
+    const cleanToolCallIds = flagAll ? [] : normalizeIdList(toolCallIds);
+    if (!flagAll && cleanEntryIds.length === 0 && cleanToolCallIds.length === 0) {
+      throw new Error('restoreContext requires restoreAll: true or at least one non-empty entryId or toolCallId.');
+    }
+    const data = flagAll
+      ? { restoreAll: true, entryIds: [], toolCallIds: [] }
+      : { restoreAll: false, entryIds: cleanEntryIds, toolCallIds: cleanToolCallIds };
+    const entry = this.appendCustom('context_restore', data);
+    const state = this.getContextPruneState();
+    return { entry, state };
+  }
+
+  /**
+   * Return the active post-compaction conversation entries (including pruned entries,
+   * unmutated, with their real entry IDs) along the branch ending at `leafId`.
+   * @param {string | null} [leafId]
+   * @returns {Array<SessionEntry>}
+   */
+  getActiveBranchEntries(leafId = this.leafId) {
+    const branch = this.getBranch(leafId);
+    return resolveActiveBranchWindow(branch).activeEntries;
+  }
+
+  /**
+   * Build LLM context along the active branch, applying the latest compaction entry,
+   * atomic tool-cluster pruning, non-destructive tool-output stubbing, and branch summaries
+   * while skipping label and control custom entries.
+   * @param {string | null} [leafId]
+   * @returns {{
+   *   messages: Array<Object>,
+   *   entries: Array<SessionEntry>,
+   *   activeEntries: Array<SessionEntry>,
+   *   compactionEntry: CompactionEntry | null,
+   *   pruneState: { prunedEntryIds: Set<string>, stubbedToolCallIds: Set<string>, effectivePrunedEntryIds: Set<string> }
+   * }}
    */
   buildContext(leafId = this.leafId) {
     const branch = this.getBranch(leafId);
-
-    /** @type {CompactionEntry | null} */
-    let compactionEntry = null;
-    let compactionIdx = -1;
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      if (branch[i].type === 'compaction') {
-        compactionEntry = /** @type {CompactionEntry} */ (branch[i]);
-        compactionIdx = i;
-        break;
-      }
-    }
-
-    /** @type {Array<Object>} */
-    const messages = [];
-    let startIdx = 0;
-
-    if (compactionEntry) {
-      messages.push({
-        role: 'compactionSummary',
-        summary: compactionEntry.summary,
-        ...(compactionEntry.tokensBefore !== undefined
-          ? { tokensBefore: compactionEntry.tokensBefore }
-          : {}),
-        timestamp: compactionEntry.timestamp
-      });
-
-      const keptIdx = compactionEntry.firstKeptEntryId
-        ? branch.findIndex((entry) => entry.id === compactionEntry.firstKeptEntryId)
-        : -1;
-      startIdx = keptIdx >= 0 && keptIdx <= compactionIdx ? keptIdx : compactionIdx + 1;
-    }
-
-    for (let i = startIdx; i < branch.length; i += 1) {
-      const entry = branch[i];
-      if (entry.type === 'label') continue;
-      if (entry.type === 'compaction') continue;
-      if (entry.type === 'message' && entry.message) {
-        messages.push(structuredClone(entry.message));
-      } else if (entry.type === 'branch_summary') {
-        messages.push({
-          role: 'custom',
-          customType: 'branch_summary',
-          content: entry.summary,
-          display: true,
-          includeInLlm: true,
-          timestamp: entry.timestamp
-        });
-      }
-    }
-
-    return {
-      messages,
-      entries: branch,
-      compactionEntry
-    };
+    return buildContextFromBranch(branch);
   }
 
   /**
@@ -921,6 +1317,13 @@ export class SessionTree {
       }
       if (next.type === 'label' && next.targetId && idMap.has(next.targetId)) {
         next.targetId = idMap.get(next.targetId);
+      }
+      if (next.type === 'custom' && next.data && typeof next.data === 'object') {
+        if (next.customType === 'context_prune' && Array.isArray(next.data.prunedEntryIds)) {
+          next.data.prunedEntryIds = next.data.prunedEntryIds.map((id) => idMap.get(id) ?? id);
+        } else if (next.customType === 'context_restore' && Array.isArray(next.data.entryIds)) {
+          next.data.entryIds = next.data.entryIds.map((id) => idMap.get(id) ?? id);
+        }
       }
       return next;
     });

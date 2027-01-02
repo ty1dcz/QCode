@@ -934,7 +934,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
           roundMetrics: wrapUpRoundMetrics,
           meta: wrapUpMeta,
           approxRequestChars: wrapUpApproxChars,
-          toolCount: activeTools.length,
+          toolCount: 0,
           assistantMessage: wrapUpMessage,
           roundError: error,
           roundLimitReason: reason
@@ -977,7 +977,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         roundMetrics: wrapUpRoundMetrics,
         meta: wrapUpMeta,
         approxRequestChars: wrapUpApproxChars,
-        toolCount: activeTools.length,
+        toolCount: 0,
         assistantMessage: wrapUpMessage,
         roundError: error,
         roundLimitReason: reason
@@ -1020,7 +1020,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
         roundMetrics: wrapUpRoundMetrics,
         meta: wrapUpMeta,
         approxRequestChars: wrapUpApproxChars,
-        toolCount: activeTools.length,
+        toolCount: 0,
         assistantMessage: wrapUpMessage,
         roundError: null,
         roundLimitReason: reason
@@ -1065,7 +1065,7 @@ export async function agentLoop(prompts, context, config, signal, emit = () => {
       roundMetrics: wrapUpRoundMetrics,
       meta: wrapUpMeta,
       approxRequestChars: wrapUpApproxChars,
-      toolCount: activeTools.length,
+      toolCount: 0,
       assistantMessage: wrapUpMessage,
       roundError: null,
       roundLimitReason: reason

@@ -620,11 +620,14 @@ export function createSubagentTool({
         }
         try {
           const diffInfo = await worktreeManager.getWorktreeDiff(isolatedWorktree.id);
+          const rawFiles = Array.isArray(diffInfo?.changedFiles)
+            ? diffInfo.changedFiles
+            : (Array.isArray(diffInfo?.files) ? diffInfo.files : []);
           return {
             worktreeId: isolatedWorktree.id,
             worktreeBranch: isolatedWorktree.branch,
             worktreePath: isolatedWorktree.path,
-            changedFiles: Array.isArray(diffInfo?.files) ? diffInfo.files.map((f) => f.path || f) : [],
+            changedFiles: rawFiles.map((f) => (typeof f === 'string' ? f : (f?.path || String(f)))).filter(Boolean),
             diffPreview: typeof diffInfo?.diff === 'string' ? diffInfo.diff.slice(0, 4000) : ''
           };
         } catch {
@@ -635,6 +638,20 @@ export function createSubagentTool({
             changedFiles: [],
             diffPreview: ''
           };
+        }
+      };
+
+      const cleanupEmptyWorktreeOnFailure = async (wtSummary) => {
+        if (!isolatedWorktree || !worktreeManager || typeof worktreeManager.discardWorktree !== 'function') {
+          return false;
+        }
+        const changed = Array.isArray(wtSummary?.changedFiles) ? wtSummary.changedFiles : [];
+        if (changed.length > 0) return false;
+        try {
+          await worktreeManager.discardWorktree(isolatedWorktree.id);
+          return true;
+        } catch {
+          return false;
         }
       };
 
@@ -649,7 +666,10 @@ export function createSubagentTool({
           ? 'aborted'
           : (stopReason === 'error' ? 'error' : 'done');
         const isError = status !== 'done';
-        const wtSummary = await buildWorktreeSummary();
+        let wtSummary = await buildWorktreeSummary();
+        if (isError && wtSummary && (await cleanupEmptyWorktreeOnFailure(wtSummary))) {
+          wtSummary = null;
+        }
 
         let content = finalText
           || (stopReason === 'aborted'

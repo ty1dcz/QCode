@@ -60,13 +60,33 @@ export const SLASH_COMMANDS = Object.freeze([
   { name: 'new', label: '/new', title: '新建对话', desc: '开始一个新的会话' },
   { name: 'compact', label: '/compact', title: '压缩上下文', desc: '压缩早期消息并保留最近对话' },
   { name: 'clear', label: '/clear', title: '清空对话', desc: '重置当前会话记录' },
+  { name: 'export', label: '/export', title: '导出会话', desc: '导出当前会话（支持 /export markdown|html|replay|jsonl）' },
+  { name: 'prompts', label: '/prompts', title: 'Prompt 模板库', desc: '打开参数化提示词与人设模板库' },
+  { name: 'doctor', label: '/doctor', title: '系统诊断', desc: '运行工作台环境、存储与安全自检' },
+  { name: 'arch', label: '/arch', title: '架构依赖图', desc: '查看 ESM 3 层架构依赖图与循环依赖分析' },
+  { name: 'zen', label: '/zen', title: '专注模式', desc: '切换无干扰专注阅读模式 (Ctrl+Shift+Z)' },
   { name: 'tree', label: '/tree', title: '会话树', desc: '打开会话树与分支管理' },
   { name: 'stats', label: '/stats', title: '遥测统计', desc: '查看 TTFT / TPS / 缓存命中仪表盘' },
   { name: 'git', label: '/git', title: 'Git 变更', desc: '打开 Git 状态与差异面板' },
+  { name: 'worktree', label: '/worktree', title: 'Worktrees', desc: '打开 Git Worktree 隔离分支管理' },
+  { name: 'best-of-n', label: '/best-of-n', title: 'Best-of-N', desc: '启动多候选并行对比与差异合并' },
+  { name: 'arena', label: '/arena', title: 'Live Chat Arena', desc: '双模型实时盲测竞技场与 Elo 排行榜' },
+  { name: 'playbooks', label: '/playbooks', title: 'Workflow Playbooks', desc: '多步骤工作流编排与实时宏录制' },
+  { name: 'atlas', label: '/atlas', title: 'Memory Atlas', desc: '长期记忆语义聚类、去重合并与 JSON 备份' },
+  { name: 'notes', label: '/notes', title: '第二大脑知识库', desc: '双链笔记、知识图谱与 SM-2 记忆抽认卡' },
+  { name: 'cards', label: '/cards', title: 'SM-2 抽认卡复习', desc: '直接进入今日到期抽认卡 3D 翻转复习' },
+  { name: 'focus', label: '/focus', title: '专注番茄与白噪音', desc: '番茄钟、6 路动态白噪音、习惯热力图与灵感速记' },
+  { name: 'habits', label: '/habits', title: '习惯打卡热力图', desc: '查看 90 天习惯打卡热力图与连胜记录' },
+  { name: 'council', label: '/council', title: '圆桌智囊团', desc: '多角色多轮辩论、决策智囊与头脑风暴' },
+  { name: 'mindmap', label: '/mindmap', title: '思维导图白板', desc: '交互式 SVG 思维导图（支持导出 SVG / PNG）' },
+  { name: 'voice', label: '/voice', title: '语音与播客模式', desc: '免提语音对话、外语口语陪练与长文朗读' },
+  { name: 'toolbox', label: '/toolbox', title: '生活效率百宝箱', desc: '智能记账预算、世界时钟换算、决策转盘与密码生成' },
+  { name: 'ledger', label: '/ledger', title: '智能记账本', desc: '记录收支、月度预算与分类环形图统计' },
   { name: 'files', label: '/files', title: '文件浏览', desc: '打开工作区文件资源管理器' },
   { name: 'tools', label: '/tools', title: '工具列表', desc: '查看已启用的工具与工具包' },
   { name: 'skills', label: '/skills', title: '技能与上下文', desc: '浏览 SKILL.md 与 AGENTS.md' },
   { name: 'terminal', label: '/terminal', title: '终端抽屉', desc: '切换底部集成终端' },
+  { name: 'demo', label: '/demo', title: 'CS2 Demo', desc: '打开 CS2 Demo 高光与回放工作室' },
   { name: 'settings', label: '/settings', title: '设置', desc: '打开设置（支持 /settings mcp|cdp|runtime|usage|search|automation）' },
   { name: 'help', label: '/help', title: '帮助', desc: '显示可用命令与快捷键说明' },
 ]);
@@ -1132,7 +1152,7 @@ export function initComposer(options = {}) {
       option.role = 'option';
       option.className = isMention
         ? `autocomplete-item mention-item${isActive ? ' is-active is-selected' : ''}`
-        : `autocomplete-item${isActive ? ' is-active is-selected' : ''}`;
+        : `autocomplete-item is-slash${isActive ? ' is-active is-selected' : ''}`;
       option.setAttribute('aria-selected', isActive ? 'true' : 'false');
 
       if (!isMention) {
@@ -1166,7 +1186,7 @@ export function initComposer(options = {}) {
         );
 
         const kindEl = document.createElement('span');
-        kindEl.className = `autocomplete-icon mention-kind is-${kind}`;
+        kindEl.className = `mention-kind is-${kind}`;
         kindEl.textContent = badgeText;
 
         const main = document.createElement('span');
@@ -1987,6 +2007,13 @@ export function initComposer(options = {}) {
   if (form) {
     form.addEventListener('submit', (event) => {
       event.preventDefault();
+      const trimmed = (input?.value || '').trim();
+      const slash = parseSlashCommandInvocation(trimmed);
+      if (slash && SLASH_COMMAND_SET.has(slash.name) && typeof onSlashCommand === 'function' && pendingAttachments.length === 0) {
+        recordPrompt(trimmed);
+        dispatchSlash(slash.name, slash.args, slash.raw);
+        return;
+      }
       if (isStreaming) {
         submitQueue();
       } else {
@@ -2111,6 +2138,7 @@ export function initComposer(options = {}) {
 
   return {
     focus,
+    getValue: () => (inputEl ? inputEl.value : ''),
     setValue,
     insertMention,
     setStreaming,

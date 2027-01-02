@@ -24,6 +24,10 @@ import {
 } from './routes/static-assets.js';
 import { handlePlatformControlRoutes } from './routes/terminal-extensions.js';
 import { handleBestOfNRoutes } from './routes/best-of-n.js';
+import { handleWorkbenchExtrasRoutes } from './routes/workbench-extras.js';
+import { handleArenaRoutes } from './routes/arena.js';
+import { handleComplexFeatureRoutes } from './routes/complex-features.js';
+import { handleLifeOsRoutes } from './routes/life-os.js';
 
 const DEFAULT_PUBLIC_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'public');
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -264,6 +268,10 @@ async function readJsonBody(request, maxBytes = MAX_BODY_BYTES) {
  */
 function sendJson(response, status, data) {
   if (response.writableEnded || response.destroyed) return;
+  if (response.headersSent) {
+    try { response.end(); } catch {}
+    return;
+  }
   response.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'X-Content-Type-Options': 'nosniff',
@@ -380,14 +388,27 @@ export function createAppServer({
       }
       const { pathname } = url;
 
-      // Global DNS-rebinding, CSRF, and Content-Type guard for all mutating `/api/*` requests.
+      // Global DNS-rebinding guard for all `/api/*` requests, plus CSRF & Content-Type guard for mutations.
       const isApiRequest =
         pathname === '/api' ||
         pathname.startsWith('/api/') ||
         rawPath === '/api' ||
         rawPath.startsWith('/api/');
-      if (isApiRequest && upperMethod !== 'GET' && upperMethod !== 'HEAD') {
-        assertLocalMutationAllowed(request, upperMethod, { pathname, rawPath, allowedHostnames });
+      if (isApiRequest) {
+        const hostname = parseHostHeaderHostname(request.headers.host);
+        if (!hostname || !allowedHostnames.has(hostname)) {
+          throw new HttpError(403, 'Forbidden host');
+        }
+        if (upperMethod === 'OPTIONS') {
+          response.writeHead(204, {
+            Allow: 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          return response.end();
+        }
+        if (upperMethod !== 'GET' && upperMethod !== 'HEAD') {
+          assertLocalMutationAllowed(request, upperMethod, { pathname, rawPath, allowedHostnames });
+        }
       }
 
       // --- Health & Tools ---
@@ -413,7 +434,7 @@ export function createAppServer({
 
       if (pathname === '/api/models' && method === 'POST') {
         const body = await readJsonBody(request);
-        /** @type {{ model?: string, thinkingLevel?: string, baseUrl?: string, apiKey?: string, clearApiKey?: boolean, useCurrentKey?: boolean }} */
+        /** @type {{ model?: string, thinkingLevel?: string, baseUrl?: string, apiKey?: string, clearApiKey?: boolean, useCurrentKey?: boolean, apiProtocol?: string }} */
         const patch = {};
         if (body.model !== undefined) {
           const modelName = typeof body.model === 'string' ? body.model.trim() : '';
@@ -445,6 +466,12 @@ export function createAppServer({
             });
           }
           patch.thinkingLevel = level;
+        }
+        if (body.apiProtocol !== undefined) {
+          if (typeof body.apiProtocol !== 'string') {
+            return sendJson(response, 400, { error: 'apiProtocol must be a string' });
+          }
+          patch.apiProtocol = body.apiProtocol;
         }
         const rt = await getRuntime();
         return sendJson(response, 200, rt.updateModelSettings(patch));
@@ -482,6 +509,71 @@ export function createAppServer({
         return;
       }
 
+      if (await handleWorkbenchExtrasRoutes({
+        request,
+        response,
+        url,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
+      }
+
+      if (await handleArenaRoutes({
+        request,
+        response,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        sendEvent,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
+      }
+
+      if (await handleComplexFeatureRoutes({
+        request,
+        response,
+        url,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
+      }
+
+      if (await handleLifeOsRoutes({
+        request,
+        response,
+        url,
+        pathname,
+        rawPath,
+        method,
+        getRuntime,
+        readJsonBody,
+        sendJson,
+        sendEvent,
+        hasTraversalPattern,
+        safeDecodeIdParam,
+      })) {
+        return;
+      }
+
       if (pathname === '/api/models/test' && method === 'POST') {
         const body = await readJsonBody(request);
         const rt = await getRuntime();
@@ -502,6 +594,7 @@ export function createAppServer({
           baseUrl: typeof body.baseUrl === 'string' ? body.baseUrl : '',
           model: typeof body.model === 'string' ? body.model : '',
           apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+          apiProtocol: typeof body.apiProtocol === 'string' ? body.apiProtocol : undefined,
           clearApiKey: body.clearApiKey === true,
           useCurrentKey: body.useCurrentKey === true,
           activate: body.activate === true,
@@ -737,7 +830,7 @@ export function createAppServer({
           if (!abortController.signal.aborted && !emittedError && !error?.emitted) {
             sendEvent(response, {
               type: 'error',
-              message: error?.message || 'Internal server error',
+              message: redactSecrets(error?.message || 'Internal server error'),
             });
           }
         } finally {
@@ -998,6 +1091,9 @@ export function createAppServer({
       // --- Session Tree / Branch / Fork / Compact / Stats / Title ---
       const sessionRoute = matchSessionAction(pathname);
       if (sessionRoute) {
+        if (hasTraversalPattern(rawPath)) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
         const { id, action } = sessionRoute;
         const rt = await getRuntime();
 
@@ -1482,7 +1578,41 @@ export function createAppServer({
         }));
       }
 
+      const hunkApplyMatch = /^\/api\/checkpoints\/([^/]+)\/hunk-apply$/.exec(pathname);
+      if (hunkApplyMatch && method === 'POST') {
+        if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/checkpoints/')) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        const checkpointId = safeDecodeIdParam(hunkApplyMatch[1], 'checkpoint id');
+        const body = await readJsonBody(request);
+        if (typeof body.relPath !== 'string' || !body.relPath.trim()) {
+          return sendJson(response, 400, { error: 'relPath must be a non-empty string' });
+        }
+        const hunkIndex = Number(body.hunkIndex);
+        if (!Number.isInteger(hunkIndex) || hunkIndex < 0) {
+          return sendJson(response, 400, { error: 'hunkIndex must be a non-negative integer' });
+        }
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.applyCheckpointHunk({
+          checkpointId,
+          relPath: body.relPath,
+          hunkIndex,
+        }));
+      }
+
       const checkpointDetailMatch = /^\/api\/checkpoints\/([^/]+)$/.exec(pathname);
+      if ((checkpointDetailMatch || rawPath.startsWith('/api/checkpoints/')) && method === 'DELETE') {
+        if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/checkpoints/')) {
+          return sendJson(response, 403, { error: 'Forbidden' });
+        }
+        if (!checkpointDetailMatch) {
+          return sendJson(response, 404, { error: 'Not found' });
+        }
+        const checkpointId = safeDecodeIdParam(checkpointDetailMatch[1], 'checkpoint id');
+        const rt = await getRuntime();
+        return sendJson(response, 200, await rt.deleteCheckpoint(checkpointId));
+      }
+
       if ((checkpointDetailMatch || rawPath.startsWith('/api/checkpoints/')) && method === 'GET') {
         if (hasTraversalPattern(rawPath) || !rawPath.startsWith('/api/checkpoints/')) {
           return sendJson(response, 403, { error: 'Forbidden' });
@@ -1916,18 +2046,18 @@ export function createAppServer({
       }
 
       // --- Hardened Static Assets ---
-      if (method === 'GET' && !pathname.startsWith('/api/')) {
+      if ((upperMethod === 'GET' || upperMethod === 'HEAD') && !pathname.startsWith('/api/')) {
         return await serveStaticAsset(request, response, rawPath, resolvedPublicDir, sendJson);
       }
 
       return sendJson(response, 404, { error: 'Not found' });
     } catch (error) {
       if (error instanceof HttpError) {
-        return sendJson(response, error.status, { error: error.message });
+        return sendJson(response, error.status, { error: redactSecrets(error.message) });
       }
       if (typeof error?.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 600) {
         return sendJson(response, error.statusCode, {
-          error: error.message || 'Request failed',
+          error: redactSecrets(error.message || 'Request failed'),
           ...(error.code ? { code: error.code } : {}),
         });
       }
@@ -1970,7 +2100,7 @@ export function createAppServer({
     if (runtimeResult.status === 'rejected') throw runtimeResult.reason;
   }
 
-  return { server, runtime: activeRuntime, close };
+  return { server, runtime: activeRuntime, getRuntime, close };
 }
 
 function isMainModule() {

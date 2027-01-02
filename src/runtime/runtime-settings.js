@@ -6,6 +6,7 @@ import { openSecret } from './secret-box.js';
 import { redactSecrets } from './redaction-trace.js';
 
 export const VALID_THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+export const VALID_API_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
 export const META_MODEL_SETTINGS_KEY = 'model_settings';
 export const META_MODEL_PROFILES_KEY = 'model_profiles';
 export const META_PERMISSION_MODE_KEY = 'permission_mode';
@@ -69,12 +70,26 @@ export function maskApiKey(key) {
   return `${k.slice(0, 3)}***${k.slice(-4)}`;
 }
 
+export function normalizeOptionalApiProtocol(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!normalized) return '';
+  if (!VALID_API_PROTOCOLS.has(normalized)) {
+    const err = new Error('apiProtocol must be "chat_completions", "responses", "anthropic_messages", or "gemini_native".');
+    err.statusCode = 400;
+    err.code = 'INVALID_API_PROTOCOL_SETTING';
+    throw err;
+  }
+  return normalized;
+}
+
 export function sanitizeProfilePublic(profile) {
   return {
     id: profile.id,
     name: profile.name,
     baseUrl: profile.baseUrl,
     model: profile.model,
+    apiProtocol: profile.apiProtocol || '',
     hasApiKey: Boolean(profile.apiKey),
     apiKeyMasked: maskApiKey(profile.apiKey),
     createdAt: profile.createdAt,
@@ -487,13 +502,12 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     nextDeferred = patch.deferredToolsEnabled;
   }
 
-  const VALID_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
-  const currentApiProtocol = VALID_PROTOCOLS.has(currentSettings.apiProtocol)
+  const currentApiProtocol = VALID_API_PROTOCOLS.has(currentSettings.apiProtocol)
     ? currentSettings.apiProtocol
     : 'chat_completions';
   let nextApiProtocol = currentApiProtocol;
   if (patch.apiProtocol !== undefined) {
-    if (!VALID_PROTOCOLS.has(patch.apiProtocol)) {
+    if (!VALID_API_PROTOCOLS.has(patch.apiProtocol)) {
       const err = new Error('apiProtocol must be "chat_completions", "responses", "anthropic_messages", or "gemini_native".');
       err.statusCode = 400;
       err.code = 'INVALID_API_PROTOCOL_SETTING';
@@ -528,23 +542,36 @@ export function applyRuntimeSettingsPatch(currentSettings, patch = {}) {
     nextRouting = sanitizeRouting({ ...currentRouting, ...(patch.modelRouting && typeof patch.modelRouting === 'object' ? patch.modelRouting : {}) });
   }
 
-  // Optional Docker sandbox config
+  // Optional Docker sandbox config (preserves optional memoryLimit & pidsLimit when configured)
   const sanitizeDocker = (raw) => {
     const src = raw && typeof raw === 'object' ? raw : {};
     const img = typeof src.image === 'string' && /^[a-zA-Z0-9._/:@-]{1,128}$/.test(src.image.trim())
       ? src.image.trim()
       : 'node:22-slim';
-    return {
+    const out = {
       enabled: Boolean(src.enabled),
       image: img,
       networkDisabled: src.networkDisabled !== false,
       readOnlyRoot: src.readOnlyRoot === true
     };
+    if (typeof src.memoryLimit === 'string' && /^\d+[mgk]$/i.test(src.memoryLimit.trim())) {
+      out.memoryLimit = src.memoryLimit.trim();
+    }
+    if (src.pidsLimit !== undefined && src.pidsLimit !== null && src.pidsLimit !== '') {
+      const pids = Number(src.pidsLimit);
+      if (Number.isFinite(pids) && pids >= 16) {
+        out.pidsLimit = Math.min(1024, Math.floor(pids));
+      }
+    }
+    return out;
   };
   const currentDocker = sanitizeDocker(currentSettings.dockerSandbox);
   let nextDocker = currentDocker;
   if (patch.dockerSandbox !== undefined) {
-    nextDocker = sanitizeDocker({ ...currentDocker, ...(patch.dockerSandbox && typeof patch.dockerSandbox === 'object' ? patch.dockerSandbox : {}) });
+    nextDocker = sanitizeDocker({
+      ...currentDocker,
+      ...(patch.dockerSandbox && typeof patch.dockerSandbox === 'object' ? patch.dockerSandbox : {})
+    });
   }
 
   return {
@@ -569,6 +596,7 @@ export function parsePersistedModelProfiles(savedProfiles) {
       name: String(p.name || `${p.model}`).trim().slice(0, 80),
       baseUrl: p.baseUrl,
       model: p.model,
+      apiProtocol: typeof p.apiProtocol === 'string' && VALID_API_PROTOCOLS.has(p.apiProtocol) ? p.apiProtocol : '',
       apiKey: typeof p.apiKey === 'string' ? openSecret(p.apiKey) : '',
       createdAt: p.createdAt || new Date().toISOString(),
       updatedAt: p.updatedAt || new Date().toISOString(),
@@ -614,15 +642,49 @@ export function buildModelProfileRecord({
     }
   }
 
+  const apiProtocol = input.apiProtocol !== undefined
+    ? normalizeOptionalApiProtocol(input.apiProtocol)
+    : (existingProfile?.apiProtocol || '');
+
   return {
     id: existingProfile ? existingProfile.id : `mp_${randomUUID().slice(0, 8)}`,
     name,
     baseUrl,
     model,
+    apiProtocol,
     apiKey,
     createdAt: existingProfile ? existingProfile.createdAt : now,
     updatedAt: now,
   };
+}
+
+async function readBoundedResponseText(resp, maxBytes = 256 * 1024) {
+  if (!resp?.body || typeof resp.body.getReader !== 'function') {
+    const raw = await resp.text();
+    return raw.length > maxBytes ? raw.slice(0, maxBytes) : raw;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      total += value.byteLength;
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 /**
@@ -640,6 +702,22 @@ export async function probeModelConnection({
   const targetBaseUrl = baseUrl !== undefined && String(baseUrl).trim()
     ? normalizeBaseUrl(baseUrl)
     : currentBaseUrl;
+
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(targetBaseUrl);
+  } catch {
+    const err = new Error('Base URL must be a valid http:// or https:// URL.');
+    err.statusCode = 400;
+    err.code = 'INVALID_BASE_URL';
+    throw err;
+  }
+  if (isBlockedSearxngHost(parsedTarget.hostname)) {
+    const err = new Error(`Model endpoint host is blocked for security: ${parsedTarget.hostname}`);
+    err.statusCode = 400;
+    err.code = 'BLOCKED_HOST';
+    throw err;
+  }
 
   let effectiveKey = '';
   if (typeof apiKey === 'string' && apiKey.trim()) {
@@ -660,10 +738,11 @@ export async function probeModelConnection({
       headers: {
         ...(effectiveKey ? { Authorization: `Bearer ${effectiveKey}` } : {}),
       },
+      redirect: 'error',
       signal: controller.signal,
     });
     const latencyMs = Date.now() - startedAt;
-    const text = await resp.text();
+    const text = await readBoundedResponseText(resp, 256 * 1024);
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { /* ignore */ }
     if (!resp.ok) {

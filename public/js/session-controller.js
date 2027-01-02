@@ -17,6 +17,24 @@ export function initSessionController({
   formatHelpMarkdown,
   openInspectorTab,
   ensureCsDemoMounted,
+  onOpenWorktrees,
+  onOpenBestOfN,
+  onOpenChatArena,
+  onOpenPlaybooks,
+  onOpenMemoryAtlas,
+  onOpenKnowledge,
+  onOpenLifeHub,
+  onOpenRoundtable,
+  onOpenMindMap,
+  onOpenVoiceStudio,
+  onOpenToolbox,
+  onAssistantAutoSpeak,
+  onRecordPlaybookStep,
+  onOpenPrompts,
+  onOpenDoctor,
+  onOpenArchGraph,
+  onToggleZen,
+  onTurnCompleteSound,
   getWorkModeSeq,
   closeAgentModal,
   closePermissionPopover,
@@ -80,6 +98,33 @@ export function initSessionController({
     }
   }
 
+  async function handleApplyCheckpointHunk({ checkpointId, relPath, hunkIndex }) {
+    const { sidebar } = getModules();
+    try {
+      const res = await api.applyCheckpointHunk(checkpointId, { relPath, hunkIndex });
+      const lines = Number(res?.linesApplied) || 0;
+      const drift = Number(res?.drift) || 0;
+      const driftNote = drift ? `（偏移 ${drift > 0 ? `+${drift}` : drift} 行）` : '';
+      showToast(
+        `已重做块 #${Number(hunkIndex) + 1}：${relPath}${lines ? `（${lines} 行）` : ''}${driftNote}`,
+        'success',
+        2400
+      );
+      api.getGitOverview().then((git) => {
+        if (git) setState({ git });
+      }).catch(() => {});
+      sidebar?.markExplorerDirty?.();
+      return res;
+    } catch (err) {
+      const isMismatch = err?.status === 409 || err?.code === 'HUNK_MISMATCH';
+      const msg = isMismatch
+        ? `该代码块内容已变动，无法安全重做（${err?.message || 'HUNK_MISMATCH'}）`
+        : `重做代码块失败：${err?.message || '未知错误'}`;
+      showToast(msg, isMismatch ? 'warning' : 'error', 3600);
+      throw err;
+    }
+  }
+
   function hydrateSessionPendingCards(sessionId, workData, permData) {
     const { chat } = getModules();
     const isChat = getState('sessionMode') === 'chat';
@@ -91,11 +136,12 @@ export function initSessionController({
     chat?.hydratePendingCards?.({ latestPlan, pendingApprovals });
   }
 
-  async function refreshPostTurnData(sessionId) {
-    const { inspector, sidebar } = getModules();
+  async function refreshPostTurnData(sessionId, { includeHistory = true } = {}) {
+    const { chat, inspector, sidebar } = getModules();
     const myWorkSeq = getWorkModeSeq();
-    const [sessionsRes, treeRes, statsRes, gitRes, workRes, procRes] = await Promise.allSettled([
+    const [sessionsRes, historyRes, treeRes, statsRes, gitRes, workRes, procRes] = await Promise.allSettled([
       api.listSessions(),
+      includeHistory ? api.getHistory(sessionId) : Promise.resolve(null),
       api.getTree(sessionId),
       api.getSessionStats(sessionId),
       api.getGitOverview(),
@@ -103,6 +149,19 @@ export function initSessionController({
       api.listProcesses(),
     ]);
     const isSameSession = sessionId === getState('sessionId');
+
+    if (includeHistory && isSameSession && !getState('isStreaming') && historyRes.status === 'fulfilled' && historyRes.value) {
+      const historyPayload = historyRes.value;
+      const freshHistory = Array.isArray(historyPayload?.history)
+        ? historyPayload.history
+        : Array.isArray(historyPayload)
+          ? historyPayload
+          : null;
+      if (freshHistory) {
+        setState({ history: freshHistory });
+        chat?.syncEntryIdsFromHistory?.(freshHistory);
+      }
+    }
 
     if (sessionsRes.status === 'fulfilled') {
       const sessions = normalizeSessionsPayload(sessionsRes.value);
@@ -217,10 +276,10 @@ export function initSessionController({
     }
   }
 
-  async function loadSession(nextSessionId, { showStatus = true, skipWorkspaceSync = false } = {}) {
+  async function loadSession(nextSessionId, { showStatus = true, skipWorkspaceSync = false, keepModalOpen = false } = {}) {
     const { chat, composer, inspector } = getModules();
     if (!nextSessionId) return;
-    closeAgentModal();
+    if (!keepModalOpen) closeAgentModal();
     closePermissionPopover();
     const myLoadSeq = ++loadSessionSeq;
     const wasStreaming = Boolean(getState('isStreaming'));
@@ -373,7 +432,7 @@ export function initSessionController({
       if (!opts?.quiet) {
         showToast(`已创建${createdLabel}`, 'success');
       }
-      await refreshPostTurnData(nextId);
+      await refreshPostTurnData(nextId, { includeHistory: false });
       return nextId;
     } catch (err) {
       composer?.setStatus(`新建${modeLabel}失败`);
@@ -540,22 +599,29 @@ export function initSessionController({
     }
   }
 
-  async function handleBranch(leafId) {
+  async function handleBranch(leafId, { openTree = true, silent = false } = {}) {
     const { inspector } = getModules();
     const sessionId = getState('sessionId');
-    if (!sessionId || !leafId) return;
+    if (!sessionId || (leafId !== null && !leafId)) return false;
     if (getState('isStreaming')) {
       showToast('请先停止当前生成后再切换分支', 'warning');
-      return;
+      return false;
     }
     try {
       await api.branchSession(sessionId, leafId);
-      showToast('已切换分支', 'success');
+      if (!silent) showToast('已切换分支', 'success');
       await loadSession(sessionId, { showStatus: false, skipWorkspaceSync: true });
-      openInspectorTab('tree');
-      inspector?.refreshTree();
+      if (openTree) {
+        const wasTreeTab = getState('rightTab') === 'tree';
+        openInspectorTab('tree');
+        if (!wasTreeTab) {
+          inspector?.refreshTree();
+        }
+      }
+      return true;
     } catch (err) {
-      showToast(`切换分支失败：${err.message}`, 'error');
+      if (!silent) showToast(`切换分支失败：${err.message}`, 'error');
+      throw err;
     }
   }
 
@@ -614,9 +680,12 @@ export function initSessionController({
       }
       showToast('已分叉创建新会话', 'success');
       await sidebar?.refreshSessions();
+      const wasTreeTab = getState('rightTab') === 'tree';
       await loadSession(newSessionId, { showStatus: false });
       openInspectorTab('tree');
-      inspector?.refreshTree();
+      if (!wasTreeTab) {
+        inspector?.refreshTree();
+      }
     } catch (err) {
       showToast(`分叉失败：${err.message}`, 'error');
     }
@@ -978,6 +1047,10 @@ export function initSessionController({
       }
     }
 
+    if (text) {
+      onRecordPlaybookStep?.({ type: 'prompt', text });
+    }
+
     if (getState('isStreaming')) {
       await handleQueue(text, safeAttachments);
       return;
@@ -1026,6 +1099,18 @@ export function initSessionController({
         if (!lastDoneLimitReason) {
           composer?.setStatus('就绪');
         }
+        onTurnCompleteSound?.('done');
+        if (typeof onAssistantAutoSpeak === 'function') {
+          const hist = getState('history');
+          if (Array.isArray(hist)) {
+            for (let i = hist.length - 1; i >= 0; i -= 1) {
+              if (hist[i]?.role === 'assistant' && hist[i]?.content) {
+                onAssistantAutoSpeak(String(hist[i].content));
+                break;
+              }
+            }
+          }
+        }
       }
     } catch (err) {
       if (err?.name === 'AbortError') {
@@ -1039,6 +1124,7 @@ export function initSessionController({
         chat?.finishStream({ aborted: true });
         composer?.setStatus(`出错：${err?.message || '请求失败'}`);
         showToast(`发送失败：${err?.message || '请求失败'}`, 'error');
+        onTurnCompleteSound?.('error');
       }
     } finally {
       if (activeController === controller) {
@@ -1133,6 +1219,7 @@ export function initSessionController({
         handleNewSession();
         return true;
       case '/compact':
+        onRecordPlaybookStep?.({ type: 'slash', text: '/compact' });
         handleCompactSession();
         return true;
       case '/clear':
@@ -1172,10 +1259,83 @@ export function initSessionController({
         openInspectorTab('cs-demo');
         ensureCsDemoMounted();
         return true;
+      case '/worktree':
+      case '/worktrees':
+        onOpenWorktrees?.();
+        return true;
+      case '/best-of-n':
+      case '/bon':
+        onOpenBestOfN?.();
+        return true;
+      case '/arena':
+        onOpenChatArena?.();
+        return true;
+      case '/playbooks':
+      case '/playbook':
+      case '/macro':
+        onOpenPlaybooks?.();
+        return true;
+      case '/atlas':
+      case '/memory-atlas':
+        onOpenMemoryAtlas?.();
+        return true;
+      case '/notes':
+      case '/kb':
+        onOpenKnowledge?.({ tab: 'notes' });
+        return true;
+      case '/cards':
+      case '/flashcards':
+        onOpenKnowledge?.({ tab: 'cards' });
+        return true;
+      case '/focus':
+      case '/pomodoro':
+      case '/life':
+        onOpenLifeHub?.({ tab: 'focus' });
+        return true;
+      case '/habits':
+        onOpenLifeHub?.({ tab: 'habits' });
+        return true;
+      case '/captures':
+        onOpenLifeHub?.({ tab: 'captures' });
+        return true;
+      case '/council':
+      case '/debate':
+      case '/roundtable':
+        onOpenRoundtable?.({ topic: args || '' });
+        return true;
+      case '/mindmap':
+        onOpenMindMap?.();
+        return true;
+      case '/voice':
+      case '/speak':
+        onOpenVoiceStudio?.();
+        return true;
+      case '/toolbox':
+      case '/ledger':
+        onOpenToolbox?.({ tab: cmd === '/ledger' ? 'ledger' : 'ledger' });
+        return true;
+      case '/prompts':
+      case '/prompt':
+        onOpenPrompts?.();
+        return true;
+      case '/doctor':
+        onRecordPlaybookStep?.({ type: 'slash', text: '/doctor' });
+        onOpenDoctor?.();
+        return true;
+      case '/arch':
+        onOpenArchGraph?.();
+        return true;
+      case '/zen':
+        onToggleZen?.();
+        return true;
       case '/export': {
         const sid = getState('sessionId');
         const fmtRaw = String(args || 'markdown').trim().toLowerCase();
-        const format = fmtRaw === 'html' ? 'html' : (fmtRaw === 'jsonl' || fmtRaw === 'codex' ? 'jsonl' : 'markdown');
+        const format = fmtRaw === 'replay'
+          ? 'replay'
+          : fmtRaw === 'html'
+            ? 'html'
+            : (fmtRaw === 'jsonl' || fmtRaw === 'codex' ? 'jsonl' : 'markdown');
         if (sid) {
           const href = api.getExportSessionUrl(sid, { format, download: true });
           const link = document.createElement('a');
@@ -1204,21 +1364,33 @@ export function initSessionController({
     }
   }
 
-  async function handleEditUserMessage({ entryId, parentId, text } = {}) {
+  async function handleEditUserMessage({ entryId, parentId, text, attachments = [] } = {}) {
     const cleanText = String(text ?? '').trim();
-    if (!cleanText || getState('isStreaming')) return;
+    const safeAttachments = Array.isArray(attachments) ? attachments : [];
+    if ((!cleanText && safeAttachments.length === 0) || getState('isStreaming')) return;
     const sessionId = getState('sessionId');
     if (!sessionId) return;
     let targetParent = parentId ?? null;
     if (entryId && targetParent === null) {
-      const tree = getState('tree');
-      const entries = Array.isArray(tree?.entries) ? tree.entries : [];
-      const found = entries.find((e) => e && e.id === entryId);
+      let tree = getState('tree');
+      let entries = Array.isArray(tree?.entries) ? tree.entries : [];
+      let found = entries.find((e) => e && e.id === entryId);
+      if (!found) {
+        try {
+          tree = await api.getTree(sessionId);
+          if (tree) setState({ tree, leafId: tree.leafId || null });
+          entries = Array.isArray(tree?.entries) ? tree.entries : [];
+          found = entries.find((e) => e && e.id === entryId);
+        } catch {
+          // Proceed with null root if tree lookup fails.
+        }
+      }
       if (found) targetParent = found.parentId ?? null;
     }
     try {
-      await handleBranch(targetParent);
-      await handleSend(cleanText);
+      const ok = await handleBranch(targetParent, { openTree: false, silent: true });
+      if (!ok) return;
+      await handleSend(cleanText, safeAttachments);
     } catch (err) {
       showToast(`编辑重发失败：${err?.message || '未知错误'}`, 'error');
     }
@@ -1228,8 +1400,21 @@ export function initSessionController({
     if (!assistantEntryId || getState('isStreaming')) return;
     const sessionId = getState('sessionId');
     if (!sessionId) return;
-    const history = Array.isArray(getState('history')) ? getState('history') : [];
-    const idx = history.findIndex((m) => m && (m.entryId === assistantEntryId || m.id === assistantEntryId));
+    let history = Array.isArray(getState('history')) ? getState('history') : [];
+    let idx = history.findIndex((m) => m && (m.entryId === assistantEntryId || m.id === assistantEntryId));
+    if (idx < 0) {
+      try {
+        const fresh = await api.getHistory(sessionId);
+        const freshHistory = Array.isArray(fresh?.history) ? fresh.history : (Array.isArray(fresh) ? fresh : []);
+        if (freshHistory.length > 0 && sessionId === getState('sessionId')) {
+          history = freshHistory;
+          setState({ history: freshHistory });
+          idx = history.findIndex((m) => m && (m.entryId === assistantEntryId || m.id === assistantEntryId));
+        }
+      } catch {
+        // Ignore refresh error; handled below.
+      }
+    }
     if (idx < 0) return;
     let userMsg = null;
     for (let i = idx - 1; i >= 0; i -= 1) {
@@ -1243,20 +1428,66 @@ export function initSessionController({
       return;
     }
     const userText = String(userMsg.content || '').trim();
-    if (!userText) return;
+    const userAttachments = Array.isArray(userMsg.attachments) ? userMsg.attachments : [];
+    if (!userText && userAttachments.length === 0) return;
     let parentId = userMsg.parentId ?? null;
     if (parentId === null && userMsg.entryId) {
-      const tree = getState('tree');
-      const entries = Array.isArray(tree?.entries) ? tree.entries : [];
-      const found = entries.find((e) => e && e.id === userMsg.entryId);
+      let tree = getState('tree');
+      let entries = Array.isArray(tree?.entries) ? tree.entries : [];
+      let found = entries.find((e) => e && e.id === userMsg.entryId);
+      if (!found) {
+        try {
+          tree = await api.getTree(sessionId);
+          if (tree) setState({ tree, leafId: tree.leafId || null });
+          entries = Array.isArray(tree?.entries) ? tree.entries : [];
+          found = entries.find((e) => e && e.id === userMsg.entryId);
+        } catch {
+          // Proceed with null root.
+        }
+      }
       if (found) parentId = found.parentId ?? null;
     }
     try {
-      await handleBranch(parentId);
-      await handleSend(userText, Array.isArray(userMsg.attachments) ? userMsg.attachments : []);
+      const ok = await handleBranch(parentId, { openTree: false, silent: true });
+      if (!ok) return;
+      await handleSend(userText, userAttachments);
     } catch (err) {
       showToast(`重新生成失败：${err?.message || '未知错误'}`, 'error');
     }
+  }
+
+  async function handleRetryLastError() {
+    if (getState('isStreaming')) return;
+    const history = Array.isArray(getState('history')) ? getState('history') : [];
+    let lastUser = null;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i]?.role === 'user') {
+        lastUser = history[i];
+        break;
+      }
+    }
+    if (!lastUser) {
+      showToast('没有可重试的上一条提问', 'warning');
+      return;
+    }
+    const userText = String(lastUser.content || '').trim();
+    const userAttachments = Array.isArray(lastUser.attachments) ? lastUser.attachments : [];
+    if (!userText && userAttachments.length === 0) return;
+    if (lastUser.entryId) {
+      let parentId = lastUser.parentId ?? null;
+      if (parentId === null) {
+        const tree = getState('tree');
+        const entries = Array.isArray(tree?.entries) ? tree.entries : [];
+        const found = entries.find((e) => e && e.id === lastUser.entryId);
+        if (found) parentId = found.parentId ?? null;
+      }
+      try {
+        await handleBranch(parentId, { openTree: false, silent: true });
+      } catch {
+        // If branch fails (e.g. failed turn wasn't persisted), fall through and send directly.
+      }
+    }
+    await handleSend(userText, userAttachments);
   }
 
   return {
@@ -1273,8 +1504,10 @@ export function initSessionController({
     handleRenameSession,
     handleEditUserMessage,
     handleRegenerateAssistant,
+    handleRetryLastError,
     handleRollbackCheckpoint,
     handleRevertCheckpointHunk,
+    handleApplyCheckpointHunk,
     handleQueue,
     handleSwitchQueueMode,
     handleSteer,

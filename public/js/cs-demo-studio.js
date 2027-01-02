@@ -5,6 +5,7 @@
 import { showToast } from './state.js';
 import { resumeCsDemoJob, clearCsDemoJobs } from './api.js';
 import { mountCsReplayViewer } from './cs-replay-viewer.js';
+import { renderMarkdown } from './markdown.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const API_BASE = '/api/cs-demo';
@@ -968,6 +969,9 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       showToast(`已生成竖屏版本：${data.fileName}`, 'success', 2600);
+      if (data?.fileName) {
+        state.activeOutputName = data.fileName;
+      }
       await loadOutputs?.();
     } catch (err) {
       showToast(`9:16 转换失败：${err?.message || '未知错误'}`, 'error');
@@ -1568,6 +1572,18 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   }
 
   let activeReplayHandle = null;
+
+  function teardownReplayAndCoach() {
+    if (activeReplayHandle) {
+      try { activeReplayHandle.destroy(); } catch {}
+      activeReplayHandle = null;
+    }
+    replaySlot.replaceChildren();
+    replay2dBtn.textContent = '2D 战术回放';
+    coachSlot.replaceChildren();
+    coachReportBtn.textContent = 'AI 教练复盘';
+  }
+
   replay2dBtn.addEventListener('click', async () => {
     if (!state.demoPath) return;
     if (activeReplayHandle) {
@@ -1578,31 +1594,102 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
       return;
     }
     const firstClip = state.highlights.find((c) => state.selectedClipIds.has(c.id)) || state.highlights[0] || null;
-    replay2dBtn.disabled = true;
-    replay2dBtn.textContent = '加载回放...';
-    try {
+    const loadRoundReplay = async (roundNum, clipBounds = null) => {
       const res = await fetch(`${API_BASE}/replay-data`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           demoPath: state.demoPath,
-          roundNum: firstClip?.roundNum || 1,
-          ...(firstClip?.startTick && firstClip?.endTick
-            ? { startTick: firstClip.startTick, endTick: firstClip.endTick }
+          roundNum,
+          ...(clipBounds?.startTick && clipBounds?.endTick
+            ? { startTick: clipBounds.startTick, endTick: clipBounds.endTick }
             : {}),
         }),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      return data?.replayData || null;
+    };
+
+    const mountRound = async (roundNum, clipBounds = null) => {
+      const replayData = await loadRoundReplay(roundNum, clipBounds);
+      if (activeReplayHandle) {
+        try { activeReplayHandle.destroy(); } catch {}
+        activeReplayHandle = null;
+      }
+      if (!replayData || !Array.isArray(replayData.frames) || !replayData.frames.length) {
+        replaySlot.replaceChildren();
+        replay2dBtn.textContent = '2D 战术回放';
+        showToast(`第 ${roundNum} 回合暂无可用的 2D 回放帧数据`, 'warning', 2600);
+        return false;
+      }
+      const wrapper = el('div', 'cs-replay-shell');
+      const totalRounds = Number(state.analyzed?.match?.rounds || state.analyzed?.rounds?.length || 0);
+      const roundSet = new Set();
+      if (totalRounds > 0) {
+        for (let r = 1; r <= Math.min(totalRounds, 60); r += 1) roundSet.add(r);
+      }
+      for (const h of state.highlights || []) {
+        if (Number(h?.roundNum) > 0) roundSet.add(Number(h.roundNum));
+      }
+      roundSet.add(roundNum);
+      const sortedRounds = Array.from(roundSet).sort((a, b) => a - b);
+
+      if (sortedRounds.length > 1) {
+        const bar = el('div', 'cs-replay-roundbar');
+        const lbl = el('span', 'cs-replay-roundbar-label', '回合');
+        const sel = document.createElement('select');
+        sel.className = 'csd-select cs-replay-round-select';
+        for (const r of sortedRounds) {
+          const opt = document.createElement('option');
+          opt.value = String(r);
+          opt.textContent = `Round ${r}`;
+          if (r === roundNum) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        sel.addEventListener('change', async () => {
+          const targetRound = Number(sel.value) || 1;
+          sel.disabled = true;
+          try {
+            await mountRound(targetRound, null);
+          } catch (err) {
+            showToast(`切换回合失败：${err?.message || '未知错误'}`, 'error');
+            sel.disabled = false;
+          }
+        });
+        bar.append(lbl, sel);
+        wrapper.appendChild(bar);
+      }
+
+      const viewerHost = el('div', 'cs-replay-host');
+      wrapper.appendChild(viewerHost);
+      replaySlot.replaceChildren(wrapper);
+
       activeReplayHandle = mountCsReplayViewer({
-        hostEl: replaySlot,
-        replayData: data.replayData,
-        onSelectClipRange: ({ roundNum, startTick, endTick }) => {
-          showToast(`已标记 R${roundNum} 区间 (tick ${startTick}-${endTick})`, 'success', 2200);
-          onAskAgent?.(`请基于当前 Demo (${state.demoPath}) 的第 ${roundNum} 回合（tick ${startTick} 到 ${endTick}）生成高光剪辑方案。`);
+        hostEl: viewerHost,
+        replayData,
+        onSelectRound: (targetRound) => {
+          void mountRound(targetRound, null);
+        },
+        onSelectClipRange: ({ roundNum: rn, startTick, endTick }) => {
+          showToast(`已标记 R${rn} 区间 (tick ${startTick}-${endTick})`, 'success', 2200);
+          onAskAgent?.(`请基于当前 Demo (${state.demoPath}) 的第 ${rn} 回合（tick ${startTick} 到 ${endTick}）生成高光剪辑方案。`);
         },
       });
+      if (!activeReplayHandle) {
+        replaySlot.replaceChildren();
+        replay2dBtn.textContent = '2D 战术回放';
+        showToast('回放数据为空，无法初始化 2D 视图', 'warning', 2400);
+        return false;
+      }
       replay2dBtn.textContent = '关闭 2D 回放';
+      return true;
+    };
+
+    replay2dBtn.disabled = true;
+    replay2dBtn.textContent = '加载回放...';
+    try {
+      await mountRound(firstClip?.roundNum || 1, firstClip);
     } catch (err) {
       showToast(`加载 2D 回放失败：${err?.message || '未知错误'}`, 'error');
       replay2dBtn.textContent = '2D 战术回放';
@@ -1632,7 +1719,32 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       const panel = el('div', 'cs-coach-panel');
-      panel.textContent = data?.report?.markdown || '暂无复盘数据';
+      const coachHead = el('div', 'cs-coach-head');
+      coachHead.appendChild(el('span', 'cs-coach-title', 'AI 教练复盘报告'));
+      const htmlContent = typeof data?.report?.html === 'string' && data.report.html.trim()
+        ? data.report.html
+        : '';
+      if (htmlContent) {
+        const exportHtmlBtn = el('button', 'csd-btn csd-btn-sm cs-coach-export-btn');
+        exportHtmlBtn.type = 'button';
+        exportHtmlBtn.append(ICONS.download(11), el('span', '', '导出 HTML'));
+        exportHtmlBtn.addEventListener('click', () => {
+          const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+          const blobUrl = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = blobUrl;
+          const safeBase = (state.selectedPlayerName || 'match').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 32);
+          link.download = `cs2-coach-${safeBase}.html`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+        });
+        coachHead.appendChild(exportHtmlBtn);
+      }
+      const mdHost = el('div', 'cs-coach-markdown assistant-content');
+      mdHost.innerHTML = renderMarkdown(data?.report?.markdown || '暂无复盘数据');
+      panel.append(coachHead, mdHost);
       coachSlot.replaceChildren(panel);
       coachReportBtn.textContent = '收起教练复盘';
       showToast('AI 教练复盘已生成', 'success', 1800);
@@ -3202,6 +3314,7 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
   outputsRefreshBtn.addEventListener('click', () => loadOutputs());
 
   function resetDemoViewState(nextPath) {
+    teardownReplayAndCoach();
     analyzeSeq += 1;
     highlightsSeq += 1;
     planSeq += 1;
@@ -3532,6 +3645,7 @@ export function initCsDemoStudio({ container, onAskAgent } = {}) {
 
   function destroy() {
     destroyed = true;
+    teardownReplayAndCoach();
     stopPolling();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     videoEl.pause();

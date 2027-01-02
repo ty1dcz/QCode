@@ -11,6 +11,7 @@ import {
   listMcpServers,
   listSessions,
   saveRuntimeSettings,
+  searchWorkspaceSymbols,
   setPermissionMode,
   toggleExtension,
 } from './api.js';
@@ -24,13 +25,16 @@ const MAX_FILES_RESULTS = 20;
 const MAX_SESSIONS_RESULTS = 10;
 
 const SHORTCUTS = [
-  { keys: 'Ctrl + K', desc: '打开命令面板（搜索命令 / 会话 / 文件）' },
+  { keys: 'Ctrl + K', desc: '打开命令面板（搜索命令 / 会话 / 文件 / @符号）' },
+  { keys: 'Ctrl + P', desc: '快速跳转工作区代码符号 (@symbol)' },
+  { keys: 'Ctrl + Shift + F', desc: '在当前会话消息中查找并高亮文本' },
+  { keys: 'Ctrl + Shift + Z', desc: '切换无干扰专注阅读模式 (Zen Mode)' },
   { keys: 'Ctrl + ,', desc: '打开 / 关闭设置窗口' },
   { keys: 'Ctrl + N', desc: '新建对话' },
   { keys: 'Ctrl + B', desc: '展开 / 折叠左侧边栏' },
   { keys: 'Ctrl + J', desc: '打开 / 隐藏底部终端' },
   { keys: 'Ctrl + I', desc: '展开 / 折叠右侧检视器' },
-  { keys: 'Enter', desc: '发送消息（流式生成时立即插话）' },
+  { keys: 'Enter', desc: '发送消息（流式生成时自动按插话/追问排队）' },
   { keys: 'Shift + Enter', desc: '在输入框中换行' },
   { keys: '↑ / ↓', desc: '浏览终端历史或补全菜单项' },
   { keys: 'Esc', desc: '关闭当前弹窗、面板或补全菜单' },
@@ -407,6 +411,7 @@ function normalizeActions(rawActions) {
     { key: 'openGit', id: 'open-git', label: '打开 Git 变更面板', subtitle: '查看分支与未提交修改', shortcut: '', keywords: 'git diff status branch' },
     { key: 'openTools', id: 'open-tools', label: '打开工具与技能面板', subtitle: '查看已注册工具、Skills 与 AGENTS.md', shortcut: '', keywords: 'tools skills context' },
     { key: 'openSearch', id: 'open-search', label: '打开工作区搜索', subtitle: '按关键词搜索项目文件内容', shortcut: '', keywords: 'search find grep' },
+    { key: 'findInChat', id: 'find-in-chat', label: '在当前会话中查找', subtitle: '高亮并跳转当前对话中的匹配文本', shortcut: 'Ctrl+Shift+F', keywords: 'find search chat message highlight 查找 搜索 当前会话' },
     { key: 'openStats', id: 'open-stats', label: '查看性能与缓存统计', subtitle: '打开右侧 Telemetry & Cache 仪表板', shortcut: '', keywords: 'stats metrics ttft tps cache' },
     { key: 'openTree', id: 'open-tree', label: '查看会话树与分支', subtitle: '打开右侧 Session Tree 视图', shortcut: '', keywords: 'tree branch fork' },
     { key: 'openContext', id: 'open-context', label: '查看上下文与技能详情', subtitle: '打开右侧 Context & Skills 标签页', shortcut: '', keywords: 'context agents skill md' },
@@ -417,6 +422,24 @@ function normalizeActions(rawActions) {
     { key: 'openCheckpoints', id: 'open-checkpoints', label: '查看文件快照与回滚', subtitle: '查看本会话各轮修改 diff 并一键撤销', shortcut: '', keywords: 'checkpoint snapshot rollback undo diff 快照 回滚 撤销' },
     { key: 'openWorktrees', id: 'open-worktrees', label: 'Git Worktree 隔离管理', subtitle: '创建隔离 worktree 执行重构、查看 Diff、合并或丢弃', shortcut: '', keywords: 'worktree git branch isolate merge diff 隔离 分支 合并' },
     { key: 'openBestOfN', id: 'open-best-of-n', label: 'Best-of-N 多路并行方案对比', subtitle: '同时在多个隔离 Worktree 中运行候选方案并排对比 Diff 一键合入', shortcut: '', keywords: 'best of n compare parallel multi agent diff worktree 并行 对比 方案 竞速' },
+    { key: 'openChatArena', id: 'open-chat-arena', label: 'Live Chat Arena · 双模型盲测竞技场 (/arena)', subtitle: '同屏并发流式对比两个模型并投票计入 Elo 排行榜', shortcut: '', keywords: 'arena compare battle elo blind dual model 竞技场 盲测 对比 模型 排行' },
+    { key: 'openPlaybooks', id: 'open-playbooks', label: 'Workflow Playbooks · 多步编排与宏录制 (/playbooks)', subtitle: '运行或录制含 {{变量}} 的 prompt / slash / check 多步工作流', shortcut: '', keywords: 'playbook macro workflow record automation 编排 工作流 宏 录制' },
+    { key: 'toggleMacroRec', id: 'toggle-macro-rec', label: '开始 / 停止录制工作流宏', subtitle: '自动捕获后续对话提示词与斜杠命令并保存为可复用 Playbook', shortcut: '', keywords: 'record macro playbook 录制 宏' },
+    { key: 'openMemoryAtlas', id: 'open-memory-atlas', label: 'Memory Atlas · 记忆聚类、去重与备份 (/atlas)', subtitle: '语义聚类图谱、防误删极性去重合并及 JSON Vault 导入导出', shortcut: '', keywords: 'memory atlas cluster dedupe merge backup vault 记忆 聚类 去重 备份' },
+    { key: 'openKnowledge', id: 'open-knowledge', label: '第二大脑知识库与 SM-2 抽认卡 (/notes)', subtitle: '双链 [[笔记]]、SVG 知识图谱与间隔重复记忆卡片复习', shortcut: '', keywords: 'notes wiki knowledge graph flashcard sm2 study 笔记 双链 图谱 抽认卡 复习 学习' },
+    { key: 'openFlashcards', id: 'open-flashcards', label: '开始今日抽认卡复习 (/cards)', subtitle: '直接进入 SM-2 3D 翻转卡片复习界面', shortcut: '', keywords: 'cards flashcard review sm2 anki 抽认卡 记忆 复习' },
+    { key: 'openLifeHub', id: 'open-life-hub', label: '专注番茄钟与动态白噪音 (/focus)', subtitle: '6 路实时白噪音混音、番茄专注计时、习惯热力图与灵感速记', shortcut: '', keywords: 'focus pomodoro ambient noise rain ocean habit streak capture 番茄钟 专注 白噪音 雨声 习惯 打卡 灵感' },
+    { key: 'openRoundtable', id: 'open-roundtable', label: '圆桌智囊团 · 多角色辩论 (/council)', subtitle: '邀请 3-5 位不同立场专家围绕人生决策、创业或创意展开多轮交锋', shortcut: '', keywords: 'council roundtable debate brainstorm persona decision 圆桌 智囊团 辩论 头脑风暴 决策 创意' },
+    { key: 'openMindMap', id: 'open-mindmap', label: '交互式思维导图白板 (/mindmap)', subtitle: '可视化思维导图，一键将 Q 回复转为导图并导出 SVG / PNG / MD', shortcut: '', keywords: 'mindmap diagram brainstorm svg png outline 思维导图 白板 脑图 导图' },
+    { key: 'openVoiceStudio', id: 'open-voice-studio', label: '语音对话与播客朗读模式 (/voice)', subtitle: '免提语音输入、外语口语陪练（雅思/日语/日常英语）与长文播客朗读', shortcut: '', keywords: 'voice speech tts mic podcast english japanese ielts 语音 朗读 播客 口语 英语 日语' },
+    { key: 'openToolbox', id: 'open-toolbox', label: '生活效率百宝箱 · 记账/时钟/转盘 (/toolbox)', subtitle: '个人记账预算图表、跨时区世界时钟换算、决策转盘与密码生成', shortcut: '', keywords: 'toolbox ledger budget expense clock timezone unit wheel password 百宝箱 记账 预算 时钟 换算 转盘 抽签 密码' },
+    { key: 'openPrompts', id: 'open-prompts', label: 'Prompt 与人设模板库', subtitle: '浏览、新建并填写带 {{变量}} 的可复用提示词模板', shortcut: '', keywords: 'prompt template snippet persona 提示词 模板 人设' },
+    { key: 'openDoctor', id: 'open-doctor', label: '系统健康诊断 (/doctor)', subtitle: '检查 Node、SQLite WAL、Git、ripgrep、API 与 .env 安全卫生', shortcut: '', keywords: 'doctor health diagnostic check env sqlite 诊断 自检 环境' },
+    { key: 'openArchGraph', id: 'open-arch-graph', label: 'ESM 3 层架构依赖图 (/arch)', subtitle: '可视化检查 AI / Core / Runtime / UI 依赖与循环依赖', shortcut: '', keywords: 'arch architecture graph dependency cycle layer 架构 依赖 循环' },
+    { key: 'jumpSymbol', id: 'jump-symbol', label: '跳转工作区代码符号 (@symbol)', subtitle: '按函数/类/导出名快速定位到源码行号', shortcut: 'Ctrl+P', keywords: 'symbol function class goto jump 符号 函数 类 跳转' },
+    { key: 'toggleZen', id: 'toggle-zen', label: '切换专注阅读模式 (Zen Mode)', subtitle: '一键收起所有侧栏与终端，专注对话阅读', shortcut: 'Ctrl+Shift+Z', keywords: 'zen focus distraction free reading 专注 阅读' },
+    { key: 'toggleSound', id: 'toggle-sound', label: '切换任务完成柔和提示音', subtitle: '开启或关闭回复完成时的轻柔 Web Audio 提示音', shortcut: '', keywords: 'sound chime audio notify 提示音 声音 音效' },
+    { key: 'exportReplay', id: 'export-replay', label: '导出交互式会话回放 (.replay.html)', subtitle: '生成离线自包含动画播放器，支持倍速与时间轴回放', shortcut: '', keywords: 'export replay cinema movie html 导出 回放 动画' },
     { key: 'openMcpServers', id: 'open-mcp-servers', label: 'MCP 服务器管理', subtitle: '配置、连接、断开或删除外部 stdio / HTTP / SSE MCP 工具服务', shortcut: '', keywords: 'mcp server stdio http sse tools 服务器 工具' },
     { key: 'openCdp', id: 'open-cdp', label: 'CDP 浏览器 / 连接 Chrome', subtitle: '连接本机 Chrome / Edge 远程调试端口，查看标签页与聊天模式授权', shortcut: '', keywords: 'cdp chrome edge browser debug port 9222 浏览器 调试 远程 连接 标签页' },
     { key: 'openUsage', id: 'open-usage', label: '用量与模型窗口', subtitle: '查看 Token 用量、估算费用与上下文窗口/单价覆写', shortcut: '', keywords: 'usage tokens cost price context window model meta 用量 费用 窗口 单价 模型' },
@@ -569,6 +592,11 @@ export function initOverlays({
   let filesFetchedAt = 0;
   let filesLoading = false;
   let filesSeq = 0;
+  let symbolResults = [];
+  let symbolLoading = false;
+  let symbolSeq = 0;
+  let symbolTimer = null;
+  let symbolAbort = null;
   let lastWorkspaceRoot = getState('health')?.workspaceRoot || '';
   let sessionsFetching = false;
   let settingsLoading = false;
@@ -1499,9 +1527,73 @@ export function initOverlays({
       });
   }
 
+  function fetchPaletteSymbols(symQuery) {
+    if (symbolTimer) {
+      clearTimeout(symbolTimer);
+      symbolTimer = null;
+    }
+    if (symbolAbort) {
+      try { symbolAbort.abort(); } catch {}
+      symbolAbort = null;
+    }
+    const seq = ++symbolSeq;
+    symbolLoading = true;
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    symbolAbort = ac;
+    symbolTimer = setTimeout(async () => {
+      symbolTimer = null;
+      try {
+        const res = await searchWorkspaceSymbols({
+          query: symQuery,
+          limit: 35,
+          signal: ac?.signal,
+        });
+        if (seq !== symbolSeq) return;
+        symbolResults = Array.isArray(res?.symbols) ? res.symbols : [];
+      } catch (err) {
+        if (err?.name === 'AbortError' || seq !== symbolSeq) return;
+        symbolResults = [];
+      } finally {
+        if (seq === symbolSeq) {
+          symbolLoading = false;
+          symbolAbort = null;
+          if (getState('paletteOpen')) renderPaletteList();
+        }
+      }
+    }, symQuery ? 120 : 10);
+  }
+
   function buildPaletteItems(rawQuery) {
-    const commandsOnly = rawQuery.trimStart().startsWith('>');
-    const query = commandsOnly ? rawQuery.trimStart().slice(1).trim() : rawQuery.trim();
+    const trimmedStart = rawQuery.trimStart();
+    if (trimmedStart.startsWith('@')) {
+      const symQuery = trimmedStart.slice(1).trim();
+      const items = symbolResults.map((sym) => {
+        const nameMatch = symQuery ? fuzzyMatch(sym.name || '', symQuery) : null;
+        return {
+          type: 'symbol',
+          group: '工作区符号 (@symbol)',
+          label: sym.name || '(anonymous)',
+          subtitle: `${sym.path}:${sym.line}${sym.signature ? `  ·  ${sym.signature}` : ''}`,
+          shortcut: `L${sym.line}`,
+          badge: String(sym.kind || 'SYM').toUpperCase().slice(0, 4),
+          score: nameMatch ? nameMatch.score : 0,
+          indices: nameMatch ? nameMatch.indices : [],
+          execute: () => {
+            if (typeof onOpenFile === 'function') {
+              onOpenFile(sym.path, sym.line);
+            }
+          },
+        };
+      });
+      const flat = items.slice(0, MAX_PALETTE_RESULTS);
+      return {
+        flat,
+        displayGroups: flat.length ? [{ name: '工作区符号 (@symbol)', items: flat }] : [],
+      };
+    }
+
+    const commandsOnly = trimmedStart.startsWith('>');
+    const query = commandsOnly ? trimmedStart.slice(1).trim() : rawQuery.trim();
     const groups = [];
 
     // 1. Workbench actions / commands
@@ -1715,10 +1807,13 @@ export function initOverlays({
     if (selectedIndex < 0) selectedIndex = 0;
 
     if (!visibleItems.length) {
+      const isSym = rawQuery.trimStart().startsWith('@');
       const empty = createEl(
         'div',
         'palette-empty',
-        filesLoading ? '正在索引工作区文件…' : '未找到匹配的命令、会话或文件'
+        isSym
+          ? (symbolLoading ? '正在索引工作区代码符号…' : '未找到匹配的符号（尝试输入函数名或类名）')
+          : (filesLoading ? '正在索引工作区文件…' : '未找到匹配的命令、会话或文件')
       );
       paletteList.appendChild(empty);
       return;
@@ -1777,21 +1872,27 @@ export function initOverlays({
     }
   }
 
-  function openPalette() {
+  function openPalette({ initialQuery = '' } = {}) {
     onBeforeOpenPalette?.();
     if (getState('settingsOpen')) closeSettings();
     previousFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setState({ paletteOpen: true });
     if (paletteOverlay) paletteOverlay.hidden = false;
     if (paletteInput) {
-      paletteInput.value = '';
+      paletteInput.value = typeof initialQuery === 'string' ? initialQuery : '';
       selectedIndex = 0;
+    }
+    if (typeof initialQuery === 'string' && initialQuery.trimStart().startsWith('@')) {
+      fetchPaletteSymbols(initialQuery.trimStart().slice(1).trim());
     }
     renderPaletteList();
     ensureSessionsLoaded();
     ensureFilesLoaded();
     requestAnimationFrame(() => {
       paletteInput?.focus();
+      if (paletteInput && paletteInput.value) {
+        paletteInput.setSelectionRange(paletteInput.value.length, paletteInput.value.length);
+      }
     });
   }
 
@@ -3021,7 +3122,7 @@ export function initOverlays({
     const dockerRow = createEl('div', 'settings-row');
     const dockerInfo = createEl('div', 'settings-row-info');
     dockerInfo.append(
-      createEl('div', 'settings-row-title', 'Docker 命令沙箱（实验性）'),
+      createEl('div', 'settings-row-label', 'Docker 命令沙箱（实验性）'),
       createEl('div', 'settings-row-desc', '开启后 run_command 将在 --network=none --cap-drop=ALL 的隔离容器内执行（需本机运行 Docker）。')
     );
     const dockerControl = createEl('div', 'settings-row-control');
@@ -3059,7 +3160,7 @@ export function initOverlays({
     const extListHost = createEl('div', 'settings-row');
     const extInfo = createEl('div', 'settings-row-info');
     extInfo.append(
-      createEl('div', 'settings-row-title', '动态扩展模块 (extensions/*.js)'),
+      createEl('div', 'settings-row-label', '动态扩展模块 (extensions/*.js)'),
       createEl('div', 'settings-row-desc', '自动发现并热启停项目扩展钩子（无需重启服务）。')
     );
     const extControl = createEl('div', 'settings-row-control');
@@ -3388,6 +3489,10 @@ export function initOverlays({
 
   paletteInput?.addEventListener('input', () => {
     selectedIndex = 0;
+    const val = paletteInput.value || '';
+    if (val.trimStart().startsWith('@')) {
+      fetchPaletteSymbols(val.trimStart().slice(1).trim());
+    }
     renderPaletteList();
   });
 

@@ -335,11 +335,16 @@ export function initAgentModals({
     todoStripEl.hidden = false;
   }
 
-  function closePermissionPopover() {
+  function closePermissionPopover({ restoreFocus = false } = {}) {
     if (!permissionPopoverEl) return;
     permissionPopoverEl.remove();
     permissionPopoverEl = null;
-    if (permChipBtn) permChipBtn.setAttribute('aria-expanded', 'false');
+    if (permChipBtn) {
+      permChipBtn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && permChipBtn.isConnected) {
+        try { permChipBtn.focus(); } catch {}
+      }
+    }
     document.removeEventListener('pointerdown', handlePermissionOutsideClick, true);
     window.removeEventListener('resize', positionPermissionPopover);
   }
@@ -409,7 +414,7 @@ export function initAgentModals({
 
       opt.append(title, desc);
       opt.addEventListener('click', async () => {
-        closePermissionPopover();
+        closePermissionPopover({ restoreFocus: true });
         if (mode === currentMode) return;
         try {
           await changePermissionMode(mode);
@@ -420,10 +425,37 @@ export function initAgentModals({
       pop.appendChild(opt);
     }
 
+    pop.addEventListener('keydown', (event) => {
+      const items = Array.from(pop.querySelectorAll('.permission-popover-option'));
+      if (!items.length) return;
+      const curIdx = items.indexOf(document.activeElement);
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        items[(curIdx + 1 + items.length) % items.length]?.focus();
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        items[(curIdx - 1 + items.length) % items.length]?.focus();
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        items[0]?.focus();
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        items[items.length - 1]?.focus();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closePermissionPopover({ restoreFocus: true });
+      }
+    });
+
     permissionPopoverEl = pop;
     document.body.appendChild(pop);
     positionPermissionPopover();
     if (permChipBtn) permChipBtn.setAttribute('aria-expanded', 'true');
+    const activeOpt = pop.querySelector('.permission-popover-option.is-active') || pop.querySelector('.permission-popover-option');
+    if (activeOpt && typeof activeOpt.focus === 'function') {
+      try { activeOpt.focus(); } catch {}
+    }
     document.addEventListener('pointerdown', handlePermissionOutsideClick, true);
     window.addEventListener('resize', positionPermissionPopover);
   }
@@ -464,12 +496,29 @@ export function initAgentModals({
         // Ignore cleanup errors.
       }
     }
+    if (typeof current.onKeydown === 'function') {
+      document.removeEventListener('keydown', current.onKeydown);
+    }
     current.overlay.remove();
+    const prevEl = current.prevFocus;
+    if (prevEl && typeof prevEl.focus === 'function' && prevEl.isConnected) {
+      try { prevEl.focus(); } catch {}
+    }
+  }
+
+  function getFocusableInModal(container) {
+    if (!container) return [];
+    return Array.from(
+      container.querySelectorAll(
+        'button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"]):not([hidden])'
+      )
+    ).filter((el) => el.offsetParent !== null);
   }
 
   function openAgentModal({ id, title, type, onCleanup = null }) {
     closePermissionPopover();
     onBeforeOpenModal?.();
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeAgentModal();
 
     const overlay = document.createElement('div');
@@ -522,9 +571,32 @@ export function initAgentModals({
       if (e.target === overlay) closeAgentModal();
     });
 
+    const onKeydown = (e) => {
+      if (e.key !== 'Tab' || activeAgentModal?.overlay !== overlay) return;
+      const focusables = getFocusableInModal(dialog);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeydown);
+
     document.body.appendChild(overlay);
-    activeAgentModal = { overlay, type, body, cleanup: onCleanup };
-    return { overlay, body, isOpen: () => activeAgentModal?.overlay === overlay };
+    activeAgentModal = { overlay, type, body, cleanup: onCleanup, prevFocus, onKeydown };
+    requestAnimationFrame(() => {
+      if (activeAgentModal?.overlay === overlay && !dialog.contains(document.activeElement)) {
+        closeBtn.focus();
+      }
+    });
+    return { overlay, body, close: closeAgentModal, isOpen: () => activeAgentModal?.overlay === overlay };
   }
 
   function splitDiffHunks(unified) {

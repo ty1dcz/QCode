@@ -318,13 +318,16 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
       };
 
       const promptCacheKey = 'q-' + createHash('sha256').update(String(state.sessionId)).digest('hex').slice(0, 32);
-      const activeApiProtocol = runtime._apiProtocol === 'responses' ? 'responses' : 'chat_completions';
+      const VALID_STREAM_PROTOCOLS = new Set(['chat_completions', 'responses', 'anthropic_messages', 'gemini_native']);
+      const activeApiProtocol = VALID_STREAM_PROTOCOLS.has(runtime._apiProtocol)
+        ? runtime._apiProtocol
+        : 'chat_completions';
       const activeThinkingLevel = runtime.thinkingLevel;
       const primaryModelName = runtime.config.openAiModel;
       const primaryClient = runtime.model;
       const resolveModelCandidates = () => {
         const candidates = [
-          { modelName: primaryModelName, client: primaryClient }
+          { modelName: primaryModelName, client: primaryClient, apiProtocol: activeApiProtocol }
         ];
         const seenProfileIds = new Set();
         if (runtime._activeProfileId) {
@@ -342,14 +345,18 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
           if (!isLoopbackUrl(profile.baseUrl) && !String(effectiveKey || '').trim()) {
             continue;
           }
+          const candidateProtocol = (typeof profile.apiProtocol === 'string' && VALID_STREAM_PROTOCOLS.has(profile.apiProtocol))
+            ? profile.apiProtocol
+            : activeApiProtocol;
           candidates.push({
             modelName: profile.model,
+            apiProtocol: candidateProtocol,
             client: new ModelClient({
               apiKey: effectiveKey,
               baseUrl: profile.baseUrl,
               model: profile.model,
               reasoningEffort: activeThinkingLevel,
-              apiProtocol: activeApiProtocol
+              apiProtocol: candidateProtocol
             })
           });
         }
@@ -377,7 +384,7 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
               const stream = candidate.client.stream({
                 ...opts,
                 reasoningEffort: opts?.reasoningEffort ?? activeThinkingLevel,
-                apiProtocol: opts?.apiProtocol ?? activeApiProtocol,
+                apiProtocol: opts?.apiProtocol ?? candidate.apiProtocol ?? activeApiProtocol,
                 promptCacheKey: opts?.promptCacheKey ?? promptCacheKey
               });
               for await (const ev of stream) {
@@ -912,6 +919,10 @@ export async function executeRunStream(runtime, { sessionId, message, attachment
     } finally {
       signal?.removeEventListener('abort', onExternalAbort);
       runtime._activeSessionEmit.delete(state.sessionId);
+      const trackedCp = runtime._activeCheckpoints.get(state.sessionId);
+      if (trackedCp?.id) {
+        runtime.checkpointStore?.endTurn?.(trackedCp.id);
+      }
       runtime._activeCheckpoints.delete(state.sessionId);
       state.isStreaming = false;
       state.controller = null;

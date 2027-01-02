@@ -7,6 +7,7 @@ export const RUNTIME_RETRYABLE_MESSAGE_RE = /terminated|fetch[\s_-]*failed|econn
 export const RUNTIME_RETRYABLE_CODE_RE = /^(?:ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_[A-Z0-9_]*)$/i;
 
 export const MAX_SESSION_TRACES = 100;
+export const MAX_TRACE_SESSIONS = 100;
 export const TRACE_SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|x-auth-token|authorization|proxy-authorization|bearer|cookie|set-cookie|secret|password|passwd|credential|auth[_-]?header|token|access[_-]?token|refresh[_-]?token)$/i;
 
 export const SECRET_PATTERNS = [
@@ -147,23 +148,40 @@ export function sanitizeTrace(rawTrace) {
 }
 
 /**
- * Append a sanitized trace to a per-session ring buffer map.
+ * Append a sanitized trace to a per-session ring buffer map with bounded LRU session eviction.
  * @param {Map<string, Array<Record<string, any>>>} traceMap
  * @param {string} sessionId
  * @param {any} trace
  * @param {number} [maxTraces]
+ * @param {number} [maxSessions]
  */
-export function recordTraceInMap(traceMap, sessionId, trace, maxTraces = MAX_SESSION_TRACES) {
+export function recordTraceInMap(
+  traceMap,
+  sessionId,
+  trace,
+  maxTraces = MAX_SESSION_TRACES,
+  maxSessions = MAX_TRACE_SESSIONS
+) {
   const id = String(sessionId || '').trim() || 'default';
   const sanitized = sanitizeTrace(trace);
   let bucket = traceMap.get(id);
-  if (!bucket) {
+  if (bucket) {
+    // Refresh LRU recency.
+    traceMap.delete(id);
+    traceMap.set(id, bucket);
+  } else {
     bucket = [];
     traceMap.set(id, bucket);
   }
   bucket.push(sanitized);
   if (bucket.length > maxTraces) {
     bucket.splice(0, bucket.length - maxTraces);
+  }
+  const sessionCap = Math.max(1, Math.floor(Number(maxSessions) || MAX_TRACE_SESSIONS));
+  while (traceMap.size > sessionCap) {
+    const oldestKey = traceMap.keys().next().value;
+    if (oldestKey === undefined || oldestKey === id) break;
+    traceMap.delete(oldestKey);
   }
   return sanitized;
 }

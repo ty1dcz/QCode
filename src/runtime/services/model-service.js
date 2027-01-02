@@ -3,9 +3,11 @@ import { ModelClient, discoverLocalModels as discoverLocalModelsImpl } from '../
 import { sealSecret, openSecret } from '../secret-box.js';
 import {
   VALID_THINKING_LEVELS,
+  VALID_API_PROTOCOLS,
   META_MODEL_SETTINGS_KEY,
   META_MODEL_PROFILES_KEY,
   normalizeBaseUrl,
+  normalizeOptionalApiProtocol,
   urlOriginKey,
   maskApiKey,
   sanitizeProfilePublic,
@@ -13,13 +15,6 @@ import {
   buildModelProfileRecord,
   probeModelConnection
 } from '../runtime-settings.js';
-
-const VALID_API_PROTOCOLS = new Set([
-  'chat_completions',
-  'responses',
-  'anthropic_messages',
-  'gemini_native'
-]);
 
 /**
  * Create the model management service bound to an `AgentRuntime` instance.
@@ -196,6 +191,7 @@ export function createModelService(rt) {
         contextWindowTokens: modelMeta.contextWindowTokens,
         availableModels,
         thinkingLevel: rt.thinkingLevel,
+        apiProtocol: rt._apiProtocol || 'chat_completions',
         baseUrl: rt.config.openAiBaseUrl,
         hasApiKey: Boolean(activeKey),
         apiKeyMasked: maskApiKey(activeKey),
@@ -241,6 +237,14 @@ export function createModelService(rt) {
         }
         nextPatch.thinkingLevel = nextLevel;
       }
+      let protocolChanged = false;
+      if (patch.apiProtocol !== undefined && patch.apiProtocol !== null && String(patch.apiProtocol).trim() !== '') {
+        const nextProto = normalizeOptionalApiProtocol(patch.apiProtocol);
+        if (nextProto) {
+          nextPatch.apiProtocol = nextProto;
+          protocolChanged = nextProto !== rt._apiProtocol;
+        }
+      }
 
       if (patch.clearApiKey === true) {
         nextPatch.apiKey = '';
@@ -263,6 +267,9 @@ export function createModelService(rt) {
 
       invoke('_applyModelConnection', nextPatch);
       invoke('_persistModelSettings');
+      if (protocolChanged && typeof rt._persistRuntimeSettings === 'function') {
+        rt._persistRuntimeSettings();
+      }
       return invoke('getModelSettings');
     },
 
@@ -291,8 +298,17 @@ export function createModelService(rt) {
 
       if (input.activate === true) {
         rt._activeProfileId = profile.id;
-        invoke('_applyModelConnection', { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey });
+        const connPatch = {
+          baseUrl: profile.baseUrl,
+          model: profile.model,
+          apiKey: profile.apiKey,
+          ...(profile.apiProtocol ? { apiProtocol: profile.apiProtocol } : {})
+        };
+        invoke('_applyModelConnection', connPatch);
         invoke('_persistModelSettings');
+        if (profile.apiProtocol && typeof rt._persistRuntimeSettings === 'function') {
+          rt._persistRuntimeSettings();
+        }
       }
 
       return {
@@ -319,8 +335,12 @@ export function createModelService(rt) {
         baseUrl: profile.baseUrl,
         model: profile.model,
         apiKey: effectiveKey,
+        ...(profile.apiProtocol ? { apiProtocol: profile.apiProtocol } : {})
       });
       invoke('_persistModelSettings');
+      if (profile.apiProtocol && typeof rt._persistRuntimeSettings === 'function') {
+        rt._persistRuntimeSettings();
+      }
       return invoke('getModelSettings');
     },
 
@@ -378,14 +398,16 @@ export function createModelService(rt) {
       }
       const profile = rt._modelProfiles.find((p) => p && p.id === targetProfileId);
       if (!profile) return rt.model;
-      const unsealedKey = profile.apiKey ? openSecret(profile.apiKey, rt._masterKey) : '';
+      const effectiveKey = profile.apiKey
+        ? profile.apiKey
+        : (urlOriginKey(profile.baseUrl) === urlOriginKey(rt._envBaseUrl) ? rt._envApiKey : '');
       return new ModelClient({
-        apiKey: unsealedKey || rt.config.openaiApiKey,
+        apiKey: effectiveKey,
         baseUrl: profile.baseUrl,
         model: profile.model,
         temperature: rt.config.temperature,
         reasoningEffort: rt.thinkingLevel,
-        apiProtocol: rt._apiProtocol
+        apiProtocol: profile.apiProtocol || rt._apiProtocol
       });
     },
 

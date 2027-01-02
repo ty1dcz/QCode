@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -143,14 +144,29 @@ export function createTerminalSessionManager({ getWorkspaceRoot = () => process.
         env: { ...process.env, FORCE_COLOR: '1' }
       });
       pid = child.pid ?? null;
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE / closed pipe errors when shell exits before write completes.
+      });
       if (process.platform === 'win32') {
         try {
           child.stdin?.write('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n');
         } catch {}
       }
-      child.stdout?.on('data', (buf) => pushChunk(buf.toString('utf8'), 'stdout'));
-      child.stderr?.on('data', (buf) => pushChunk(buf.toString('utf8'), 'stderr'));
+      child.stdout?.on('data', (buf) => {
+        const chunk = Buffer.isBuffer(buf) ? stdoutDecoder.write(buf) : String(buf ?? '');
+        if (chunk) pushChunk(chunk, 'stdout');
+      });
+      child.stderr?.on('data', (buf) => {
+        const chunk = Buffer.isBuffer(buf) ? stderrDecoder.write(buf) : String(buf ?? '');
+        if (chunk) pushChunk(chunk, 'stderr');
+      });
       child.on('close', (code) => {
+        const tailOut = stdoutDecoder.end();
+        if (tailOut) pushChunk(tailOut, 'stdout');
+        const tailErr = stderrDecoder.end();
+        if (tailErr) pushChunk(tailErr, 'stderr');
         alive = false;
         exitCode = code;
         broadcast({ type: 'exit', sessionId, exitCode, timestamp: Date.now() });
@@ -162,13 +178,24 @@ export function createTerminalSessionManager({ getWorkspaceRoot = () => process.
       });
       writeImpl = (input) => {
         if (!alive || !child.stdin?.writable) return false;
-        child.stdin.write(String(input ?? ''));
-        return true;
+        try {
+          child.stdin.write(String(input ?? ''));
+          return true;
+        } catch {
+          return false;
+        }
       };
       killImpl = () => {
         try {
           if (process.platform === 'win32' && child.pid) {
-            spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+            const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              windowsHide: true,
+              stdio: 'ignore'
+            });
+            killer.on('error', () => {
+              try { child.kill(); } catch {}
+            });
+            killer.unref();
           } else {
             child.kill('SIGTERM');
           }
@@ -189,8 +216,13 @@ export function createTerminalSessionManager({ getWorkspaceRoot = () => process.
       write: (input) => writeImpl(input),
       resize: (c, r) => resizeImpl(c, r),
       kill: () => {
+        const wasAlive = alive;
         alive = false;
         killImpl();
+        if (wasAlive) {
+          broadcast({ type: 'exit', sessionId, exitCode: exitCode ?? null, killed: true, timestamp: Date.now() });
+        }
+        listeners.clear();
         sessions.delete(sessionId);
       },
       subscribe: (fn) => {

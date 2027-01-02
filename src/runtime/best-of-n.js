@@ -585,9 +585,19 @@ export function createBestOfNManager({
 
   const pruneHistoryIfNeeded = () => {
     if (runs.size <= MAX_RUN_HISTORY) return;
+    let wtMgr = null;
+    try { wtMgr = getWorktreeMgr(); } catch { wtMgr = null; }
     for (const [id, state] of runs.entries()) {
       if (runs.size <= MAX_RUN_HISTORY) break;
       if (state.run.status !== 'running') {
+        if (wtMgr && Array.isArray(state.run.candidates)) {
+          for (const cand of state.run.candidates) {
+            if (cand?.worktreeId && !cand.worktreeRemoved) {
+              cand.worktreeRemoved = true;
+              Promise.resolve(wtMgr.discardWorktree(cand.worktreeId)).catch(() => {});
+            }
+          }
+        }
         runs.delete(id);
       }
     }

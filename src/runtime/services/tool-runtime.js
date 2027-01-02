@@ -40,6 +40,49 @@ export function createToolRuntimeService(rt) {
 
   const service = {
     /**
+     * Build worktree-scoped tools wrapped with `createSafetyGuardExtension` & `createPatchGuardExtension`
+     * so isolated subagents and Best-of-N candidates cannot escape their assigned worktree root.
+     * @param {string} targetCwd
+     */
+    buildIsolatedWorktreeTools(targetCwd) {
+      const resolvedCwd = path.resolve(String(targetCwd || rt.workspaceRoot));
+      const { registry, host } = createTools({
+        workspaceRoot: resolvedCwd,
+        enabledPacks: ['files', 'coding', 'data', 'intel'],
+        gitPath: rt.config.gitPath,
+        processManager: rt.processManager,
+        extensions: [
+          createSafetyGuardExtension({ allowedRoots: [resolvedCwd] }),
+          createPatchGuardExtension(resolvedCwd)
+        ]
+      });
+      return registry.list().map((tool) => ({
+        ...tool,
+        execute: async (args, ctx = {}) => {
+          const callHook = await host.emitHook('tool_call', {
+            toolName: tool.name,
+            args,
+            cwd: ctx?.cwd ?? resolvedCwd,
+            sessionId: ctx?.sessionId,
+            signal: ctx?.signal
+          });
+          if (callHook?.block === true || callHook?.cancelled === true) {
+            return {
+              content: callHook.reason || `Tool call blocked by worktree safety guard: ${tool.name}`,
+              details: { blocked: true, toolName: tool.name },
+              isError: true
+            };
+          }
+          const effectiveArgs = callHook?.args !== undefined ? callHook.args : args;
+          return registry.execute(tool.name, effectiveArgs, {
+            ...ctx,
+            cwd: ctx?.cwd ?? resolvedCwd
+          });
+        }
+      }));
+    },
+
+    /**
      * Build context files, tools, extensions, outputDir, and systemPrompt locally for `targetRoot`
      * without mutating runtime state so failed rebuilds leave the current workspace intact.
      * CS2 Demo tools stay rooted at `appRoot` so `tools-bin/`, `demos/`, `renders/`, and `bgm/` stay shared.
@@ -100,11 +143,7 @@ export function createToolRuntimeService(rt) {
         registerTool(createSubagentTool({
           getModel: (role, explicitProfileId) => rt.resolveModelForRole(role, explicitProfileId),
           getTools: () => rt._hookedTools,
-          getToolsForCwd: (targetCwd) => createTools({
-            workspaceRoot: targetCwd,
-            enabledPacks: ['files', 'coding', 'data', 'intel'],
-            gitPath: rt.config.gitPath
-          }).tools,
+          getToolsForCwd: (targetCwd) => service.buildIsolatedWorktreeTools(targetCwd),
           getWorkspaceRoot: () => rt.workspaceRoot,
           getThinkingLevel: () => rt.thinkingLevel,
           worktreeManager: rt.worktreeManager,

@@ -147,8 +147,9 @@ export function initWorkspacePopover({
     wsRefs.previewEl.classList.add('has-name');
   }
 
-  function closeWorkspacePopover() {
+  function closeWorkspacePopover({ restoreFocus = false } = {}) {
     if (!workspacePopoverEl) return;
+    const prevAnchor = workspaceAnchorEl || workspacePathBtn;
     workspacePopoverEl.remove();
     workspacePopoverEl = null;
     wsRefs = null;
@@ -161,6 +162,9 @@ export function initWorkspacePopover({
     workspaceAnchorEl = null;
     document.removeEventListener('pointerdown', handleWorkspaceOutsideClick, true);
     window.removeEventListener('resize', positionWorkspacePopover);
+    if (restoreFocus && prevAnchor && prevAnchor.isConnected && typeof prevAnchor.focus === 'function') {
+      try { prevAnchor.focus(); } catch {}
+    }
   }
 
   function handleWorkspaceOutsideClick(event) {

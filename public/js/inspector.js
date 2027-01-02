@@ -24,8 +24,21 @@ import {
   getContextBreakdown,
   getSessionTraces,
   clearSessionTraces,
+  pruneSessionContext,
+  restoreSessionContext,
+  queryWorkspaceSqlite,
 } from './api.js';
 import { renderMarkdown, attachCopyHandler } from './markdown.js';
+import { renderSessionDagSvg } from './graph-visualizer.js';
+import { createDiffReviewView } from './diff-review.js';
+import { renderContextTreemap } from './context-treemap.js';
+import {
+  parseCsvRfc4180,
+  parseJsonToTable,
+  renderDataExplorer,
+  renderSqliteExplorer,
+} from './data-explorer.js';
+import { createCanvasStudio } from './canvas-studio.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const VALID_TABS = new Set(['preview', 'diff', 'tree', 'stats', 'context', 'cs-demo']);
@@ -257,8 +270,7 @@ function formatSnippet(value, maxLen = 160) {
   return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
 }
 
-function renderEmptyState(container, iconNode, title, desc = '') {
-  container.textContent = '';
+function buildEmptyStateBox(iconNode, title, desc = '') {
   const box = el('div', 'pane-empty');
   if (iconNode) {
     const ic = el('div');
@@ -279,7 +291,16 @@ function renderEmptyState(container, iconNode, title, desc = '') {
     d.style.color = 'var(--text-muted)';
     box.appendChild(d);
   }
-  container.appendChild(box);
+  return box;
+}
+
+function renderEmptyState(container, iconNode, title, desc = '') {
+  container.textContent = '';
+  container.appendChild(buildEmptyStateBox(iconNode, title, desc));
+}
+
+function appendEmptyState(container, iconNode, title, desc = '') {
+  container.appendChild(buildEmptyStateBox(iconNode, title, desc));
 }
 
 function renderLoadingState(container, text = '正在加载…') {
@@ -774,6 +795,10 @@ export function initInspector({
 
   let currentDiffPath = '';
   let diffSelectEl = null;
+  let diffViewMode = 'unified'; // 'unified' | 'split'
+  let diffReviewComments = [];
+  let treeViewMode = 'list'; // 'list' | 'dag'
+  let canvasStudio = null;
 
   let contextMode = 'overview'; // 'overview' | 'skill' | 'contextFile'
   let selectedSkill = null;
@@ -815,12 +840,26 @@ export function initInspector({
     onTabChange?.(next);
   }
 
-  for (const btn of tabButtons) {
+  tabButtons.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
       const tab = btn.dataset.tab;
       if (tab) setTab(tab);
     });
-  }
+    btn.addEventListener('keydown', (e) => {
+      if (!tabButtons.length) return;
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabButtons.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const target = tabButtons[nextIdx];
+        target?.focus();
+        if (target?.dataset.tab) setTab(target.dataset.tab);
+      }
+    });
+  });
 
   // --- 1. Preview Tab (#pane-preview) & Artifact Sandbox Preview ---
 
@@ -888,8 +927,7 @@ export function initInspector({
       const row = el('div', 'preview-line');
       row.dataset.line = String(lineNo);
       if (highlightLine === lineNo) {
-        row.style.background = 'rgba(91, 140, 255, 0.16)';
-        row.style.boxShadow = 'inset 2px 0 0 var(--accent, #5b8cff)';
+        row.classList.add('is-highlighted');
       }
       const num = el('span', 'line-no', String(lineNo));
       const code = el('span', 'line-code', lines[i] === '' ? ' ' : lines[i]);
@@ -1018,15 +1056,38 @@ export function initInspector({
     const pane = panes.preview;
     if (!pane) return;
     if (!artifact || typeof artifact !== 'object') {
-      renderEmptyState(pane, ICONS.file(), '无 Artifact 内容', '请选择一个可预览的 HTML / SVG / Markdown 代码块。');
+      renderEmptyState(pane, ICONS.file(), '无 Artifact 内容', '请选择一个可预览的 HTML / SVG / Markdown / Mermaid / CSV / JSON 代码块。');
       return;
     }
     previewSeq++;
-    renderArtifactView({
-      title: artifact.title || '',
-      language: artifact.language || artifact.lang || 'text',
-      content: artifact.content ?? '',
-    }, false);
+    const lang = normalizeArtifactLang(artifact.language || artifact.lang || artifact.type || 'text');
+    const displayTitle = String(artifact.title || '').trim() || `artifact.${getArtifactExtension(lang)}`;
+    const rawContent = typeof artifact.content === 'string'
+      ? artifact.content
+      : (typeof artifact.code === 'string' ? artifact.code : String(artifact.content ?? ''));
+
+    if (!canvasStudio) {
+      canvasStudio = createCanvasStudio({
+        onSendToChat: (payload) => {
+          const prompt = typeof payload === 'string'
+            ? payload
+            : String(payload?.prompt || payload?.message || '');
+          if (prompt && typeof onSendToChat === 'function') {
+            onSendToChat({ prompt });
+          }
+        },
+      });
+    }
+
+    canvasStudio.openArtifact({
+      id: artifact.id || `${lang}:${displayTitle}`,
+      title: displayTitle,
+      type: lang,
+      code: rawContent,
+    });
+
+    pane.textContent = '';
+    pane.appendChild(canvasStudio.getContainer());
   }
 
   function renderPreviewObject(fileData, highlightLine = null) {
@@ -1117,7 +1178,7 @@ export function initInspector({
     pane.appendChild(header);
 
     if (fileData.isBinary) {
-      renderEmptyState(pane, ICONS.binary(), '二进制文件', `检测到二进制内容（${sizeText}），暂不支持文本预览。`);
+      appendEmptyState(pane, ICONS.binary(), '二进制文件', `检测到二进制内容（${sizeText}），暂不支持文本预览。`);
       return;
     }
 
@@ -1125,13 +1186,70 @@ export function initInspector({
       appendNotice(pane, `文件体积较大（${sizeText}），仅预览前段内容（已截断）。`);
     }
 
-    if (!lines.length) {
-      renderEmptyState(pane, ICONS.file(), '空文件', `${relPath} 暂无文本内容。`);
-      return;
+    let body;
+    let viewer = null;
+    let renderedLines = 0;
+    const isCsvLike = /\.(csv|tsv)$/i.test(fileName);
+    const isJsonLike = /\.(json|jsonl)$/i.test(fileName);
+    let dataExplorerNode = null;
+    if (!fileData.isBinary && content && (isCsvLike || isJsonLike)) {
+      try {
+        if (isCsvLike) {
+          const parsedData = parseCsvRfc4180(content, /\.tsv$/i.test(fileName) ? { delimiter: '\t' } : undefined);
+          if (parsedData.headers.length > 0) {
+            dataExplorerNode = renderDataExplorer({
+              title: fileName,
+              headers: parsedData.headers,
+              rows: parsedData.rows,
+              truncated: parsedData.truncated,
+            });
+          }
+        } else {
+          const parsedData = parseJsonToTable(content);
+          if (parsedData.ok && parsedData.headers.length > 0) {
+            dataExplorerNode = renderDataExplorer({
+              title: fileName,
+              headers: parsedData.headers,
+              rows: parsedData.rows,
+              truncated: Boolean(parsedData.truncated),
+            });
+          }
+        }
+      } catch {
+        dataExplorerNode = null;
+      }
     }
 
-    const { body, viewer, lineCount: renderedLines } = buildLineNumberedViewer(content, highlightLine);
-    pane.appendChild(body);
+    if (!lines.length) {
+      body = buildEmptyStateBox(ICONS.file(), '空文件', `${relPath} 暂无文本内容，可点击上方「编辑」写入内容。`);
+      pane.appendChild(body);
+    } else {
+      const built = buildLineNumberedViewer(content, highlightLine);
+      body = built.body;
+      viewer = built.viewer;
+      renderedLines = built.lineCount;
+      pane.appendChild(body);
+    }
+
+    if (dataExplorerNode) {
+      let showingData = !highlightLine;
+      dataExplorerNode.hidden = !showingData;
+      body.hidden = showingData;
+      pane.appendChild(dataExplorerNode);
+
+      const dataToggleBtn = el('button', `ghost-button small-button${showingData ? ' is-active' : ''}`, showingData ? '查看源码' : '数据视图');
+      dataToggleBtn.type = 'button';
+      dataToggleBtn.dataset.datalensToggle = 'true';
+      dataToggleBtn.title = '在交互式表格/图表视图与原始文本之间切换';
+      dataToggleBtn.addEventListener('click', () => {
+        showingData = !showingData;
+        dataExplorerNode.hidden = !showingData;
+        body.hidden = showingData;
+        dataToggleBtn.classList.toggle('is-active', showingData);
+        dataToggleBtn.textContent = showingData ? '查看源码' : '数据视图';
+      });
+      actions.prepend(dataToggleBtn);
+    }
 
     if (editBtn) {
       let editing = false;
@@ -1140,6 +1258,7 @@ export function initInspector({
         editing = true;
         editBtn.disabled = true;
         body.hidden = true;
+        if (dataExplorerNode) dataExplorerNode.hidden = true;
 
         const editorWrap = el('div', 'preview-editor-wrap');
         const toolbar = styleFlexRow(el('div', 'preview-editor-bar'), '6px');
@@ -1175,6 +1294,9 @@ export function initInspector({
             showToast(`已保存 ${relPath}`, 'success', 1800);
             setState({ previewFile: saved });
             renderPreviewObject(saved, highlightLine);
+            getGitOverview().then((git) => {
+              if (git) setState({ git });
+            }).catch(() => {});
           } catch (err) {
             saveBtn.disabled = false;
             statusEl.textContent = err?.code === 'FILE_CONFLICT'
@@ -1192,13 +1314,14 @@ export function initInspector({
             void doSave();
           } else if (e.key === 'Escape') {
             e.preventDefault();
+            e.stopPropagation();
             exitEdit();
           }
         });
       });
     }
 
-    if (highlightLine && highlightLine > 0 && highlightLine <= renderedLines) {
+    if (viewer && highlightLine && highlightLine > 0 && highlightLine <= renderedLines) {
       const targetRow = viewer.querySelector(`[data-line="${highlightLine}"]`);
       if (targetRow && typeof targetRow.scrollIntoView === 'function') {
         requestAnimationFrame(() => targetRow.scrollIntoView({ block: 'center' }));
@@ -1220,6 +1343,24 @@ export function initInspector({
 
     if (typeof fileOrPath === 'string') {
       const seq = ++previewSeq;
+      if (/\.(db|sqlite|sqlite3)$/i.test(fileOrPath.trim())) {
+        pane.textContent = '';
+        const header = el('div', 'pane-header');
+        const topRow = styleFlexRow(el('div'), '6px');
+        topRow.style.minWidth = '0';
+        topRow.appendChild(el('span', 'pack-pill', 'SQLITE'));
+        const pathEl = el('span', 'pane-title', fileOrPath);
+        pathEl.title = fileOrPath;
+        topRow.appendChild(pathEl);
+        header.appendChild(topRow);
+        pane.appendChild(header);
+        pane.appendChild(renderSqliteExplorer({
+          filePath: fileOrPath,
+          apiClient: { queryWorkspaceSqlite },
+        }));
+        setState({ previewFile: { path: fileOrPath, isSqlite: true } });
+        return;
+      }
       renderLoadingState(pane, `正在读取 ${fileOrPath}…`);
       try {
         const data = await getWorkspaceFile(fileOrPath);
@@ -1350,33 +1491,29 @@ export function initInspector({
 
     if (!parsed.rows.length) {
       const desc = relPath ? `文件 ${relPath} 暂无未提交改动。` : '当前工作区与暂存区均无变更。';
-      renderEmptyState(pane, ICONS.checkCircle(), '工作区干净，无未提交改动', desc);
+      appendEmptyState(pane, ICONS.checkCircle(), '工作区干净，无未提交改动', desc);
       return;
     }
 
-    const body = el('div', 'diff-body');
-    const frag = document.createDocumentFragment();
-
-    for (const row of parsed.rows) {
-      const line = el('div', `diff-line${row.kind === 'ctx' ? '' : ` is-${row.kind}`}`);
-      if (row.kind !== 'meta' && row.kind !== 'hunk') {
-        const oldLn = el('span', 'line-no', row.oldNo);
-        oldLn.style.width = '34px';
-        oldLn.style.minWidth = '34px';
-        oldLn.style.paddingRight = '6px';
-        const newLn = el('span', 'line-no', row.newNo);
-        newLn.style.width = '34px';
-        newLn.style.minWidth = '34px';
-        newLn.style.paddingRight = '8px';
-        line.append(oldLn, newLn);
-      }
-      const code = el('span', 'line-code', row.text === '' ? ' ' : row.text);
-      line.appendChild(code);
-      frag.appendChild(line);
-    }
-
-    body.appendChild(frag);
-    pane.appendChild(body);
+    const reviewView = createDiffReviewView({
+      rawDiff,
+      fallbackPath: relPath,
+      mode: diffViewMode,
+      comments: diffReviewComments,
+      onModeChange: (nextMode) => {
+        diffViewMode = nextMode === 'split' ? 'split' : 'unified';
+      },
+      onCommentsChange: (nextComments) => {
+        diffReviewComments = Array.isArray(nextComments) ? nextComments : [];
+      },
+      onSendReview: (promptText) => {
+        if (!promptText) return;
+        if (typeof onSendToChat === 'function') {
+          onSendToChat({ prompt: promptText });
+        }
+      },
+    });
+    pane.appendChild(reviewView.el);
   }
 
   async function renderDiff(diffOrPath = '') {
@@ -1441,12 +1578,72 @@ export function initInspector({
     info.style.minWidth = '0';
     info.appendChild(el('div', 'pane-title', `会话树 #${shortSession}`));
     info.appendChild(el('div', 'pane-meta', `${entries.length} 节点 · LEAF ${shortLeaf}`));
+
+    const headerActions = el('div', 'tree-header-actions');
+    const modeToggle = el('div', 'tree-view-toggle');
+    modeToggle.setAttribute('role', 'group');
+    modeToggle.setAttribute('aria-label', '会话树视图模式');
+    for (const [modeKey, modeLabel] of [['list', '列表'], ['dag', '图形']]) {
+      const mBtn = el('button', `tree-view-btn${treeViewMode === modeKey ? ' is-active' : ''}`, modeLabel);
+      mBtn.type = 'button';
+      mBtn.dataset.treeView = modeKey;
+      mBtn.setAttribute('aria-pressed', treeViewMode === modeKey ? 'true' : 'false');
+      mBtn.addEventListener('click', () => {
+        if (treeViewMode === modeKey) return;
+        treeViewMode = modeKey;
+        renderTreeData(data, sessionId);
+      });
+      modeToggle.appendChild(mBtn);
+    }
     const refreshBtn = makeIconRefreshButton('刷新会话树', () => refreshTree());
-    header.append(info, refreshBtn);
+    headerActions.append(modeToggle, refreshBtn);
+    header.append(info, headerActions);
     pane.appendChild(header);
 
     if (!entries.length) {
-      renderEmptyState(pane, ICONS.branch(), '暂无会话树节点', '发送第一条消息后，这里会展示分支与分叉结构。');
+      appendEmptyState(pane, ICONS.branch(), '暂无会话树节点', '发送第一条消息后，这里会展示分支与分叉结构。');
+      return;
+    }
+
+    if (treeViewMode === 'dag') {
+      const dagEl = renderSessionDagSvg(
+        { entries, leafId },
+        {
+          onSelectNode: async (nodeId) => {
+            if (!nodeId || nodeId === leafId) return;
+            if (getState('isStreaming')) {
+              showToast('请先停止当前生成再切换分支', 'warning');
+              return;
+            }
+            if (typeof onBranch === 'function') {
+              await onBranch(nodeId);
+            } else {
+              const sid = getState('sessionId');
+              const res = await branchSession(sid, nodeId);
+              if (res?.history) setState({ history: res.history, liveContext: null });
+              showToast(`已切换分支至节点 #${String(nodeId).slice(0, 8)}`, 'success');
+              await refreshTree();
+            }
+          },
+          onForkNode: async (nodeId) => {
+            if (!nodeId) return;
+            if (getState('isStreaming')) {
+              showToast('请先停止当前生成再分叉会话', 'warning');
+              return;
+            }
+            if (typeof onFork === 'function') {
+              await onFork(nodeId);
+            } else {
+              const sid = getState('sessionId');
+              const res = await forkSession(sid, nodeId);
+              if (res?.sessionId) setState({ sessionId: res.sessionId, history: res.history || [] });
+              showToast(`已从 #${String(nodeId).slice(0, 8)} 分叉新会话`, 'success');
+              await refreshTree();
+            }
+          },
+        }
+      );
+      pane.appendChild(dagEl);
       return;
     }
 
@@ -1514,8 +1711,8 @@ export function initInspector({
               const res = await branchSession(sid, entry.id);
               if (res?.history) setState({ history: res.history, liveContext: null });
               showToast(`已切换分支至节点 #${String(entry.id).slice(0, 8)}`, 'success');
+              await refreshTree();
             }
-            await refreshTree();
           } catch (error) {
             showToast(`切换分支失败：${error.message}`, 'error');
             branchBtn.disabled = isLeaf || Boolean(getState('isStreaming'));
@@ -1541,8 +1738,8 @@ export function initInspector({
               const res = await forkSession(sid, entry.id);
               if (res?.sessionId) setState({ sessionId: res.sessionId, history: res.history || [] });
               showToast(`已从 #${String(entry.id).slice(0, 8)} 分叉新会话`, 'success');
+              await refreshTree();
             }
-            await refreshTree();
           } catch (error) {
             showToast(`分叉失败：${error.message}`, 'error');
             forkBtn.disabled = Boolean(getState('isStreaming'));
@@ -2384,6 +2581,63 @@ export function initInspector({
       toolsMeta.appendChild(savedText);
     }
     body.appendChild(toolsMeta);
+
+    // Interactive Squarified SVG Treemap + Non-Destructive Pruning Controls
+    const treemapEl = renderContextTreemap(b, {
+      isStreaming: Boolean(getState('isStreaming')),
+      onPruneEntries: async (entryIds) => {
+        const sid = getState('sessionId');
+        if (!sid || !Array.isArray(entryIds) || !entryIds.length) return;
+        try {
+          const res = await pruneSessionContext(sid, { entryIds, reason: 'treemap_prune' });
+          if (res?.context) {
+            currentBreakdown = res.context;
+            syncLiveContextFromBreakdown(sid, currentBreakdown);
+            updateContextBreakdownMount();
+          } else {
+            await refreshContextBreakdown(sid);
+          }
+          showToast('已非破坏性裁剪该回合上下文（随时可一键恢复）', 'success', 2200);
+        } catch (err) {
+          showToast(`裁剪失败：${err?.message || '未知错误'}`, 'error');
+        }
+      },
+      onStubTools: async (toolCallIds) => {
+        const sid = getState('sessionId');
+        if (!sid || !Array.isArray(toolCallIds) || !toolCallIds.length) return;
+        try {
+          const res = await pruneSessionContext(sid, { toolCallIds, reason: 'treemap_stub_tools' });
+          if (res?.context) {
+            currentBreakdown = res.context;
+            syncLiveContextFromBreakdown(sid, currentBreakdown);
+            updateContextBreakdownMount();
+          } else {
+            await refreshContextBreakdown(sid);
+          }
+          showToast(`已精简 ${toolCallIds.length} 项工具输出`, 'success', 2000);
+        } catch (err) {
+          showToast(`精简失败：${err?.message || '未知错误'}`, 'error');
+        }
+      },
+      onRestoreAll: async () => {
+        const sid = getState('sessionId');
+        if (!sid) return;
+        try {
+          const res = await restoreSessionContext(sid, { restoreAll: true });
+          if (res?.context) {
+            currentBreakdown = res.context;
+            syncLiveContextFromBreakdown(sid, currentBreakdown);
+            updateContextBreakdownMount();
+          } else {
+            await refreshContextBreakdown(sid);
+          }
+          showToast('已恢复全部被裁剪的上下文', 'success', 2000);
+        } catch (err) {
+          showToast(`恢复失败：${err?.message || '未知错误'}`, 'error');
+        }
+      },
+    });
+    body.appendChild(treemapEl);
 
     card.appendChild(body);
     return card;
